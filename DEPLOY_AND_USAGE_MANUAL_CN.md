@@ -65,7 +65,7 @@
 **Windows PowerShell：**
 
 ```powershell
-cd E:\00_Ai_Workspace\Antigravity\workspace\Market_Insight_Engine\beta0.3.1_test
+cd E:\00_Ai_Workspace\Antigravity\workspace\Market_Insight_Engine\beta0.3.3_test
 python -m venv .cache\venv
 .\.cache\venv\Scripts\Activate.ps1
 ```
