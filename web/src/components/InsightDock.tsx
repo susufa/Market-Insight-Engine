@@ -70,6 +70,7 @@ interface InsightDockProps {
   predDevicePref?: PredictionDevicePreference;
   predForceRetrain?: boolean;
   isRunningPrediction?: boolean;
+  predCooldownSeconds?: number;
   predRunTask?: PredictionTaskInfo | null;
   predRunResult?: PredictionRunResultPayload | null;
   predRunError?: FriendlyError | null;
@@ -122,6 +123,7 @@ export const InsightDock: React.FC<InsightDockProps> = ({
   predDevicePref = 'auto',
   predForceRetrain = false,
   isRunningPrediction = false,
+  predCooldownSeconds = 0,
   predRunTask = null,
   predRunResult = null,
   predRunError = null,
@@ -231,6 +233,7 @@ export const InsightDock: React.FC<InsightDockProps> = ({
             predDevicePref={predDevicePref}
             predForceRetrain={predForceRetrain}
             isRunningPrediction={isRunningPrediction}
+            predCooldownSeconds={predCooldownSeconds}
             predRunTask={predRunTask}
             predRunResult={predRunResult}
             predRunError={predRunError}
@@ -654,6 +657,7 @@ interface ForecastProps {
   predDevicePref?: PredictionDevicePreference;
   predForceRetrain?: boolean;
   isRunningPrediction?: boolean;
+  predCooldownSeconds?: number;
   predRunTask?: PredictionTaskInfo | null;
   predRunResult?: PredictionRunResultPayload | null;
   predRunError?: FriendlyError | null;
@@ -703,6 +707,7 @@ const Forecast: React.FC<ForecastProps> = ({
   predDevicePref = 'auto',
   predForceRetrain = false,
   isRunningPrediction = false,
+  predCooldownSeconds = 0,
   predRunTask = null,
   predRunResult = null,
   predRunError = null,
@@ -746,10 +751,10 @@ const Forecast: React.FC<ForecastProps> = ({
             <div className="pred-popover-wrap">
               <button
                 type="button"
-                disabled={isRunningPrediction}
+                disabled={isRunningPrediction || predCooldownSeconds > 0}
                 onClick={onRunOneClickPrediction}
                 className="btn btn--primary h-[1.55rem] px-2.5 text-[0.64rem]"
-                title={`一键预测 ${activeSymbol ?? '当前标的'}（有权重走秒级推理，无权重异步训练）`}
+                title={`一键预测 ${activeSymbol ?? '当前标的'}（有权重走秒级推理，无权重异步训练；3 秒防连点冷却）`}
               >
                 {isRunningPrediction ? (
                   <RefreshCw size={11} className="spin" />
@@ -759,7 +764,9 @@ const Forecast: React.FC<ForecastProps> = ({
                 <span>
                   {isRunningPrediction
                     ? '预测计算中…'
-                    : `预测 ${activeSymbol ?? '当前标的'} (${evalHorizon}D)`}
+                    : predCooldownSeconds > 0
+                      ? `冷却中 (${predCooldownSeconds}s)`
+                      : `预测 ${activeSymbol ?? '当前标的'} (${evalHorizon}D)`}
                 </span>
               </button>
 
@@ -912,11 +919,15 @@ const Forecast: React.FC<ForecastProps> = ({
           {onRunCompare && (
             <button
               type="button"
-              disabled={isComparingModels}
+              disabled={isComparingModels || predCooldownSeconds > 0}
               onClick={onRunCompare}
               className="px-2 py-0.5 text-[0.6rem] rounded border border-warm-300 bg-warm-50 text-warm-800 hover:bg-warm-100 disabled:opacity-50"
             >
-              {isComparingModels ? '对比计算中…' : '多模型公平对比'}
+              {isComparingModels
+                ? '对比计算中…'
+                : predCooldownSeconds > 0
+                  ? `对比 (${predCooldownSeconds}s)`
+                  : '多模型公平对比'}
             </button>
           )}
           <button

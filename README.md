@@ -69,6 +69,7 @@ Open `http://127.0.0.1:8000/ui/` once healthy. See [`docs/DEPLOYMENT.md`](docs/D
 2. **Build frontend UI assets (`web/dist/`)**:
    ```bash
    cd web
+   npm install
    npm ci
    npm run build
    cd ..
@@ -153,6 +154,7 @@ All settings in `config/settings.py` load from process environment variables fir
 | `MIE_RATE_LIMIT_HEAVY_MAX` | `int` | `20` | No | Max heavy analytics/forecast requests per window |
 | `MIE_RATE_LIMIT_WRITE_MAX` | `int` | `10` | No | Max state-mutating requests per window |
 | `MIE_RATE_LIMIT_AUTH_FAIL_MAX` | `int` | `10` | No | Max auth failures before temporary lockout |
+| `MIE_RATE_LIMIT_PREDICTION_COOLDOWN_SECONDS` | `int` | `3` | No | Unified per-client cooldown across prediction compute & evaluation endpoints (`1`–`3600`s) |
 | `MIE_MAX_TASK_SYMBOLS` | `int` | `100` | No | Max symbols per acquisition batch (`1`–`500`) |
 | `MIE_MAX_HISTORY_RANGE_DAYS` | `int` | `7300` | No | Max date range span in days (`1`–`10950`) |
 | `MIE_MAX_BARS_LIMIT` | `int` | `5000` | No | Max bars returned per query (`1`–`10000`) |

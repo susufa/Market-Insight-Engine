@@ -46,6 +46,29 @@ const HEALTH_COPY: Record<HealthState, { text: string; led: string; title: strin
   offline: { text: 'OFFLINE', led: 'led led--off', title: '未连接本地 API（127.0.0.1:8000）' },
 };
 
+function normalizeDirectSymbol(raw: string): string | null {
+  const cleaned = raw.trim().toUpperCase();
+  if (!cleaned || /\s/.test(cleaned) || cleaned.length > 32) {
+    return null;
+  }
+  if (/^[A-Z0-9_-]{1,24}\.(SH|SZ|BJ|HK|INDEX)$/.test(cleaned)) {
+    return cleaned;
+  }
+  if (/^(6\d{5}|90\d{4})$/.test(cleaned)) {
+    return `${cleaned}.SH`;
+  }
+  if (/^(0|2|3)\d{5}$/.test(cleaned)) {
+    return `${cleaned}.SZ`;
+  }
+  if (/^(4|8|92)\d{4,5}$/.test(cleaned)) {
+    return `${cleaned}.BJ`;
+  }
+  if (/^\d{5}$/.test(cleaned)) {
+    return `${cleaned}.HK`;
+  }
+  return null;
+}
+
 export const TopBar: React.FC<TopBarProps> = ({
   indices,
   securities,
@@ -69,23 +92,30 @@ export const TopBar: React.FC<TopBarProps> = ({
   const [active, setActive] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const wrapRef = useRef<HTMLDivElement | null>(null);
+  const listRef = useRef<HTMLDivElement | null>(null);
   const watchlistSet = useMemo(() => new Set(watchlistSymbols), [watchlistSymbols]);
+  const directSymbol = useMemo(() => normalizeDirectSymbol(term), [term]);
 
   const results = useMemo(() => {
     const keyword = term.trim().toLowerCase();
-    const pool = keyword
+    return keyword
       ? securities.filter(
           (s) =>
             s.symbol.toLowerCase().includes(keyword) ||
             s.name.toLowerCase().includes(keyword),
         )
       : securities;
-    return pool.slice(0, 40);
   }, [securities, term]);
 
   useEffect(() => {
     setActive(0);
   }, [term, open]);
+
+  useEffect(() => {
+    if (!open || !listRef.current) return;
+    const activeEl = listRef.current.querySelector<HTMLElement>('[data-active="true"]');
+    activeEl?.scrollIntoView({ block: 'nearest' });
+  }, [active, open]);
 
   useEffect(() => {
     const onPointerDown = (event: PointerEvent) => {
@@ -132,7 +162,11 @@ export const TopBar: React.FC<TopBarProps> = ({
       setActive((i) => Math.max(i - 1, 0));
     } else if (event.key === 'Enter') {
       const hit = results[active];
-      if (hit) choose(hit.symbol);
+      if (hit) {
+        choose(hit.symbol);
+      } else if (directSymbol) {
+        choose(directSymbol);
+      }
     } else if (event.key === 'Escape') {
       setOpen(false);
       inputRef.current?.blur();
@@ -143,7 +177,23 @@ export const TopBar: React.FC<TopBarProps> = ({
     <header className="topbar">
       <div className="shell-bleed topbar__inner">
         <div className="brand">
-          <div className="brand__mark">MIE</div>
+          <div className="brand__mark" aria-hidden="true">
+            <svg
+              className="brand__mark-svg"
+              viewBox="0 0 24 24"
+              fill="none"
+              xmlns="http://www.w3.org/2000/svg"
+            >
+              <path
+                d="M5.5 15.8 L9.4 11.2 L12.4 13.6 L18.2 7.4"
+                stroke="#F0F6FC"
+                strokeWidth="2.1"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+              <circle cx="18.2" cy="7.4" r="1.9" fill="var(--accent)" />
+            </svg>
+          </div>
           <div>
             <div className="brand__name">Market Insight Engine</div>
             <div className="brand__sub">本地优先 · 行情终端 v0.3.0</div>
@@ -198,11 +248,31 @@ export const TopBar: React.FC<TopBarProps> = ({
                     {results.length} / {securities.length} 标的
                   </span>
                 </div>
-                <div className="search__list">
-                  {results.length === 0 ? (
+                <div className="search__list" ref={listRef}>
+                  {directSymbol &&
+                    !results.some((item) => item.symbol === directSymbol) && (
+                      <button
+                        type="button"
+                        role="option"
+                        aria-selected={directSymbol === selectedSymbol}
+                        className="search__item"
+                        data-active={results.length === 0}
+                        data-selected={directSymbol === selectedSymbol}
+                        onClick={() => choose(directSymbol)}
+                      >
+                        <span className="flex min-w-0 items-baseline gap-2">
+                          <span className="search__item-symbol">{directSymbol}</span>
+                          <span className="search__item-name truncate">
+                            按代码直接切换（回车直达）
+                          </span>
+                        </span>
+                        <span className="search__item-market">直达</span>
+                      </button>
+                    )}
+                  {results.length === 0 && !directSymbol ? (
                     <div className="px-2 py-3 text-center text-[0.7rem] text-warm-400">
                       {securities.length === 0
-                        ? '本地标的名录为空 · 请先执行「更新行情」'
+                        ? '本地标的名录为空 · 可直接输入代码（如 600519 或 600519.SH）回车直切，或先执行「更新行情」'
                         : '未找到匹配标的'}
                     </div>
                   ) : (

@@ -9,7 +9,7 @@ Interactive OpenAPI docs (`MIE_ENV=development` only): `http://127.0.0.1:8000/do
   - Configure static token via `MIE_API_TOKEN` or inspect auto-generated development token at `.cache/runtime/api_token`.
   - In `MIE_ENV=production` / `unknown`, read endpoints (`require_read_auth_if_configured`) also enforce Bearer authentication.
 - **Rate-Limit Buckets** (`api.rate_limit`):
-  - `read` (`120/60s`), `heavy` (`20/60s`), `write` (`10/60s`), `auth_fail` lockout (`10/60s`).
+  - `read` (`120/60s`), `heavy` (`20/60s`), `write` (`10/60s`), `prediction` (`1/3s` unified cooldown across prediction compute & evaluation routes), `auth_fail` lockout (`10/60s`).
 
 ### Request Example
 
@@ -82,14 +82,14 @@ Invoke-RestMethod -Headers @{ Authorization = "Bearer $env:MIE_API_TOKEN" } `
 | `GET` | `/api/v1/prediction/artifacts` | Bearer | `read` | Saved model artifacts on disk with SHA-256 manifest status |
 | `POST` | `/api/v1/prediction/models/load` | Bearer | `write` | Verify SHA-256 manifest integrity & load persisted artifact |
 | `DELETE` | `/api/v1/prediction/models/{model_id}` | Bearer | `write` | Safely remove saved model artifact |
-| `GET` | `/api/v1/prediction/forecast` | Env-Read | `heavy` | Point-in-time non-blocking forecast with 80%/95% intervals |
-| `GET` | `/api/v1/prediction/walk-forward-report` | Bearer | `heavy` | Purged walk-forward evaluation summary for single model |
-| `POST` | `/api/v1/prediction/train` | Bearer | `write` | Sync or async (`async_mode=true` -> `202`) model training & evaluation |
-| `POST` | `/api/v1/prediction/run` | Bearer | `heavy` | Unified one-click prediction (`recommended` / `compare_all`; fast `200` or cold-start `202` task) |
+| `GET` | `/api/v1/prediction/forecast` | Env-Read | `prediction` | Point-in-time non-blocking forecast with 80%/95% intervals (3s cooldown) |
+| `GET` | `/api/v1/prediction/walk-forward-report` | Bearer | `prediction` | Purged walk-forward evaluation summary for single model (3s cooldown) |
+| `POST` | `/api/v1/prediction/train` | Bearer | `prediction` | Sync or async (`async_mode=true` -> `202`) model training & evaluation (3s cooldown) |
+| `POST` | `/api/v1/prediction/run` | Bearer | `prediction` | Unified one-click prediction (`recommended` / `compare_all`; fast `200` or cold-start `202` task, 3s cooldown) |
 | `GET` | `/api/v1/prediction/tasks` | Bearer | `read` | List live & SQLite-persisted prediction tasks |
 | `GET` | `/api/v1/prediction/tasks/{task_id}` | Bearer | `read` | Inspect prediction task status (`stage`, `device_used`, `result`) |
 | `POST` | `/api/v1/prediction/tasks/{task_id}/cancel` | Bearer | `write` | Cooperatively cancel queued/running prediction job |
-| `POST` | `/api/v1/prediction/evaluations/compare` | Bearer | `write` | Fair outer-split multi-model comparison persisted as JSON |
+| `POST` | `/api/v1/prediction/evaluations/compare` | Bearer | `prediction` | Fair outer-split multi-model comparison persisted as JSON (3s cooldown) |
 | `GET` | `/api/v1/prediction/evaluations` | Bearer | `read` | List saved comparison evaluation runs |
 | `GET` | `/api/v1/prediction/evaluations/{evaluation_id}` | Bearer | `read` | Fetch single evaluation JSON record |
 | `DELETE` | `/api/v1/prediction/evaluations/{evaluation_id}` | Bearer | `write` | Remove saved evaluation JSON report |

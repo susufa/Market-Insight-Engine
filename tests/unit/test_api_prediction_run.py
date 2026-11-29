@@ -82,6 +82,7 @@ def isolated_pred_api(
     monkeypatch.setenv("MIE_DATA_ROOT", str(data_root))
     monkeypatch.setenv("MIE_CACHE_ROOT", str(cache_root))
     monkeypatch.setenv("MIE_API_TOKEN", _TEST_TOKEN)
+    monkeypatch.setenv("MIE_RATE_LIMIT_ENABLED", "false")
 
     get_settings.cache_clear()
     reset_ephemeral_tokens_cache()

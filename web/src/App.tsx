@@ -47,7 +47,6 @@ import {
   fetchRelativePerformance,
   fetchSectors,
   fetchSecurities,
-  fetchWalkForwardReport,
   fetchWatchlist,
   getApiToken,
   invalidatePredictionCache,
@@ -104,6 +103,7 @@ export const App: React.FC = () => {
   const [predRunTask, setPredRunTask] = useState<PredictionTaskInfo | null>(null);
   const [predRunResult, setPredRunResult] = useState<PredictionRunResultPayload | null>(null);
   const [predRunError, setPredRunError] = useState<FriendlyError | null>(null);
+  const [predCooldownSeconds, setPredCooldownSeconds] = useState<number>(0);
   const predTaskRunIdRef = useRef(0);
 
   const [qualityStatus, setQualityStatus] = useState('NO_DATA');
@@ -284,43 +284,58 @@ export const App: React.FC = () => {
     void loadMarket();
   }, [loadMarket]);
 
-  /* ---- point-in-time prediction & walk-forward (decoupled from view) -- */
+  /* ---- point-in-time prediction (single-flight; respects 3s cooldown) - */
   const loadPrediction = useCallback(
     async (forceRefresh: boolean = false, signal?: AbortSignal) => {
       const ticket = ++predictionRequestId.current;
-      const predPromise = fetchForecast(selectedSymbol, evalHorizon, evalModel, false, {
+      const predRes = await fetchForecast(selectedSymbol, evalHorizon, evalModel, false, {
         forceRefresh,
         signal,
         timeframe: '1d',
         scope: 'per_symbol',
         thresholdMode: 'horizon_scaled',
       });
-      // Walk-forward evaluation requires authenticated session; avoid unauthenticated 401 loops
-      const wfPromise = hasApiToken
-        ? fetchWalkForwardReport(selectedSymbol, evalHorizon, evalModel, false, {
-            forceRefresh,
-            signal,
-            timeframe: '1d',
-            scope: 'per_symbol',
-            thresholdMode: 'horizon_scaled',
-          })
-        : Promise.resolve(null);
-
-      const [predRes, wfRes] = await Promise.all([predPromise, wfPromise]);
       if (signal?.aborted || ticket !== predictionRequestId.current) return;
       setPrediction(predRes);
-      setWalkForward(wfRes);
+      setWalkForward(null);
     },
-    [selectedSymbol, evalHorizon, evalModel, hasApiToken],
+    [selectedSymbol, evalHorizon, evalModel],
   );
+
+  useEffect(() => {
+    if (predCooldownSeconds <= 0) return;
+    const timer = window.setTimeout(() => {
+      setPredCooldownSeconds((prev) => {
+        const next = Math.max(0, prev - 1);
+        if (next === 0) {
+          setPredRunError((cur) => (cur?.code === 'RATE_LIMIT_EXCEEDED' ? null : cur));
+        }
+        return next;
+      });
+    }, 1000);
+    return () => window.clearTimeout(timer);
+  }, [predCooldownSeconds]);
 
   const runFairComparison = useCallback(async () => {
     if (!hasApiToken) {
       window.dispatchEvent(new CustomEvent('mie:auth-required'));
       return;
     }
+    if (predCooldownSeconds > 0) {
+      setPredRunError({
+        code: 'RATE_LIMIT_EXCEEDED',
+        title: '预测冷却中',
+        message: `模型预测冷却中，请在 ${predCooldownSeconds} 秒后再试。`,
+        hint: '预测与多模型评估共享 3 秒防连点冷却保护。',
+        actionKind: 'wait_retry',
+        actionLabel: '等待冷却',
+        retryAfterSeconds: predCooldownSeconds,
+      });
+      return;
+    }
     setIsComparingModels(true);
     try {
+      setPredCooldownSeconds(3);
       const res = await compareModelsEvaluation(
         selectedSymbol,
         evalHorizon,
@@ -337,7 +352,7 @@ export const App: React.FC = () => {
     } finally {
       setIsComparingModels(false);
     }
-  }, [selectedSymbol, evalHorizon, hasApiToken]);
+  }, [selectedSymbol, evalHorizon, hasApiToken, predCooldownSeconds]);
 
   useEffect(() => {
     setEvaluationRun(null);
@@ -358,6 +373,19 @@ export const App: React.FC = () => {
   }, [predRunTask?.task_id]);
 
   const handleRunOneClickPrediction = useCallback(async () => {
+    if (predCooldownSeconds > 0) {
+      setPredRunError({
+        code: 'RATE_LIMIT_EXCEEDED',
+        title: '预测冷却中',
+        message: `模型预测冷却中，请在 ${predCooldownSeconds} 秒后再试。`,
+        hint: '所有预测计算接口共享 3 秒防连点冷却保护。',
+        actionKind: 'wait_retry',
+        actionLabel: '等待冷却',
+        retryAfterSeconds: predCooldownSeconds,
+      });
+      return;
+    }
+
     const runTicket = ++predTaskRunIdRef.current;
     setIsRunningPrediction(true);
     setPredRunError(null);
@@ -408,6 +436,7 @@ export const App: React.FC = () => {
         };
         setPredRunResult(fastPayload);
         setPrediction(fastPayload.primary_prediction);
+        setPredCooldownSeconds(3);
         setIsRunningPrediction(false);
         return;
       }
@@ -430,7 +459,7 @@ export const App: React.FC = () => {
             setPredRunResult(donePayload);
             setPrediction(donePayload.primary_prediction);
             invalidatePredictionCache(selectedSymbol);
-            void loadPrediction(true);
+            setPredCooldownSeconds(3);
             setIsRunningPrediction(false);
             return;
           }
@@ -456,7 +485,17 @@ export const App: React.FC = () => {
       }
     } catch (err) {
       if (runTicket !== predTaskRunIdRef.current) return;
-      setPredRunError(parseApiError(err));
+      const friendly = parseApiError(err);
+      if (friendly.code === 'RATE_LIMIT_EXCEEDED') {
+        const waitSec = friendly.retryAfterSeconds ?? 3;
+        setPredCooldownSeconds(waitSec);
+        setPredRunError({
+          ...friendly,
+          message: `模型预测冷却中，请在 ${waitSec} 秒后再试。`,
+        });
+      } else {
+        setPredRunError(friendly);
+      }
       setIsRunningPrediction(false);
     }
   }, [
@@ -466,7 +505,7 @@ export const App: React.FC = () => {
     evalModel,
     predForceRetrain,
     predDevicePref,
-    loadPrediction,
+    predCooldownSeconds,
   ]);
 
   useEffect(() => {
@@ -479,6 +518,7 @@ export const App: React.FC = () => {
 
   const refreshAll = useCallback(() => {
     invalidatePredictionCache(selectedSymbol);
+    void fetchSecurities(undefined, undefined, 500).then((res) => setSecurities(res.items ?? []));
     void loadMarket();
     void loadPrediction(true);
     void loadIndices();
@@ -802,6 +842,7 @@ export const App: React.FC = () => {
         predDevicePref={predDevicePref}
         predForceRetrain={predForceRetrain}
         isRunningPrediction={isRunningPrediction}
+        predCooldownSeconds={predCooldownSeconds}
         predRunTask={predRunTask}
         predRunResult={predRunResult}
         predRunError={predRunError}

@@ -29,6 +29,7 @@ Install frontend dependencies and build static UI assets:
 
 ```bash
 cd web
+npm install
 npm ci
 npm run build
 cd ..

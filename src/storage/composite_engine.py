@@ -85,6 +85,7 @@ class CompositeStorageEngine(BaseStorageEngine):
             d.mkdir(parents=True, exist_ok=True)
 
         await self.sqlite.connect()
+        await self.sqlite.sync_securities_from_coverage()
         self.duckdb.connect()
         # Clean up any leftover temporary files from previous aborted runs
         self.parquet.cleanup_temp_files()

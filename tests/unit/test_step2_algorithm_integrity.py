@@ -284,6 +284,7 @@ async def test_alg05_fastapi_nonblocking_and_async_task_lifecycle(
     monkeypatch.setenv("MIE_DATA_ROOT", str(tmp_path / "data"))
     monkeypatch.setenv("MIE_RATE_LIMIT_WRITE_MAX", "50")
     monkeypatch.setenv("MIE_RATE_LIMIT_HEAVY_MAX", "50")
+    monkeypatch.setenv("MIE_RATE_LIMIT_ENABLED", "false")
     reset_ephemeral_tokens_cache()
     get_settings.cache_clear()
 

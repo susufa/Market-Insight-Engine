@@ -44,6 +44,7 @@
    npm -v
    ```
 3. **系统运行库说明**：
+   
    - **Windows 10/11**：通常无需额外系统库；若使用 PowerShell 无法执行虚拟环境激活脚本，可先以当前用户授权执行策略：
      ```powershell
      Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
@@ -62,6 +63,7 @@
 ### 第 1 步：创建并激活 Python 虚拟环境（统一收口至 `.cache/venv`）
 
 **Windows PowerShell：**
+
 ```powershell
 cd E:\00_Ai_Workspace\Antigravity\workspace\Market_Insight_Engine\beta0.3.1_test
 python -m venv .cache\venv
@@ -119,6 +121,7 @@ FastAPI 后端启动时会自动检测 `web/dist/` 目录并将其直接托管�
 
 ```powershell
 cd web
+npm install
 npm ci
 # 类型检查 + Vitest 前端单测 + 生产环境打包
 npx tsc --noEmit
@@ -212,7 +215,7 @@ cd /path/to/beta0.3.1_test
 ### 场景 2：更新了源码或前端后的启动
 
 - **若修改了 `pyproject.toml` 依赖**：先激活 `.cache\venv` 执行 `pip install -e .`。
-- **若修改了 `web/src/` 前端代码**：进入 `web` 执行 `npm run build` 重新生成 `web/dist/`（如 `package.json` 有依赖变更先运行 `npm ci`），然后启动后端即可生效。
+- **若修改了 `web/src/` 前端代码**：进入 `web` 执行 `npm run build` 重新生成 `web/dist/`（如 `package.json` 有依赖变更先运行 `npm install` 再执行 `npm ci`），然后启动后端即可生效。
 
 ### 场景 3：日常安全清理可重建缓存（不伤及数据与依赖）
 
@@ -290,12 +293,12 @@ python -m acquisition.cli cleanup-zombies
    # 先把当前 Token 存入 PowerShell 临时变量
    $TOKEN = Get-Content .\.cache\runtime\api_token
    $HEADERS = @{ Authorization = "Bearer $TOKEN"; "Content-Type" = "application/json" }
-
+   
    # (1) 同步 A 股证券名录（之后搜索框可按中文简称搜索全部证券）
    Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8000/api/v1/acquisition/metadata/sync" `
      -Headers $HEADERS `
      -Body '{"target":"securities","market":"CN_A"}'
-
+   
    # (2) 同步动态行业板块成分映射（同步后「板块轮动」自动切换为行业聚合视角）
    Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8000/api/v1/acquisition/metadata/sync" `
      -Headers $HEADERS `
@@ -307,7 +310,7 @@ python -m acquisition.cli cleanup-zombies
          {"sector_name": "电力设备", "symbol": "300750.SZ", "security_name": "宁德时代", "source": "custom_sync"}
        ]
      }'
-
+   
    # (3) 同步动态交易日历覆盖（例如新增临时休市或调整开市日期）
    Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8000/api/v1/acquisition/metadata/sync" `
      -Headers $HEADERS `
@@ -318,7 +321,7 @@ python -m acquisition.cli cleanup-zombies
          {"trade_date": "2026-11-04", "is_open": false, "holiday_name": "临时维护休市", "source": "manual"}
        ]
      }'
-
+   
    # (4) 同步个股除权除息事件（供行情切换 QFQ/HFQ 时精确复权计算）
    Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8000/api/v1/acquisition/metadata/sync" `
      -Headers $HEADERS `

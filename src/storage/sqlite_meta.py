@@ -411,6 +411,107 @@ class SQLiteMetadataManager:
                 currency=row[7],
             )
 
+    async def ensure_security_placeholder(
+        self, symbol: str, market: Market | None = None
+    ) -> bool:
+        """
+        Insert a minimal security row for `symbol` if missing from `securities`.
+
+        Uses INSERT OR IGNORE so existing enriched names (e.g. from AKShare master list)
+        are never overwritten when bars are written later.
+        """
+        clean_symbol = validate_symbol(symbol)
+        resolved_market = market or infer_market_from_symbol(clean_symbol)
+        asset_type = (
+            AssetType.INDEX.value if resolved_market == Market.INDEX else AssetType.STOCK.value
+        )
+        currency = "HKD" if resolved_market == Market.CN_HK else "CNY"
+        now_str = datetime.now(UTC).isoformat()
+
+        sql = """
+            INSERT OR IGNORE INTO securities (
+                symbol, name, market, asset_type, listing_status,
+                listed_date, delisted_date, currency, updated_at
+            ) VALUES (?, ?, ?, ?, ?, NULL, NULL, ?, ?);
+        """
+        async with self.conn.cursor() as cur:
+            await cur.execute(
+                sql,
+                (
+                    clean_symbol,
+                    clean_symbol,
+                    resolved_market.value,
+                    asset_type,
+                    ListingStatus.LISTED.value,
+                    currency,
+                    now_str,
+                ),
+            )
+            inserted = bool(cur.rowcount and cur.rowcount > 0)
+        if inserted:
+            await self.conn.commit()
+        return inserted
+
+    async def sync_securities_from_coverage(self) -> int:
+        """Backfill missing `securities` placeholder rows from existing `bar_coverage` data."""
+        sql_missing = """
+            SELECT DISTINCT bc.symbol, bc.market
+            FROM bar_coverage AS bc
+            LEFT JOIN securities AS s ON s.symbol = bc.symbol
+            WHERE s.symbol IS NULL;
+        """
+        async with self.conn.execute(sql_missing) as cur:
+            missing_rows = await cur.fetchall()
+
+        if not missing_rows:
+            return 0
+
+        now_str = datetime.now(UTC).isoformat()
+        records: list[tuple[str, str, str, str, str, str, str]] = []
+        seen: set[str] = set()
+        for raw_symbol, raw_market in missing_rows:
+            try:
+                clean_symbol = validate_symbol(str(raw_symbol))
+            except Exception:
+                continue
+            if clean_symbol in seen:
+                continue
+            seen.add(clean_symbol)
+            try:
+                resolved_market = Market(str(raw_market))
+            except Exception:
+                resolved_market = infer_market_from_symbol(clean_symbol)
+            asset_type = (
+                AssetType.INDEX.value if resolved_market == Market.INDEX else AssetType.STOCK.value
+            )
+            currency = "HKD" if resolved_market == Market.CN_HK else "CNY"
+            records.append(
+                (
+                    clean_symbol,
+                    clean_symbol,
+                    resolved_market.value,
+                    asset_type,
+                    ListingStatus.LISTED.value,
+                    currency,
+                    now_str,
+                )
+            )
+
+        if not records:
+            return 0
+
+        sql_insert = """
+            INSERT OR IGNORE INTO securities (
+                symbol, name, market, asset_type, listing_status,
+                listed_date, delisted_date, currency, updated_at
+            ) VALUES (?, ?, ?, ?, ?, NULL, NULL, ?, ?);
+        """
+        async with self.conn.cursor() as cur:
+            await cur.executemany(sql_insert, records)
+            inserted_count = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+        await self.conn.commit()
+        return inserted_count
+
     # ------------------------------------------------------------------ #
     # Adjustment Events
     # ------------------------------------------------------------------ #

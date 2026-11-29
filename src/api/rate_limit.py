@@ -221,19 +221,24 @@ def enforce_rate_limit(
     request: Request,
     bucket: str,
     max_requests: int,
+    *,
+    window_seconds: int | None = None,
 ) -> None:
     """Apply sliding-window limit and raise HTTP 429 with `Retry-After` if exceeded."""
     settings = get_settings()
     if not settings.rate_limit_enabled:
         return
 
+    effective_window = (
+        settings.rate_limit_window_seconds if window_seconds is None else window_seconds
+    )
     client_ip = extract_client_ip(request, settings)
     limiter = get_limiter_for_request(request)
     allowed, _remaining, retry_after = limiter.check_and_consume(
         bucket=bucket,
         client_id=client_ip,
         limit=max_requests,
-        window_seconds=settings.rate_limit_window_seconds,
+        window_seconds=effective_window,
     )
     if not allowed:
         logger.warning(
@@ -242,11 +247,15 @@ def enforce_rate_limit(
             client_ip,
             request.url.path,
             max_requests,
-            settings.rate_limit_window_seconds,
+            effective_window,
         )
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail="Rate limit exceeded. Please retry later.",
+            detail=(
+                f"Prediction cooldown active. Please retry in {retry_after}s."
+                if bucket == "prediction"
+                else "Rate limit exceeded. Please retry later."
+            ),
             headers={"Retry-After": str(retry_after)},
         )
 
@@ -261,6 +270,12 @@ def rate_limit_heavy(request: Request) -> None:
 
 def rate_limit_write(request: Request) -> None:
     enforce_rate_limit(request, "write", get_settings().rate_limit_write_max)
+
+
+def rate_limit_prediction(request: Request) -> None:
+    """Enforce global per-client cooldown across prediction compute endpoints."""
+    cooldown = get_settings().rate_limit_prediction_cooldown_seconds
+    enforce_rate_limit(request, "prediction", 1, window_seconds=cooldown)
 
 
 def enforce_auth_failure_not_locked(request: Request) -> None:

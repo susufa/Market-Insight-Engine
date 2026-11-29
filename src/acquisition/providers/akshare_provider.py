@@ -101,6 +101,16 @@ class AKShareProvider(BaseProvider):
         **kwargs: Any,
     ) -> Any:
         """Execute a blocking AKShare call with rate limiting, timeouts, and retries."""
+        return await self._execute_with_retry_timeout(None, func, *args, **kwargs)
+
+    async def _execute_with_retry_timeout(
+        self,
+        timeout_seconds: float | None,
+        func: Callable[..., Any],
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
+        """Execute a blocking AKShare call with optional timeout override and retries."""
         now = time.monotonic()
         if now < self._cooling_until:
             wait_rem = self._cooling_until - now
@@ -109,6 +119,7 @@ class AKShareProvider(BaseProvider):
                 retry_after=wait_rem,
             )
 
+        effective_timeout = self._timeout if timeout_seconds is None else float(timeout_seconds)
         last_error: Exception | None = None
         for attempt in range(1, self._max_retries + 1):
             await self._rate_limiter.acquire()
@@ -116,7 +127,7 @@ class AKShareProvider(BaseProvider):
                 loop = asyncio.get_running_loop()
                 return await asyncio.wait_for(
                     loop.run_in_executor(None, lambda: func(*args, **kwargs)),
-                    timeout=self._timeout,
+                    timeout=effective_timeout,
                 )
             except TimeoutError as te:
                 last_error = te
@@ -168,6 +179,42 @@ class AKShareProvider(BaseProvider):
             logger.warning("AKShare health check failed: %s", exc)
             return False
 
+    @staticmethod
+    def _parse_cn_a_security_df(df: Any) -> list[Security]:
+        """Parse CN_A code/name dataframe supporting both `code`/`name` and Chinese headers."""
+        if df is None or getattr(df, "empty", True):
+            return []
+        cols = {str(col).strip(): col for col in df.columns}
+        code_col = cols.get("code") or cols.get("代码")
+        name_col = cols.get("name") or cols.get("名称")
+        if code_col is None or name_col is None:
+            return []
+
+        securities: list[Security] = []
+        seen: set[str] = set()
+        for _, row in df.iterrows():
+            raw_code = str(row[code_col]).strip()
+            if not raw_code or raw_code.lower() == "nan":
+                continue
+            code = raw_code.zfill(6)
+            name = str(row[name_col]).strip() or code
+            _, ex = normalize_symbol_parts(code)
+            canonical_symbol = f"{code}.{ex}" if ex else code
+            if canonical_symbol in seen:
+                continue
+            seen.add(canonical_symbol)
+            securities.append(
+                Security(
+                    symbol=canonical_symbol,
+                    name=name,
+                    market=Market.CN_A,
+                    asset_type=AssetType.STOCK,
+                    listing_status=ListingStatus.LISTED,
+                    currency="CNY",
+                )
+            )
+        return securities
+
     async def fetch_security_list(self, market: Market) -> list[Security]:
         """Fetch active securities list for given market."""
         if market not in self.supported_markets:
@@ -178,27 +225,29 @@ class AKShareProvider(BaseProvider):
         securities: list[Security] = []
 
         if market == Market.CN_A:
-            df = await self._execute_with_retry(ak.stock_zh_a_spot_em)
-            if df is None or df.empty:
-                return []
-            for _, row in df.iterrows():
-                code = str(row["代码"]).strip().zfill(6)
-                name = str(row["名称"]).strip()
-                _, ex = normalize_symbol_parts(code)
-                canonical_symbol = f"{code}.{ex}" if ex else code
-                securities.append(
-                    Security(
-                        symbol=canonical_symbol,
-                        name=name,
-                        market=Market.CN_A,
-                        asset_type=AssetType.STOCK,
-                        listing_status=ListingStatus.LISTED,
-                        currency="CNY",
+            list_timeout = max(self._timeout, 45.0)
+            code_name_fn = getattr(ak, "stock_info_a_code_name", None)
+            if code_name_fn is not None:
+                try:
+                    df = await self._execute_with_retry_timeout(list_timeout, code_name_fn)
+                    securities = self._parse_cn_a_security_df(df)
+                except DataSourceRateLimitError:
+                    raise
+                except Exception as exc:
+                    logger.warning(
+                        "Fast CN_A catalog stock_info_a_code_name failed (%s); "
+                        "falling back to stock_zh_a_spot_em",
+                        exc,
                     )
-                )
+
+            if not securities:
+                df = await self._execute_with_retry_timeout(list_timeout, ak.stock_zh_a_spot_em)
+                securities = self._parse_cn_a_security_df(df)
 
         elif market == Market.CN_HK:
-            df = await self._execute_with_retry(ak.stock_hk_spot_em)
+            df = await self._execute_with_retry_timeout(
+                max(self._timeout, 45.0), ak.stock_hk_spot_em
+            )
             if df is None or df.empty:
                 return []
             for _, row in df.iterrows():

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import inspect
 import logging
 import time
 from datetime import UTC, datetime, timedelta
@@ -171,6 +172,12 @@ class AcquisitionService:
         if save_to_storage and bars:
             try:
                 await self.storage.write_bars(bars)
+                sqlite_mgr = getattr(self.storage, "sqlite", None)
+                ensure_fn = getattr(sqlite_mgr, "ensure_security_placeholder", None)
+                if callable(ensure_fn):
+                    res = ensure_fn(canonical_symbol, market)
+                    if inspect.isawaitable(res):
+                        await res
             except Exception as write_err:
                 logger.error(
                     "Failed to commit bars for %s to storage: %s", canonical_symbol, write_err

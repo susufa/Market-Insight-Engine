@@ -6,7 +6,7 @@ FROM node:22-alpine AS frontend-builder
 WORKDIR /build/web
 
 COPY web/package.json web/package-lock.json ./
-RUN npm ci --no-audit --no-fund
+RUN npm install --no-audit --no-fund && npm ci --no-audit --no-fund
 
 COPY web/ ./
 RUN npx tsc --noEmit && npm run build

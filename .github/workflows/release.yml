@@ -55,6 +55,7 @@ jobs:
       - name: Run frontend checks and build assets
         working-directory: web
         run: |
+          npm install
           npm ci
           npx tsc --noEmit
           npm run test

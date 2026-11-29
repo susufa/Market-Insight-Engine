@@ -135,6 +135,14 @@ export const TaskDrawer: React.FC<TaskDrawerProps> = ({
         if (!cancelled) {
           setTask(full);
           lastStatus = full.status;
+          if (
+            (full.status === 'SUCCESS' ||
+              (full.status === 'PARTIAL_SUCCESS' && full.completed_symbols > 0)) &&
+            completedRef.current !== full.task_id
+          ) {
+            completedRef.current = full.task_id;
+            onTaskCompleted();
+          }
         }
       } catch {
         /* SSE handler or recent list handles availability */

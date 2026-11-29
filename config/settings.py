@@ -111,6 +111,7 @@ class Settings(BaseSettings):
     rate_limit_heavy_max: int = Field(default=20, ge=1)
     rate_limit_write_max: int = Field(default=10, ge=1)
     rate_limit_auth_fail_max: int = Field(default=10, ge=1)
+    rate_limit_prediction_cooldown_seconds: int = Field(default=3, ge=1, le=3600)
 
     # ------------------------------------------------------------------ #
     # Input / Resource Guardrails

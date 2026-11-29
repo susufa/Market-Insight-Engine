@@ -22,11 +22,15 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel, Field
 
 from api.auth import require_auth, require_read_auth_if_configured
-from api.rate_limit import rate_limit_heavy, rate_limit_read, rate_limit_write
+from api.rate_limit import (
+    rate_limit_prediction,
+    rate_limit_read,
+    rate_limit_write,
+)
 from api.v1.market import get_storage
 from config import get_settings
 from core.entities import DataOrigin, Market, MarketBar, Timeframe
@@ -413,9 +417,10 @@ async def delete_persisted_model(model_id: str) -> dict[str, Any]:
 @router.get(
     "/forecast",
     response_model=PredictionResult,
-    dependencies=[Depends(rate_limit_heavy), Depends(require_read_auth_if_configured)],
+    dependencies=[Depends(require_read_auth_if_configured)],
 )
 async def get_forecast(
+    request: Request,
     symbol: str = Query(default="600519.SH", description="Security symbol"),
     model_name: str = Query(default="lightgbm_quant_model", description="Model name"),
     horizon: int = Query(default=5, ge=1, le=60, description="Forecast horizon in days"),
@@ -431,6 +436,7 @@ async def get_forecast(
     """
     clean_symbol = validate_symbol(symbol)
     clean_model = _ensure_registered_model(model_name)
+    rate_limit_prediction(request)
     engine = await get_storage()
     bars = await _fetch_bars_for_symbol(engine, clean_symbol, allow_synthetic=allow_synthetic)
     if not bars:
@@ -486,9 +492,10 @@ async def get_forecast(
 @router.get(
     "/walk-forward-report",
     response_model=ModelEvaluationSummary,
-    dependencies=[Depends(rate_limit_heavy), Depends(require_auth)],
+    dependencies=[Depends(require_auth)],
 )
 async def get_walk_forward_report(
+    request: Request,
     symbol: str = Query(default="600519.SH", description="Security symbol"),
     model_name: str = Query(default="lightgbm_quant_model", description="Model name"),
     horizon: int = Query(default=5, ge=1, le=60, description="Forecast horizon"),
@@ -504,6 +511,7 @@ async def get_walk_forward_report(
     """
     clean_symbol = validate_symbol(symbol)
     clean_model = _ensure_registered_model(model_name)
+    rate_limit_prediction(request)
     engine = await get_storage()
     bars = await _fetch_bars_for_symbol(engine, clean_symbol, allow_synthetic=allow_synthetic)
     if not bars:
@@ -553,14 +561,19 @@ async def get_walk_forward_report(
         ) from exc
 
 
-@router.post("/train", dependencies=[Depends(rate_limit_write), Depends(require_auth)])
-async def trigger_training(req: TrainRequest, response: Response) -> dict[str, Any]:
+@router.post("/train", dependencies=[Depends(require_auth)])
+async def trigger_training(
+    request: Request,
+    req: TrainRequest,
+    response: Response,
+) -> dict[str, Any]:
     """
     Train or retrain an isolated model on historical bars with purged walk-forward
     validation and safe atomic artifact persistence.
     """
     clean_symbol = validate_symbol(req.symbol)
     clean_model = _ensure_registered_model(req.model_name)
+    rate_limit_prediction(request)
     engine = await get_storage()
     bars = await _fetch_bars_for_symbol(engine, clean_symbol, allow_synthetic=req.allow_synthetic)
     if not bars:
@@ -660,9 +673,12 @@ async def get_prediction_task(task_id: str) -> PredictionTaskInfo:
 @router.post(
     "/evaluations/compare",
     response_model=EvaluationRunRecord,
-    dependencies=[Depends(rate_limit_write), Depends(require_auth)],
+    dependencies=[Depends(require_auth)],
 )
-async def compare_models_fairly(req: CompareModelsRequest) -> EvaluationRunRecord:
+async def compare_models_fairly(
+    request: Request,
+    req: CompareModelsRequest,
+) -> EvaluationRunRecord:
     """
     Execute fair multi-model walk-forward comparison on identical splits & target
     definition, persisting a reproducible JSON evaluation report.
@@ -671,6 +687,7 @@ async def compare_models_fairly(req: CompareModelsRequest) -> EvaluationRunRecor
     for m in req.model_names:
         _ensure_registered_model(m)
 
+    rate_limit_prediction(request)
     engine = await get_storage()
     bars = await _fetch_bars_for_symbol(engine, clean_symbol, allow_synthetic=req.allow_synthetic)
     if not bars:
@@ -1016,9 +1033,10 @@ def _build_baseline_check(
 @router.post(
     "/run",
     summary="Unified fast-inference / async-training one-click prediction entrypoint",
-    dependencies=[Depends(rate_limit_heavy), Depends(require_auth)],
+    dependencies=[Depends(require_auth)],
 )
 async def run_prediction_endpoint(
+    request: Request,
     req: PredictionRunRequest,
     response: Response,
 ) -> dict[str, Any]:
@@ -1043,6 +1061,7 @@ async def run_prediction_endpoint(
     else:
         target_models = [primary_model]
 
+    rate_limit_prediction(request)
     engine = await get_storage()
     try:
         bars = await _fetch_bars_for_symbol(
