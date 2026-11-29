@@ -146,13 +146,27 @@ def test_api_market_breadth(mock_storage: CompositeStorageEngine) -> None:
 
 
 def test_api_sectors(mock_storage: CompositeStorageEngine) -> None:
+    import asyncio
+
+    asyncio.run(
+        mock_storage.sqlite.upsert_sector_constituents(
+            [
+                {
+                    "sector_name": "食品饮料",
+                    "symbol": "600519.SH",
+                    "security_name": "贵州茅台",
+                    "source": "unit_test",
+                }
+            ]
+        )
+    )
     resp = client.get("/api/v1/analysis/sectors?benchmark_symbol=000001.SH")
     assert resp.status_code == 200
     data = resp.json()
     assert data["total_sectors"] > 0
     assert len(data["sectors"]) > 0
     first_sector = data["sectors"][0]
-    assert "sector_name" in first_sector
+    assert first_sector["sector_name"] == "食品饮料"
     assert "avg_change_pct" in first_sector
     assert "relative_strength_vs_bench" in first_sector
 

@@ -4,26 +4,32 @@ tests/unit/test_acquisition_providers.py
 Unit tests for AKShareProvider and MockProvider contracts and behavior.
 """
 
+import sys
 from datetime import UTC, datetime
-from unittest.mock import patch
+from types import SimpleNamespace
 
 import pandas as pd
 import pytest
 
-from src.acquisition.base import VolumeUnit
-from src.acquisition.providers.akshare_provider import AKShareProvider, normalize_symbol_parts
-from src.acquisition.providers.mock_provider import MockProvider
-from src.core.entities import Timeframe
+from acquisition.base import VolumeUnit
+from acquisition.providers.akshare_provider import AKShareProvider, normalize_symbol_parts
+from acquisition.providers.mock_provider import MockProvider
+from core.entities import Timeframe
 
 
 def test_normalize_symbol_parts():
     """Verify code and exchange extraction across symbols."""
     assert normalize_symbol_parts("600519.SH") == ("600519", "SH")
     assert normalize_symbol_parts("000001.SZ") == ("000001", "SZ")
+    assert normalize_symbol_parts("000001.sz") == ("000001", "SZ")
     assert normalize_symbol_parts("00700.HK") == ("00700", "HK")
     # Inferred
     assert normalize_symbol_parts("600519") == ("600519", "SH")
+    assert normalize_symbol_parts("600000") == ("600000", "SH")
     assert normalize_symbol_parts("000858") == ("000858", "SZ")
+    assert normalize_symbol_parts("000002") == ("000002", "SZ")
+    assert normalize_symbol_parts("300750") == ("300750", "SZ")
+    assert normalize_symbol_parts("832000") == ("832000", "BJ")
     assert normalize_symbol_parts("00700") == ("00700", "HK")
 
 
@@ -44,7 +50,9 @@ async def test_mock_provider_fetch_raw_bars():
 
 
 @pytest.mark.asyncio
-async def test_akshare_provider_raw_fetch_sina_declaration():
+async def test_akshare_provider_raw_fetch_sina_declaration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Verify AKShareProvider sets volume_unit=VolumeUnit.SHARE when querying Sina."""
     provider = AKShareProvider()
     mock_df = pd.DataFrame(
@@ -61,27 +69,34 @@ async def test_akshare_provider_raw_fetch_sina_declaration():
         ]
     )
 
-    with (
-        patch("akshare.stock_zh_a_daily", return_value=mock_df),
-        patch("akshare.stock_zh_a_hist", side_effect=Exception("EM connection timeout")),
-    ):
-        raw_resp = await provider.fetch_raw_bars(
-            "600519.SH",
-            Timeframe.D1,
-            datetime(2023, 1, 1, tzinfo=UTC),
-            datetime(2023, 1, 10, tzinfo=UTC),
-        )
+    def _fail_em(**_kwargs: object) -> pd.DataFrame:
+        raise Exception("EM connection timeout")
 
-        assert raw_resp.success is True
-        assert raw_resp.volume_unit == VolumeUnit.SHARE
-        assert raw_resp.source_interface == "akshare:stock_zh_a_daily"
-        assert len(raw_resp.raw_df) == 1
-        # Provider does NOT normalize volume
-        assert raw_resp.raw_df.iloc[0]["volume"] == 2500000.0
+    fake_ak = SimpleNamespace(
+        stock_zh_a_hist_em=_fail_em,
+        stock_zh_a_hist_sina=lambda **_kwargs: mock_df,
+    )
+    monkeypatch.setitem(sys.modules, "akshare", fake_ak)
+
+    raw_resp = await provider.fetch_raw_bars(
+        "600519.SH",
+        Timeframe.D1,
+        datetime(2023, 1, 1, tzinfo=UTC),
+        datetime(2023, 1, 10, tzinfo=UTC),
+    )
+
+    assert raw_resp.success is True
+    assert raw_resp.volume_unit == VolumeUnit.SHARE
+    assert raw_resp.source_interface == "akshare:stock_zh_a_daily"
+    assert len(raw_resp.raw_df) == 1
+    # Provider does NOT normalize volume
+    assert raw_resp.raw_df.iloc[0]["volume"] == 2500000.0
 
 
 @pytest.mark.asyncio
-async def test_akshare_provider_raw_fetch_eastmoney_declaration():
+async def test_akshare_provider_raw_fetch_eastmoney_declaration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Verify AKShareProvider sets volume_unit=VolumeUnit.LOT when querying EastMoney."""
     provider = AKShareProvider()
     mock_df = pd.DataFrame(
@@ -98,17 +113,19 @@ async def test_akshare_provider_raw_fetch_eastmoney_declaration():
         ]
     )
 
-    with patch("akshare.stock_zh_a_hist", return_value=mock_df):
-        raw_resp = await provider.fetch_raw_bars(
-            "600519.SH",
-            Timeframe.D1,
-            datetime(2023, 1, 1, tzinfo=UTC),
-            datetime(2023, 1, 10, tzinfo=UTC),
-        )
+    fake_ak = SimpleNamespace(stock_zh_a_hist_em=lambda **_kwargs: mock_df)
+    monkeypatch.setitem(sys.modules, "akshare", fake_ak)
 
-        assert raw_resp.success is True
-        assert raw_resp.volume_unit == VolumeUnit.LOT
-        assert raw_resp.source_interface == "akshare:stock_zh_a_hist"
-        assert len(raw_resp.raw_df) == 1
-        # Provider does NOT normalize volume
-        assert raw_resp.raw_df.iloc[0]["成交量"] == 25000.0
+    raw_resp = await provider.fetch_raw_bars(
+        "600519.SH",
+        Timeframe.D1,
+        datetime(2023, 1, 1, tzinfo=UTC),
+        datetime(2023, 1, 10, tzinfo=UTC),
+    )
+
+    assert raw_resp.success is True
+    assert raw_resp.volume_unit == VolumeUnit.LOT
+    assert raw_resp.source_interface == "akshare:stock_zh_a_hist"
+    assert len(raw_resp.raw_df) == 1
+    # Provider does NOT normalize volume
+    assert raw_resp.raw_df.iloc[0]["成交量"] == 25000.0

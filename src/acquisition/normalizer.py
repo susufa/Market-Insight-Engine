@@ -13,9 +13,9 @@ from datetime import UTC, datetime
 
 import pandas as pd
 
-from src.acquisition.base import RawProviderResponse, VolumeNormalizationSpec, VolumeUnit
-from src.core.entities import AdjustType, DataOrigin, MarketBar
-from src.core.exceptions import DataQualityError, DataSourceSchemaChangedError
+from acquisition.base import RawProviderResponse, VolumeNormalizationSpec, VolumeUnit
+from core.entities import AdjustType, DataOrigin, MarketBar
+from core.exceptions import DataQualityError, DataSourceSchemaChangedError
 
 logger = logging.getLogger("BarNormalizer")
 

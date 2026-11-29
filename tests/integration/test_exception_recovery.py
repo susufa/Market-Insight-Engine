@@ -313,20 +313,25 @@ async def test_single_security_failure_isolation(
 
 
 @pytest.mark.asyncio
-async def test_rate_limiting_fault_handling() -> None:
+async def test_rate_limiting_fault_handling(monkeypatch: pytest.MonkeyPatch) -> None:
     """
     Gate 2 Requirement 5:
     Rate limiting (429) and upstream errors are caught and classified cleanly.
     """
-    from adapters.akshare_adapter import AKShareAdapter
+    import sys
+    from types import SimpleNamespace
 
-    adapter = AKShareAdapter(max_retries=1)
+    from acquisition.providers.akshare_provider import AKShareProvider
 
-    with (
-        patch("akshare.stock_zh_a_hist", side_effect=Exception("429 Too Many Requests")),
-        pytest.raises(DataSourceRateLimitError),
-    ):
-        await adapter.fetch_bars(
+    def _raise_429(**_kwargs: object) -> None:
+        raise Exception("429 Too Many Requests")
+
+    fake_ak = SimpleNamespace(stock_zh_a_hist_em=_raise_429)
+    monkeypatch.setitem(sys.modules, "akshare", fake_ak)
+
+    provider = AKShareProvider(max_retries=1)
+    with pytest.raises(DataSourceRateLimitError):
+        await provider.fetch_raw_bars(
             "600519.SH",
             Timeframe.D1,
             datetime(2024, 1, 1, tzinfo=UTC),

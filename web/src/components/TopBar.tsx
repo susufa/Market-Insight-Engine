@@ -1,6 +1,21 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Search, RefreshCw, ArrowUpRight } from 'lucide-react';
-import type { HealthState, IndexQuote, Security } from '../types';
+import {
+  Search,
+  RefreshCw,
+  ArrowUpRight,
+  KeyRound,
+  Sun,
+  Moon,
+  SlidersHorizontal,
+  Star,
+} from 'lucide-react';
+import type {
+  AcquisitionTaskEventSnapshot,
+  HealthState,
+  IndexQuote,
+  Security,
+  ThemeMode,
+} from '../types';
 import { fmtPct, fmtPrice, tone } from '../lib/format';
 
 interface TopBarProps {
@@ -11,6 +26,15 @@ interface TopBarProps {
   health: HealthState;
   isRefreshing: boolean;
   onRefresh: () => void;
+  hasApiToken: boolean;
+  onOpenAuth: () => void;
+  theme: ThemeMode;
+  onToggleTheme: () => void;
+  activeTask?: AcquisitionTaskEventSnapshot | null;
+  onOpenMonitor: () => void;
+  onOpenProviders: () => void;
+  onOpenSystemStatus: () => void;
+  watchlistSymbols?: string[];
 }
 
 const isMac =
@@ -30,12 +54,22 @@ export const TopBar: React.FC<TopBarProps> = ({
   health,
   isRefreshing,
   onRefresh,
+  hasApiToken,
+  onOpenAuth,
+  theme,
+  onToggleTheme,
+  activeTask,
+  onOpenMonitor,
+  onOpenProviders,
+  onOpenSystemStatus,
+  watchlistSymbols = [],
 }) => {
   const [term, setTerm] = useState('');
   const [open, setOpen] = useState(false);
   const [active, setActive] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const wrapRef = useRef<HTMLDivElement | null>(null);
+  const watchlistSet = useMemo(() => new Set(watchlistSymbols), [watchlistSymbols]);
 
   const results = useMemo(() => {
     const keyword = term.trim().toLowerCase();
@@ -112,7 +146,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           <div className="brand__mark">MIE</div>
           <div>
             <div className="brand__name">Market Insight Engine</div>
-            <div className="brand__sub">本地优先 · 行情终端 beta 0.1.0</div>
+            <div className="brand__sub">本地优先 · 行情终端 v0.3.0</div>
           </div>
         </div>
 
@@ -187,6 +221,13 @@ export const TopBar: React.FC<TopBarProps> = ({
                         <span className="flex min-w-0 items-baseline gap-2">
                           <span className="search__item-symbol">{item.symbol}</span>
                           <span className="search__item-name truncate">{item.name}</span>
+                          {watchlistSet.has(item.symbol) && (
+                            <Star
+                              size={10}
+                              className="shrink-0"
+                              style={{ color: 'var(--warn)', fill: 'var(--warn)' }}
+                            />
+                          )}
                         </span>
                         <span className="flex shrink-0 items-center gap-1.5">
                           <span className="eyebrow">{item.market}</span>
@@ -202,10 +243,77 @@ export const TopBar: React.FC<TopBarProps> = ({
             )}
           </div>
 
-          <div className="chip chip--quiet" title={HEALTH_COPY[health].title}>
+          {activeTask && (activeTask.status === 'PENDING' || activeTask.status === 'RUNNING') && (
+            <button
+              type="button"
+              className="mini-progress"
+              onClick={onOpenMonitor}
+              title="点击展开任务监控抽屉"
+              aria-label="展开运行中任务进度"
+            >
+              <span className="led led--live" />
+              <span className="num text-[0.64rem] font-semibold">
+                {activeTask.progress_percent.toFixed(0)}%
+              </span>
+              {activeTask.current_symbol && (
+                <span className="hidden xl:inline num text-[0.6rem] text-warm-500">
+                  {activeTask.current_symbol}
+                </span>
+              )}
+              <span className="mini-progress__track">
+                <span
+                  className="mini-progress__fill"
+                  style={{
+                    width: `${Math.max(4, Math.min(100, activeTask.progress_percent))}%`,
+                  }}
+                />
+              </span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            className="chip chip--quiet chip--interactive"
+            onClick={onOpenSystemStatus}
+            title={`${HEALTH_COPY[health].title}（点击查看系统与数据概览）`}
+            aria-label="查看系统状态概览"
+          >
             <span className={HEALTH_COPY[health].led} />
             <span>{HEALTH_COPY[health].text}</span>
-          </div>
+          </button>
+
+          <button
+            type="button"
+            className="btn btn--ghost"
+            onClick={onToggleTheme}
+            title={theme === 'dark' ? '切换为暖纸亮色主题' : '切换为深石板暗色主题'}
+            aria-label={theme === 'dark' ? '切换为亮色主题' : '切换为暗色主题'}
+          >
+            {theme === 'dark' ? <Sun size={12} /> : <Moon size={12} />}
+            <span className="hidden xl:inline">{theme === 'dark' ? '亮色' : '暗色'}</span>
+          </button>
+
+          <button
+            type="button"
+            className="btn btn--ghost"
+            onClick={onOpenProviders}
+            title="数据源 API 配置与连通测试"
+            aria-label="数据源配置"
+          >
+            <SlidersHorizontal size={12} />
+            <span className="hidden xl:inline">数据源</span>
+          </button>
+
+          <button
+            type="button"
+            className="btn btn--ghost"
+            onClick={onOpenAuth}
+            title={hasApiToken ? '已配置会话 API Token（点击修改或清除）' : '设置本地 API 认证 Token'}
+            aria-label="配置 API Token"
+          >
+            <KeyRound size={12} />
+            <span className="hidden lg:inline">{hasApiToken ? '已认证' : 'Token'}</span>
+          </button>
 
           <button
             type="button"

@@ -26,6 +26,7 @@ from core.entities import (
 )
 from core.exceptions import StorageError
 from core.interfaces.storage import BaseStorageEngine
+from core.security import validate_symbol
 from storage.duckdb_engine import DuckDBEngine
 from storage.parquet_manager import ParquetStorageManager
 from storage.sqlite_meta import SQLiteMetadataManager
@@ -90,11 +91,18 @@ class CompositeStorageEngine(BaseStorageEngine):
         self._initialised = True
 
     async def close(self) -> None:
-        """Close storage connections cleanly."""
-        if self._initialised:
+        """Close storage connections and remove stale staging temp files idempotently."""
+        try:
+            self.parquet.cleanup_temp_files()
+        except Exception as exc:
+            logger.warning("Cleanup of staging temp files during close failed: %s", exc)
+        try:
             self.duckdb.close()
-            await self.sqlite.close()
-            self._initialised = False
+        finally:
+            try:
+                await self.sqlite.close()
+            finally:
+                self._initialised = False
 
     # ------------------------------------------------------------------ #
     # Security metadata
@@ -134,12 +142,15 @@ class CompositeStorageEngine(BaseStorageEngine):
                     f"got {b.symbol} vs {symbol} and {b.timeframe} vs {timeframe}"
                 )
 
-        # 1. Atomic write to Parquet
-        new_rows_count, file_hash, file_path = self.parquet.write_bars_atomic(
+        # 1. Atomic write to Parquet (per-symbol locked, returns immutable WriteBarsResult)
+        write_res = self.parquet.write_bars_atomic_with_revision(
             bars=bars,
             timeframe=timeframe,
             overwrite_existing=overwrite_existing,
         )
+        new_rows_count = write_res.new_rows_count
+        file_hash = write_res.sha256_hash
+        file_path = write_res.final_path
 
         # 2. Update SQLite metadata
         existing_start, existing_end = await self.sqlite.get_coverage(symbol, timeframe)
@@ -168,9 +179,9 @@ class CompositeStorageEngine(BaseStorageEngine):
             quality_status="PASS",
         )
 
-        # Record revision audit if historical modifications were detected
-        if self.parquet.last_detected_revision:
-            await self.sqlite.insert_data_revision_record(self.parquet.last_detected_revision)
+        # Record revision audit directly from immutable write result
+        if write_res.revision is not None:
+            await self.sqlite.insert_data_revision_record(write_res.revision)
 
         # Notify post-write listeners (e.g. invalidate in-memory API and indicator caches)
         for cb in self._post_write_callbacks:
@@ -189,8 +200,9 @@ class CompositeStorageEngine(BaseStorageEngine):
         end: datetime,
     ) -> pl.DataFrame:
         """Read raw bars for symbol over [start, end]."""
+        clean_symbol = validate_symbol(symbol)
         return self.parquet.read_bars(
-            symbol=symbol.upper().strip(),
+            symbol=clean_symbol,
             timeframe=timeframe,
             start=start,
             end=end,
@@ -209,8 +221,9 @@ class CompositeStorageEngine(BaseStorageEngine):
         start: datetime,
         end: datetime,
     ) -> list[AdjustmentEvent]:
+        clean_symbol = validate_symbol(symbol)
         return await self.sqlite.get_adjustment_events(
-            symbol=symbol.upper().strip(),
+            symbol=clean_symbol,
             start=start,
             end=end,
         )
@@ -231,10 +244,10 @@ class CompositeStorageEngine(BaseStorageEngine):
         symbol: str,
         timeframe: Timeframe,
     ) -> tuple[datetime | None, datetime | None]:
-        return await self.sqlite.get_coverage(symbol.upper().strip(), timeframe)
+        return await self.sqlite.get_coverage(validate_symbol(symbol), timeframe)
 
     async def verify_integrity(self, symbol: str, timeframe: Timeframe) -> bool:
-        return self.parquet.verify_file_integrity(symbol.upper().strip(), timeframe)
+        return self.parquet.verify_file_integrity(validate_symbol(symbol), timeframe)
 
     async def reconcile_recovery(self) -> dict[str, int]:
         """Trigger automated reconciliation between SQLite metadata and physical Parquet files."""
@@ -250,7 +263,7 @@ class CompositeStorageEngine(BaseStorageEngine):
 
     async def get_raw_archives(self, symbol: str, limit: int = 50) -> list[RawResponseArchive]:
         """Retrieve raw response provenance records for a symbol."""
-        return await self.sqlite.get_raw_response_archives(symbol.upper().strip(), limit)
+        return await self.sqlite.get_raw_response_archives(validate_symbol(symbol), limit)
 
     async def record_data_revision(self, record: DataRevisionRecord) -> None:
         """Persist a data revision record in SQLite."""
@@ -258,4 +271,4 @@ class CompositeStorageEngine(BaseStorageEngine):
 
     async def get_data_revisions(self, symbol: str, limit: int = 50) -> list[DataRevisionRecord]:
         """Retrieve historical data revision records for a symbol."""
-        return await self.sqlite.get_data_revision_records(symbol.upper().strip(), limit)
+        return await self.sqlite.get_data_revision_records(validate_symbol(symbol), limit)

@@ -1,0 +1,38 @@
+services:
+  mie:
+    build: .
+    image: market-insight-engine:0.3.0
+    container_name: mie-app
+    restart: unless-stopped
+    # Override MIE_HOST_PORT (e.g. MIE_HOST_PORT=18080) if host port 8000 is occupied,
+    # and include http://127.0.0.1:18080 in MIE_CORS_ORIGINS if accessed externally.
+    ports:
+      - "${MIE_HOST_PORT:-8000}:8000"
+    volumes:
+      - "./data:/app/data"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      MIE_ENV: "${MIE_ENV:-production}"
+      MIE_HOST: "0.0.0.0"
+      MIE_PORT: "8000"
+      MIE_DATA_ROOT: "/app/data"
+      MIE_CACHE_ROOT: "/app/.cache"
+      MIE_WEB_DIST_DIR: "/app/web/dist"
+      MIE_ALLOWED_HOSTS: '${MIE_ALLOWED_HOSTS:-["127.0.0.1","localhost"]}'
+      MIE_CORS_ORIGINS: '${MIE_CORS_ORIGINS:-["http://127.0.0.1:8000","http://localhost:8000"]}'
+      MIE_TRUSTED_PROXIES: '${MIE_TRUSTED_PROXIES:-[]}'
+      MIE_API_TOKEN: "${MIE_API_TOKEN:-}"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/system/health', timeout=3)",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s

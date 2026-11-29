@@ -15,9 +15,10 @@ Design rules
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import polars as pl
@@ -67,6 +68,24 @@ class BasePredictor(ABC):
     def task_description(self) -> str:
         """Human-readable description of the prediction task."""
 
+    @property
+    def serialization_format(self) -> str:
+        """Whitelisted safe artifact serialization format identifier."""
+        return "json_params_v1"
+
+    @property
+    def preferred_device(self) -> Literal["auto", "cpu", "gpu"]:
+        """Preferred compute backend for training & inference."""
+        return "cpu"
+
+    def get_default_params(self) -> dict[str, Any]:
+        """Return safe JSON-serializable hyperparameter defaults for manifest provenance."""
+        return {}
+
+    def set_feature_names(self, feature_names: list[str]) -> None:
+        """Optional hook allowing registry pipelines to bind ordered feature column names."""
+        _ = feature_names
+
     # ------------------------------------------------------------------ #
     # Training
     # ------------------------------------------------------------------ #
@@ -88,7 +107,14 @@ class BasePredictor(ABC):
                     Must NOT contain any rows with timestamps > `train_end`.
         labels    : Target vector aligned to `features`.
         train_end : Explicit training cutoff (enforced by anti-leakage guard).
+
+        Optional Extension Convention
+        -----------------------------
+        Subclasses performing long iterative fitting may accept an optional keyword
+        argument `progress_callback: Callable[[str], None] | None = None` to emit
+        human-readable stage updates without introducing async dependencies.
         """
+        _ = Callable  # referenced cleanly for runtime annotations documentation
 
     # ------------------------------------------------------------------ #
     # Inference

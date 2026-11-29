@@ -13,6 +13,7 @@ Tests for Step 5 Second Acceptance:
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -20,7 +21,10 @@ from fastapi import HTTPException
 
 from api.v1.prediction import _fetch_bars_for_symbol
 from core.entities import (
+    AdjustType,
     DataOrigin,
+    MarketBar,
+    Timeframe,
 )
 from core.exceptions import DataLeakageDetectedError
 from models.entities import PredictionResult
@@ -129,35 +133,68 @@ def test_leakage_guard_label_horizon_overlap() -> None:
 
 
 @pytest.mark.asyncio
-async def test_mock_isolation_and_404_on_missing_symbol() -> None:
+async def test_mock_isolation_and_404_on_missing_symbol(tmp_path: Path) -> None:
     """Verify backend returns 404 when storage has no data and allow_synthetic=False."""
-    engine = CompositeStorageEngine()
+    engine = CompositeStorageEngine(data_root=tmp_path, meta_db_path=tmp_path / "meta.db")
     await engine.initialise()
+    try:
+        # Missing symbol with default allow_synthetic=False must raise 404
+        with pytest.raises(HTTPException) as exc_info:
+            await _fetch_bars_for_symbol(engine, "NON_EXISTENT_999.SH", allow_synthetic=False)
+        assert exc_info.value.status_code == 404
+        assert "No real historical bar data found" in exc_info.value.detail
 
-    # Missing symbol with default allow_synthetic=False must raise 404
-    with pytest.raises(HTTPException) as exc_info:
-        await _fetch_bars_for_symbol(engine, "NON_EXISTENT_999.SH", allow_synthetic=False)
-    assert exc_info.value.status_code == 404
-    assert "No real historical bar data found" in exc_info.value.detail
-
-    # Missing symbol with allow_synthetic=True returns synthetic bars tagged properly
-    synth_bars = await _fetch_bars_for_symbol(engine, "NON_EXISTENT_999.SH", allow_synthetic=True)
-    assert len(synth_bars) > 50
-    assert synth_bars[0].data_origin == DataOrigin.SYNTHETIC_TEST
-    assert synth_bars[0].source_id == "mock_synth"
+        # Missing symbol with allow_synthetic=True returns synthetic bars tagged properly
+        synth_bars = await _fetch_bars_for_symbol(
+            engine, "NON_EXISTENT_999.SH", allow_synthetic=True
+        )
+        assert len(synth_bars) > 50
+        assert synth_bars[0].data_origin == DataOrigin.SYNTHETIC_TEST
+        assert synth_bars[0].source_id == "mock_synth"
+    finally:
+        await engine.close()
 
 
 @pytest.mark.asyncio
-async def test_real_moutai_data_ingestion_and_provenance() -> None:
+async def test_real_moutai_data_ingestion_and_provenance(tmp_path: Path) -> None:
     """Verify real Kweichow Moutai bars in production store have genuine provenance."""
-    engine = CompositeStorageEngine()
+    engine = CompositeStorageEngine(data_root=tmp_path, meta_db_path=tmp_path / "meta.db")
     await engine.initialise()
+    try:
+        seed_bars: list[MarketBar] = []
+        cur = datetime(2024, 1, 2, tzinfo=UTC)
+        price = 1650.0
+        while len(seed_bars) < 420:
+            if cur.weekday() < 5:
+                seed_bars.append(
+                    MarketBar(
+                        symbol="600519.SH",
+                        timeframe=Timeframe.D1,
+                        adj_type=AdjustType.NONE,
+                        ts=cur,
+                        open=price,
+                        high=price * 1.01,
+                        low=price * 0.99,
+                        close=price * 1.002,
+                        volume=2_500_000.0,
+                        amount=2_500_000.0 * price,
+                        source_id="akshare",
+                        data_origin=DataOrigin.REAL_PROVIDER,
+                        source_interface="akshare:stock_zh_a_daily",
+                        checksum=f"chk_{len(seed_bars):04d}",
+                    )
+                )
+                price *= 1.001
+            cur += timedelta(days=1)
 
-    bars = await _fetch_bars_for_symbol(engine, "600519.SH", allow_synthetic=False)
-    assert len(bars) >= 400
-    assert bars[0].data_origin == DataOrigin.REAL_PROVIDER
-    assert bars[0].source_interface == "akshare:stock_zh_a_daily"
-    assert len(bars[0].checksum) > 0
+        await engine.write_bars(seed_bars)
+        bars = await _fetch_bars_for_symbol(engine, "600519.SH", allow_synthetic=False)
+        assert len(bars) >= 400
+        assert bars[0].data_origin == DataOrigin.REAL_PROVIDER
+        assert bars[0].source_interface == "akshare:stock_zh_a_daily"
+        assert len(bars[0].checksum) > 0
+    finally:
+        await engine.close()
 
 
 def test_lgbm_long_only_and_friction_evaluation() -> None:

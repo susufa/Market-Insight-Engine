@@ -12,8 +12,8 @@ from datetime import UTC, datetime, timedelta
 
 import pandas as pd
 
-from src.acquisition.base import BaseProvider, RawProviderResponse, VolumeUnit
-from src.core.entities import AssetType, ListingStatus, Market, Security, Timeframe
+from acquisition.base import BaseProvider, RawProviderResponse, VolumeUnit
+from core.entities import AssetType, ListingStatus, Market, Security, Timeframe
 
 
 class MockProvider(BaseProvider):

@@ -17,7 +17,7 @@ def run_cli(*args: str) -> subprocess.CompletedProcess[str]:
     exe = str(python_exe) if python_exe.exists() else sys.executable
     env = os.environ.copy()
     env["PYTHONPATH"] = f"{proj_root / 'src'}{os.pathsep}{proj_root}"
-    cmd = [exe, "-m", "src.acquisition.cli"] + list(args)
+    cmd = [exe, "-m", "acquisition.cli"] + list(args)
     return subprocess.run(
         cmd,
         capture_output=True,

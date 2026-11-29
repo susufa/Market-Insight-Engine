@@ -12,9 +12,9 @@ import logging
 from datetime import UTC, datetime, time, timedelta
 from typing import Any
 
-from src.acquisition.task_manager import AcquisitionTaskManager
-from src.core.entities import Market, Timeframe
-from src.quality.calendar import TradingCalendar
+from acquisition.task_manager import AcquisitionTaskManager
+from core.entities import Market, Timeframe
+from quality.calendar import TradingCalendar
 
 logger = logging.getLogger("AcquisitionScheduler")
 
@@ -25,9 +25,15 @@ class AcquisitionScheduler:
     and official exchange publication settlement buffers.
     """
 
-    # Chinese A-share trading session closes at 15:00 CST (07:00 UTC)
+    # Official market close times in local exchange timezone (CST / HKT, UTC+8)
     MARKET_CLOSE_TIME_CST = time(15, 0)
-    DEFAULT_BUFFER_MINUTES = 45  # Default wait until 15:45 CST
+    MARKET_CLOSE_TIMES_CST: dict[Market, time] = {
+        Market.CN_A: time(15, 0),
+        Market.INDEX: time(15, 0),
+        Market.CN_HK: time(16, 0),
+    }
+    DEFAULT_CLOSE_TIME_CST = time(15, 0)
+    DEFAULT_BUFFER_MINUTES = 45  # Default wait until close + 45m
 
     def __init__(
         self,
@@ -41,6 +47,10 @@ class AcquisitionScheduler:
         self._running = False
         self._loop_task: asyncio.Task[Any] | None = None
 
+    def get_market_close_time(self) -> time:
+        """Return official local exchange closing time (CST/HKT, UTC+8) for target market."""
+        return self.MARKET_CLOSE_TIMES_CST.get(self.market, self.DEFAULT_CLOSE_TIME_CST)
+
     def evaluate_sync_window(
         self,
         current_dt_utc: datetime | None = None,
@@ -50,30 +60,34 @@ class AcquisitionScheduler:
         Returns (is_eligible, explanation_reason).
         """
         now_utc = current_dt_utc or datetime.now(UTC)
-        # Convert UTC to China Standard Time (UTC+8)
-        cst_tz = timedelta(hours=8)
-        now_cst = now_utc + cst_tz
-        today_date = now_cst.date()
+        if now_utc.tzinfo is not None:
+            now_utc = now_utc.astimezone(UTC)
+        # Convert UTC to CST / HKT (UTC+8)
+        now_local = (now_utc + timedelta(hours=8)).replace(tzinfo=None)
+        today_date = now_local.date()
 
         # 1. Trading day check
         is_trading = TradingCalendar.is_trading_day(today_date, self.market)
         if not is_trading:
             return False, f"Date {today_date} is not a trading day for {self.market.value}."
 
-        # 2. Market close + publication buffer check
-        # Earliest allowable trigger time = 15:00 + buffer_minutes
-        min_trigger_minute = self.MARKET_CLOSE_TIME_CST.minute + self.buffer_minutes
-        min_trigger_hour = self.MARKET_CLOSE_TIME_CST.hour + (min_trigger_minute // 60)
-        min_trigger_minute = min_trigger_minute % 60
-        earliest_trigger = time(min_trigger_hour, min_trigger_minute)
+        # 2. Market close + publication buffer check using full datetime arithmetic
+        #    so large buffers (e.g., buffer_minutes >= 540 crossing midnight) never overflow.
+        close_time = self.get_market_close_time()
+        market_close_dt = datetime.combine(today_date, close_time)
+        earliest_trigger_dt = market_close_dt + timedelta(minutes=self.buffer_minutes)
 
-        curr_time = now_cst.time()
-        if curr_time < earliest_trigger:
+        if now_local < earliest_trigger_dt:
+            threshold_str = (
+                earliest_trigger_dt.strftime("%H:%M")
+                if earliest_trigger_dt.date() == today_date
+                else earliest_trigger_dt.strftime("%Y-%m-%d %H:%M")
+            )
             return (
                 False,
-                f"Market publication buffer active: current CST time {curr_time.strftime('%H:%M')} "
-                f"is earlier than settlement threshold {earliest_trigger.strftime('%H:%M')} "
-                f"(buffer={self.buffer_minutes}m).",
+                f"Market publication buffer active: current CST time "
+                f"{now_local.strftime('%H:%M')} is earlier than settlement threshold "
+                f"{threshold_str} (buffer={self.buffer_minutes}m).",
             )
 
         return True, "Eligible for daily settlement sync."
@@ -108,4 +122,4 @@ class AcquisitionScheduler:
 
         self.task_manager.start_background_task(task_id)
         logger.info("Scheduled daily sync task %s initiated for %d symbols", task_id, len(symbols))
-        return task_id
+        return str(task_id)

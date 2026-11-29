@@ -7,8 +7,10 @@ import {
   Activity,
   RefreshCw,
   TriangleAlert,
+  Star,
+  X,
 } from 'lucide-react';
-import type { ColorScheme, QuoteResponse, Security } from '../types';
+import type { ColorScheme, QuoteResponse, Security, WatchlistItem } from '../types';
 import { fmtAmount, fmtDate, fmtPrice, fmtPct, fmtSigned, fmtVolume, tone } from '../lib/format';
 
 interface QuoteBoardProps {
@@ -21,6 +23,13 @@ interface QuoteBoardProps {
   sourceInterface: string;
   isLoading: boolean;
   activeTaskCount: number;
+  isWatchlisted: boolean;
+  watchlistItems: WatchlistItem[];
+  watchlistBusy?: boolean;
+  onToggleWatchlist: (symbol: string) => void;
+  onSelectSymbol: (symbol: string) => void;
+  onRemoveWatchlistItem: (symbol: string) => void;
+  onUpdateWatchlistBatch: () => void;
   onOpenUpdate: () => void;
   onOpenMonitor: () => void;
   onRefresh: () => void;
@@ -43,6 +52,13 @@ export const QuoteBoard: React.FC<QuoteBoardProps> = ({
   sourceInterface,
   isLoading,
   activeTaskCount,
+  isWatchlisted,
+  watchlistItems,
+  watchlistBusy = false,
+  onToggleWatchlist,
+  onSelectSymbol,
+  onRemoveWatchlistItem,
+  onUpdateWatchlistBatch,
   onOpenUpdate,
   onOpenMonitor,
   onRefresh,
@@ -91,6 +107,25 @@ export const QuoteBoard: React.FC<QuoteBoardProps> = ({
           <div className="identity__line">
             <span className="identity__symbol">{symbol}</span>
             <h1 className="identity__name">{name}</h1>
+            <button
+              type="button"
+              className="star-btn"
+              data-starred={isWatchlisted}
+              disabled={watchlistBusy || symbol === '—'}
+              onClick={() => onToggleWatchlist(symbol)}
+              title={isWatchlisted ? '移出自选股' : '加入自选股'}
+              aria-label={isWatchlisted ? '移出自选股' : '加入自选股'}
+              aria-pressed={isWatchlisted}
+            >
+              <Star
+                size={12}
+                style={
+                  isWatchlisted
+                    ? { color: 'var(--warn)', fill: 'var(--warn)' }
+                    : undefined
+                }
+              />
+            </button>
             {security?.market === 'CN_HK' ? (
               <span className="chip chip--warn" title="港股数据链路尚未通过生产级完整性验证">
                 <TriangleAlert size={10} />
@@ -196,6 +231,54 @@ export const QuoteBoard: React.FC<QuoteBoardProps> = ({
           </button>
         </div>
       </div>
+
+      {watchlistItems.length > 0 && (
+        <div className="watchlist-bar">
+          <div className="shell-bleed watchlist-bar__inner">
+            <span className="eyebrow shrink-0 flex items-center gap-1">
+              <Star size={10} style={{ color: 'var(--warn)', fill: 'var(--warn)' }} />
+              自选 ({watchlistItems.length})
+            </span>
+            <div className="watchlist-bar__list">
+              {watchlistItems.map((item) => (
+                <div
+                  key={item.symbol}
+                  className="watchlist-pill"
+                  data-active={item.symbol === symbol}
+                >
+                  <button
+                    type="button"
+                    className="watchlist-pill__pick"
+                    onClick={() => onSelectSymbol(item.symbol)}
+                    title={item.note ? `${item.symbol} · ${item.note}` : item.symbol}
+                  >
+                    <span className="num font-semibold">{item.symbol}</span>
+                    {item.name && <span className="text-warm-500">{item.name}</span>}
+                  </button>
+                  <button
+                    type="button"
+                    className="watchlist-pill__del"
+                    onClick={() => onRemoveWatchlistItem(item.symbol)}
+                    title={`移出 ${item.symbol}`}
+                    aria-label={`移出自选 ${item.symbol}`}
+                  >
+                    <X size={10} />
+                  </button>
+                </div>
+              ))}
+            </div>
+            <button
+              type="button"
+              className="btn btn--ghost shrink-0 h-6 px-2 text-[0.64rem]"
+              onClick={onUpdateWatchlistBatch}
+              title="将全部自选股填入更新面板"
+            >
+              <Download size={10} />
+              更新全部自选
+            </button>
+          </div>
+        </div>
+      )}
     </section>
   );
 };

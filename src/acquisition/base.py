@@ -14,7 +14,7 @@ from typing import Any
 
 import pandas as pd
 
-from src.core.entities import Market, Security, Timeframe
+from core.entities import Market, Security, Timeframe
 
 
 class VolumeUnit(StrEnum):

@@ -1,14 +1,18 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ZoomIn, ZoomOut, RotateCcw, ChartCandlestick, Loader2 } from 'lucide-react';
+import { ZoomIn, ZoomOut, RotateCcw, Loader2, Download } from 'lucide-react';
 import type {
   AdjustType,
   ColorScheme,
   IndicatorRow,
+  PredictionResult,
   SubChartIndicator,
+  ThemeMode,
   Timeframe,
 } from '../types';
 import { useElementSize } from '../hooks/useDisplay';
 import { clamp, fmtAmount, fmtDate, fmtPct, fmtPrice, fmtVolume, isNum } from '../lib/format';
+import { exportBarsIndicatorsToCsv } from '../lib/exportUtils';
+import { OnboardingEmptyState } from './OnboardingEmptyState';
 
 type Overlay = 'MA' | 'EMA' | 'BOLL' | 'NONE';
 
@@ -17,34 +21,110 @@ interface ChartWorkspaceProps {
   timeframe: Timeframe;
   adjType: AdjustType;
   colorScheme: ColorScheme;
+  theme: ThemeMode;
   symbol: string;
   qualityStatus: string;
   isLoading: boolean;
   viewKey: string;
+  hasSecurities: boolean;
+  hasApiToken: boolean;
+  prediction?: PredictionResult | null;
   onTimeframeChange: (tf: Timeframe) => void;
   onAdjTypeChange: (adj: AdjustType) => void;
   onColorSchemeChange: (cs: ColorScheme) => void;
+  onOpenProviders: () => void;
+  onOpenAuth: () => void;
+  onQuickDemoPull: () => void;
+  onCustomPull: () => void;
 }
 
-const MONO = '"Cascadia Mono","SFMono-Regular",Menlo,Consolas,monospace';
+interface ChartThemeTokens {
+  bg: string;
+  grid: string;
+  gridSoft: string;
+  axis: string;
+  crosshair: string;
+  tooltipBg: string;
+  tooltipInk: string;
+  lastTagInk: string;
+  up: string;
+  down: string;
+  ma5: string;
+  ma10: string;
+  ma20: string;
+  ma60: string;
+  boll: string;
+  volAlpha: number;
+  predLine: string;
+  predBand80: string;
+  predBand95: string;
+  predLabel: string;
+  fontMono: string;
+}
 
-const MA_STYLE: Array<{ key: keyof IndicatorRow; label: string; color: string }> = [
-  { key: 'ma_5', label: 'MA5', color: '#2D6C8E' },
-  { key: 'ma_10', label: 'MA10', color: '#B4552E' },
-  { key: 'ma_20', label: 'MA20', color: '#9A7B2F' },
-  { key: 'ma_60', label: 'MA60', color: '#7A7480' },
-];
+const DEFAULT_MONO = '"JetBrains Mono","Cascadia Mono","SF Mono",Consolas,ui-monospace,monospace';
 
-const EMA_STYLE: Array<{ key: keyof IndicatorRow; label: string; color: string }> = [
-  { key: 'ema_12', label: 'EMA12', color: '#2D6C8E' },
-  { key: 'ema_26', label: 'EMA26', color: '#B4552E' },
-];
+function cssVar(styles: CSSStyleDeclaration, name: string, fallback: string): string {
+  const val = styles.getPropertyValue(name).trim();
+  return val || fallback;
+}
 
-const BOLL_STYLE: Array<{ key: keyof IndicatorRow; label: string; color: string }> = [
-  { key: 'boll_upper', label: 'UP', color: '#9A7B2F' },
-  { key: 'boll_mid', label: 'MID', color: '#2D6C8E' },
-  { key: 'boll_lower', label: 'LOW', color: '#9A7B2F' },
-];
+export function readChartThemeTokens(colorScheme: ColorScheme): ChartThemeTokens {
+  if (typeof window === 'undefined' || typeof document === 'undefined') {
+    const up = colorScheme === 'CN' ? '#F85149' : '#3FB950';
+    const down = colorScheme === 'CN' ? '#3FB950' : '#F85149';
+    return {
+      bg: '#161B22',
+      grid: '#222832',
+      gridSoft: '#1C2129',
+      axis: '#8B949E',
+      crosshair: '#8B949E',
+      tooltipBg: '#2D333B',
+      tooltipInk: '#F0F6FC',
+      lastTagInk: '#FFFFFF',
+      up,
+      down,
+      ma5: '#58A6FF',
+      ma10: '#F78166',
+      ma20: '#E3B341',
+      ma60: '#BC8CFF',
+      boll: '#E3B341',
+      volAlpha: 0.62,
+      predLine: '#58A6FF',
+      predBand80: 'rgba(56, 139, 253, 0.22)',
+      predBand95: 'rgba(56, 139, 253, 0.1)',
+      predLabel: '#79C0FF',
+      fontMono: DEFAULT_MONO,
+    };
+  }
+  const styles = getComputedStyle(document.documentElement);
+  const upBase = cssVar(styles, '--up', '#F85149');
+  const downBase = cssVar(styles, '--down', '#3FB950');
+  const volAlphaRaw = parseFloat(styles.getPropertyValue('--chart-vol-alpha'));
+  return {
+    bg: cssVar(styles, '--chart-bg', '#161B22'),
+    grid: cssVar(styles, '--chart-grid', '#222832'),
+    gridSoft: cssVar(styles, '--chart-grid-soft', '#1C2129'),
+    axis: cssVar(styles, '--chart-axis', '#8B949E'),
+    crosshair: cssVar(styles, '--chart-crosshair', '#8B949E'),
+    tooltipBg: cssVar(styles, '--chart-tooltip-bg', '#2D333B'),
+    tooltipInk: cssVar(styles, '--chart-tooltip-ink', '#F0F6FC'),
+    lastTagInk: cssVar(styles, '--chart-last-tag-ink', '#FFFFFF'),
+    up: colorScheme === 'CN' ? upBase : downBase,
+    down: colorScheme === 'CN' ? downBase : upBase,
+    ma5: cssVar(styles, '--chart-ma5', '#58A6FF'),
+    ma10: cssVar(styles, '--chart-ma10', '#F78166'),
+    ma20: cssVar(styles, '--chart-ma20', '#E3B341'),
+    ma60: cssVar(styles, '--chart-ma60', '#BC8CFF'),
+    boll: cssVar(styles, '--chart-boll', '#E3B341'),
+    volAlpha: Number.isFinite(volAlphaRaw) ? clamp(volAlphaRaw, 0.2, 1) : 0.62,
+    predLine: cssVar(styles, '--chart-pred-line', '#58A6FF'),
+    predBand80: cssVar(styles, '--chart-pred-band-80', 'rgba(56, 139, 253, 0.22)'),
+    predBand95: cssVar(styles, '--chart-pred-band-95', 'rgba(56, 139, 253, 0.1)'),
+    predLabel: cssVar(styles, '--chart-pred-label', '#79C0FF'),
+    fontMono: cssVar(styles, '--font-mono', DEFAULT_MONO),
+  };
+}
 
 const SUB_TABS: SubChartIndicator[] = ['VOL', 'MACD', 'RSI', 'KDJ', 'ATR'];
 
@@ -69,10 +149,31 @@ const OVERLAYS: Array<{ id: Overlay; label: string }> = [
   { id: 'NONE', label: '无' },
 ];
 
-function overlaySeries(overlay: Overlay) {
-  if (overlay === 'MA') return MA_STYLE;
-  if (overlay === 'EMA') return EMA_STYLE;
-  if (overlay === 'BOLL') return BOLL_STYLE;
+function overlaySeries(
+  overlay: Overlay,
+  tokens: ChartThemeTokens,
+): Array<{ key: keyof IndicatorRow; label: string; color: string }> {
+  if (overlay === 'MA') {
+    return [
+      { key: 'ma_5', label: 'MA5', color: tokens.ma5 },
+      { key: 'ma_10', label: 'MA10', color: tokens.ma10 },
+      { key: 'ma_20', label: 'MA20', color: tokens.ma20 },
+      { key: 'ma_60', label: 'MA60', color: tokens.ma60 },
+    ];
+  }
+  if (overlay === 'EMA') {
+    return [
+      { key: 'ema_12', label: 'EMA12', color: tokens.ma5 },
+      { key: 'ema_26', label: 'EMA26', color: tokens.ma10 },
+    ];
+  }
+  if (overlay === 'BOLL') {
+    return [
+      { key: 'boll_upper', label: 'UP', color: tokens.boll },
+      { key: 'boll_mid', label: 'MID', color: tokens.ma5 },
+      { key: 'boll_lower', label: 'LOW', color: tokens.boll },
+    ];
+  }
   return [];
 }
 
@@ -81,13 +182,21 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
   timeframe,
   adjType,
   colorScheme,
+  theme,
   symbol,
   qualityStatus,
   isLoading,
   viewKey,
+  hasSecurities,
+  hasApiToken,
+  prediction,
   onTimeframeChange,
   onAdjTypeChange,
   onColorSchemeChange,
+  onOpenProviders,
+  onOpenAuth,
+  onQuickDemoPull,
+  onCustomPull,
 }) => {
   const { ref: stageRef, size } = useElementSize<HTMLDivElement>();
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -107,8 +216,9 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
   });
   const zoomedRef = useRef(false);
 
-  const upColor = colorScheme === 'CN' ? '#DC2626' : '#16A34A';
-  const downColor = colorScheme === 'CN' ? '#16A34A' : '#DC2626';
+  const chartTheme = useMemo(() => readChartThemeTokens(colorScheme), [colorScheme, theme]);
+  const upColor = chartTheme.up;
+  const downColor = chartTheme.down;
 
   const total = bars.length;
   const count = clamp(visibleCount, 15, Math.max(15, total));
@@ -141,8 +251,17 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
 
   const hoverBar = hoverIndex !== null ? visibleBars[hoverIndex] : undefined;
   const legendBar = hoverBar ?? visibleBars[visibleBars.length - 1];
-  const series = useMemo(() => overlaySeries(overlay), [overlay]);
+  const series = useMemo(() => overlaySeries(overlay, chartTheme), [overlay, chartTheme]);
   const span = visibleBars.length;
+  const activePrediction =
+    prediction &&
+    prediction.symbol.toUpperCase() === symbol.toUpperCase() &&
+    visibleBars.length > 0 &&
+    safeOffset === 0
+      ? prediction
+      : null;
+  const projSlots = activePrediction ? clamp(activePrediction.horizon, 5, 14) : 0;
+  const totalSlots = visibleBars.length + projSlots;
   const rangeLabel =
     span > 0 ? fmtDate(visibleBars[0].ts) + ' → ' + fmtDate(visibleBars[span - 1].ts) : '—';
 
@@ -168,7 +287,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
     if (!ctx) return;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, width, height);
-    ctx.fillStyle = '#FFFFFF';
+    ctx.fillStyle = chartTheme.bg;
     ctx.fillRect(0, 0, width, height);
 
     const fs = parseFloat(getComputedStyle(document.documentElement).fontSize) || 14;
@@ -191,7 +310,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
     if (priceH < 40) return;
 
     const labelPx = (fs * 0.64).toFixed(1) + 'px ';
-    ctx.font = '500 ' + labelPx + MONO;
+    ctx.font = '500 ' + labelPx + chartTheme.fontMono;
     ctx.textBaseline = 'middle';
 
     // Empty state is rendered as DOM (crisper type); the canvas stays blank.
@@ -210,6 +329,24 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
           if (v > max) max = v;
         }
       }
+    }
+    const anchorClose = visibleBars[visibleBars.length - 1].close;
+    const predProjection = activePrediction
+      ? {
+          targetClose: anchorClose * (1 + activePrediction.point_estimate),
+          up80: anchorClose * (1 + activePrediction.upper_bound),
+          lo80: anchorClose * (1 + activePrediction.lower_bound),
+          up95:
+            anchorClose *
+            (1 + (activePrediction.upper_bound_95 ?? activePrediction.upper_bound * 1.45)),
+          lo95:
+            anchorClose *
+            (1 + (activePrediction.lower_bound_95 ?? activePrediction.lower_bound * 1.45)),
+        }
+      : null;
+    if (predProjection) {
+      min = Math.min(min, predProjection.lo95, predProjection.lo80, predProjection.targetClose);
+      max = Math.max(max, predProjection.up95, predProjection.up80, predProjection.targetClose);
     }
     if (!Number.isFinite(min) || !Number.isFinite(max)) return;
     const padY = (max - min) * 0.07 || Math.max(max * 0.01, 0.01);
@@ -258,7 +395,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
     const subY = (value: number) =>
       subBottom - ((clamp(value, subMin, subMax) - subMin) / (subMax - subMin || 1)) * subH;
 
-    const barSpace = (x1 - x0) / visibleBars.length;
+    const barSpace = (x1 - x0) / Math.max(1, totalSlots);
     const bodyW = clamp(barSpace * 0.62, 1, fs * 0.9);
     const cx = (i: number) => x0 + i * barSpace + barSpace / 2;
 
@@ -266,8 +403,8 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
     const steps = priceH > 300 ? 6 : priceH > 180 ? 5 : 4;
     ctx.setLineDash([1, 4]);
     ctx.lineWidth = 1;
-    ctx.strokeStyle = '#F0ECE3';
-    ctx.fillStyle = '#A6A198';
+    ctx.strokeStyle = chartTheme.grid;
+    ctx.fillStyle = chartTheme.axis;
     ctx.textAlign = 'left';
     for (let i = 0; i <= steps; i++) {
       const y = Math.round(priceTop + (priceH / steps) * i) + 0.5;
@@ -283,7 +420,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
     // ---- date ticks + vertical grid ----------------------------------
     const tickCount = clamp(Math.floor((x1 - x0) / (fs * 7.2)), 3, 12);
     const tickStep = Math.max(1, Math.floor(visibleBars.length / tickCount));
-    ctx.strokeStyle = '#F5F2EC';
+    ctx.strokeStyle = chartTheme.gridSoft;
     ctx.setLineDash([1, 5]);
     for (let i = visibleBars.length - 1; i >= 0; i -= tickStep) {
       const x = Math.round(cx(i)) + 0.5;
@@ -296,7 +433,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       ctx.stroke();
     }
     ctx.setLineDash([]);
-    ctx.fillStyle = '#A6A198';
+    ctx.fillStyle = chartTheme.axis;
     ctx.textAlign = 'center';
     for (let i = visibleBars.length - 1; i >= 0; i -= tickStep) {
       const x = cx(i);
@@ -363,8 +500,66 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       }
     }
 
+    // ---- right-side prediction fan bands (80% / 95% confidence cone) --
+    if (activePrediction && predProjection && projSlots > 0) {
+      const anchorX = cx(visibleBars.length - 1);
+      const targetX = Math.min(x1 - fs * 0.35, cx(visibleBars.length - 1 + projSlots));
+      const yAnchor = priceY(anchorClose);
+      const yTarget = priceY(predProjection.targetClose);
+      const yUp80 = priceY(predProjection.up80);
+      const yLo80 = priceY(predProjection.lo80);
+      const yUp95 = priceY(predProjection.up95);
+      const yLo95 = priceY(predProjection.lo95);
+
+      ctx.save();
+      // 95% confidence band
+      ctx.fillStyle = chartTheme.predBand95;
+      ctx.beginPath();
+      ctx.moveTo(anchorX, yAnchor);
+      ctx.lineTo(targetX, yUp95);
+      ctx.lineTo(targetX, yLo95);
+      ctx.closePath();
+      ctx.fill();
+
+      // 80% confidence band
+      ctx.fillStyle = chartTheme.predBand80;
+      ctx.beginPath();
+      ctx.moveTo(anchorX, yAnchor);
+      ctx.lineTo(targetX, yUp80);
+      ctx.lineTo(targetX, yLo80);
+      ctx.closePath();
+      ctx.fill();
+
+      // Central predicted trajectory
+      ctx.strokeStyle = chartTheme.predLine;
+      ctx.lineWidth = 1.6;
+      ctx.setLineDash([4, 3]);
+      ctx.beginPath();
+      ctx.moveTo(anchorX, yAnchor);
+      ctx.lineTo(targetX, yTarget);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // Target node & research reference callout
+      ctx.fillStyle = chartTheme.predLine;
+      ctx.beginPath();
+      ctx.arc(targetX, yTarget, 2.8, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.font = '600 ' + (fs * 0.58).toFixed(1) + 'px ' + chartTheme.fontMono;
+      ctx.fillStyle = chartTheme.predLabel;
+      ctx.textAlign = 'right';
+      const labelY = clamp(yTarget - fs * 0.65, priceTop + fs * 0.65, priceBottom - fs * 0.65);
+      ctx.fillText(
+        `研究参考 ${activePrediction.horizon}D · ${fmtPrice(predProjection.targetClose)}`,
+        targetX,
+        labelY,
+      );
+      ctx.restore();
+    }
+
     // ---- sub chart ----------------------------------------------------
-    ctx.strokeStyle = '#EDE9E0';
+    ctx.strokeStyle = chartTheme.grid;
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(x0, Math.round(subBottom) + 0.5);
@@ -377,16 +572,16 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
         const up = bar.close >= bar.open;
         const y = subY(bar.volume);
         ctx.fillStyle = up ? upColor : downColor;
-        ctx.globalAlpha = 0.55;
+        ctx.globalAlpha = chartTheme.volAlpha;
         ctx.fillRect(Math.round(cx(i) - bodyW / 2), y, Math.max(1, Math.round(bodyW)), Math.max(1, subBottom - y));
         ctx.globalAlpha = 1;
       }
-      ctx.fillStyle = '#A6A198';
+      ctx.fillStyle = chartTheme.axis;
       ctx.textAlign = 'left';
       ctx.fillText(fmtVolume(subMax), x1 + fs * 0.4, subTop + fs * 0.4);
     } else if (sub === 'MACD') {
       const zero = subY(0);
-      ctx.strokeStyle = '#DFD9CE';
+      ctx.strokeStyle = chartTheme.grid;
       ctx.setLineDash([2, 3]);
       ctx.beginPath();
       ctx.moveTo(x0, Math.round(zero) + 0.5);
@@ -398,33 +593,33 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
         if (!isNum(hist)) continue;
         const y = subY(hist);
         ctx.fillStyle = hist >= 0 ? upColor : downColor;
-        ctx.globalAlpha = 0.55;
+        ctx.globalAlpha = chartTheme.volAlpha;
         ctx.fillRect(Math.round(cx(i) - bodyW / 2), Math.min(y, zero), Math.max(1, Math.round(bodyW)), Math.max(1, Math.abs(zero - y)));
         ctx.globalAlpha = 1;
       }
-      drawLine('macd_dif', '#2D6C8E', 1.2, 'sub');
-      drawLine('macd_dea', '#B4552E', 1.2, 'sub');
+      drawLine('macd_dif', chartTheme.ma5, 1.2, 'sub');
+      drawLine('macd_dea', chartTheme.ma10, 1.2, 'sub');
     } else if (sub === 'RSI') {
       for (const level of [20, 80]) {
         const y = Math.round(subY(level)) + 0.5;
-        ctx.strokeStyle = '#E7E1D6';
+        ctx.strokeStyle = chartTheme.grid;
         ctx.setLineDash([2, 3]);
         ctx.beginPath();
         ctx.moveTo(x0, y);
         ctx.lineTo(x1, y);
         ctx.stroke();
         ctx.setLineDash([]);
-        ctx.fillStyle = '#A6A198';
+        ctx.fillStyle = chartTheme.axis;
         ctx.textAlign = 'left';
         ctx.fillText(String(level), x1 + fs * 0.4, y);
       }
-      drawLine('rsi_6', '#2D6C8E', 1.2, 'sub');
-      drawLine('rsi_12', '#9A7B2F', 1.2, 'sub');
-      drawLine('rsi_24', '#7A7480', 1.2, 'sub');
+      drawLine('rsi_6', chartTheme.ma5, 1.2, 'sub');
+      drawLine('rsi_12', chartTheme.ma20, 1.2, 'sub');
+      drawLine('rsi_24', chartTheme.ma60, 1.2, 'sub');
     } else if (sub === 'KDJ') {
       for (const level of [20, 80]) {
         const y = Math.round(subY(level)) + 0.5;
-        ctx.strokeStyle = '#E7E1D6';
+        ctx.strokeStyle = chartTheme.grid;
         ctx.setLineDash([2, 3]);
         ctx.beginPath();
         ctx.moveTo(x0, y);
@@ -432,12 +627,12 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
         ctx.stroke();
         ctx.setLineDash([]);
       }
-      drawLine('kdj_k', '#2D6C8E', 1.2, 'sub');
-      drawLine('kdj_d', '#9A7B2F', 1.2, 'sub');
-      drawLine('kdj_j', '#B4552E', 1.2, 'sub');
+      drawLine('kdj_k', chartTheme.ma5, 1.2, 'sub');
+      drawLine('kdj_d', chartTheme.ma20, 1.2, 'sub');
+      drawLine('kdj_j', chartTheme.ma10, 1.2, 'sub');
     } else {
-      drawLine('atr_14', '#7A7480', 1.3, 'sub');
-      ctx.fillStyle = '#A6A198';
+      drawLine('atr_14', chartTheme.ma60, 1.3, 'sub');
+      ctx.fillStyle = chartTheme.axis;
       ctx.textAlign = 'left';
       ctx.fillText(fmtPrice(subMax), x1 + fs * 0.4, subTop + fs * 0.4);
     }
@@ -457,14 +652,14 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       ctx.globalAlpha = 1;
       const tag = fmtPrice(last.close);
       const color = last.close >= last.open ? upColor : downColor;
-      ctx.font = '600 ' + (fs * 0.64).toFixed(1) + 'px ' + MONO;
+      ctx.font = '600 ' + (fs * 0.64).toFixed(1) + 'px ' + chartTheme.fontMono;
       const tw = ctx.measureText(tag).width + fs * 0.55;
       const th = fs * 0.98;
       ctx.fillStyle = color;
       ctx.beginPath();
       ctx.roundRect(x1 + 3, y - th / 2, Math.min(tw, axisW - 4), th, 2);
       ctx.fill();
-      ctx.fillStyle = '#FFFFFF';
+      ctx.fillStyle = chartTheme.lastTagInk;
       ctx.textAlign = 'left';
       ctx.fillText(tag, x1 + 3 + fs * 0.28, y + 0.5);
     }
@@ -472,7 +667,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
     // ---- crosshair ----------------------------------------------------
     if (hoverBar && cursor) {
       const x = Math.round(cx(hoverIndex as number)) + 0.5;
-      ctx.strokeStyle = '#4D4A45';
+      ctx.strokeStyle = chartTheme.crosshair;
       ctx.lineWidth = 1;
       ctx.setLineDash([3, 3]);
       ctx.beginPath();
@@ -495,14 +690,14 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       } else {
         tagText = fmtPrice(subMin + ((subBottom - yLine) / subH) * (subMax - subMin));
       }
-      ctx.font = '500 ' + (fs * 0.64).toFixed(1) + 'px ' + MONO;
+      ctx.font = '500 ' + (fs * 0.64).toFixed(1) + 'px ' + chartTheme.fontMono;
       const tw = Math.min(ctx.measureText(tagText).width + fs * 0.55, axisW - 4);
       const th = fs * 0.98;
-      ctx.fillStyle = '#33322F';
+      ctx.fillStyle = chartTheme.tooltipBg;
       ctx.beginPath();
       ctx.roundRect(x1 + 3, yLine - th / 2, tw, th, 2);
       ctx.fill();
-      ctx.fillStyle = '#FFFFFF';
+      ctx.fillStyle = chartTheme.tooltipInk;
       ctx.textAlign = 'left';
       ctx.fillText(tagText, x1 + 3 + fs * 0.28, yLine + 0.5);
 
@@ -510,11 +705,11 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       const dtext = fmtDate(hoverBar.ts);
       const dw = ctx.measureText(dtext).width + fs * 0.7;
       const dx = clamp(x - dw / 2, x0, x1 - dw);
-      ctx.fillStyle = '#33322F';
+      ctx.fillStyle = chartTheme.tooltipBg;
       ctx.beginPath();
       ctx.roundRect(dx, height - dateH + 1, dw, dateH - 3, 2);
       ctx.fill();
-      ctx.fillStyle = '#FFFFFF';
+      ctx.fillStyle = chartTheme.tooltipInk;
       ctx.textAlign = 'center';
       ctx.fillText(dtext, dx + dw / 2, height - dateH / 2);
     }
@@ -524,8 +719,12 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
     overlay,
     sub,
     series,
+    chartTheme,
     upColor,
     downColor,
+    activePrediction,
+    projSlots,
+    totalSlots,
     hoverBar,
     hoverIndex,
     cursor,
@@ -591,8 +790,9 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
     const x0 = fs * 0.35;
     const x1 = rect.width - axisW;
     if (x < x0 || x > x1 || visibleBars.length === 0) return { x, y, index: null as number | null };
-    const barSpace = (x1 - x0) / visibleBars.length;
-    const index = clamp(Math.floor((x - x0) / barSpace), 0, visibleBars.length - 1);
+    const barSpace = (x1 - x0) / Math.max(1, totalSlots);
+    const rawIndex = Math.floor((x - x0) / barSpace);
+    const index = rawIndex >= 0 && rawIndex < visibleBars.length ? rawIndex : null;
     return { x, y, index };
   };
 
@@ -615,7 +815,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       const axisW = Math.max(46, fs * 3.55);
       const x0 = fs * 0.35;
       const x1 = rect.width - axisW;
-      const barSpace = (x1 - x0) / Math.max(1, visibleBars.length);
+      const barSpace = (x1 - x0) / Math.max(1, totalSlots);
       const shift = Math.round((event.clientX - dragRef.current.startX) / barSpace);
       setOffset(
         clamp(dragRef.current.startOffset + shift, 0, Math.max(0, bars.length - visibleBars.length)),
@@ -657,30 +857,30 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
     const bar = legendBar;
     if (!bar) return [] as Array<{ label: string; color: string; value: string }>;
     if (sub === 'VOL') {
-      return [{ label: 'VOL', color: '#9C978E', value: fmtVolume(bar.volume) }];
+      return [{ label: 'VOL', color: chartTheme.axis, value: fmtVolume(bar.volume) }];
     }
     if (sub === 'MACD') {
       return [
-        { label: 'DIF', color: '#2D6C8E', value: isNum(bar.macd_dif) ? fmtPrice(bar.macd_dif, 3) : '—' },
-        { label: 'DEA', color: '#B4552E', value: isNum(bar.macd_dea) ? fmtPrice(bar.macd_dea, 3) : '—' },
-        { label: 'HIST', color: '#9C978E', value: isNum(bar.macd_hist) ? fmtPrice(bar.macd_hist, 3) : '—' },
+        { label: 'DIF', color: chartTheme.ma5, value: isNum(bar.macd_dif) ? fmtPrice(bar.macd_dif, 3) : '—' },
+        { label: 'DEA', color: chartTheme.ma10, value: isNum(bar.macd_dea) ? fmtPrice(bar.macd_dea, 3) : '—' },
+        { label: 'HIST', color: chartTheme.axis, value: isNum(bar.macd_hist) ? fmtPrice(bar.macd_hist, 3) : '—' },
       ];
     }
     if (sub === 'RSI') {
       return [
-        { label: 'RSI6', color: '#2D6C8E', value: isNum(bar.rsi_6) ? fmtPrice(bar.rsi_6, 1) : '—' },
-        { label: 'RSI12', color: '#9A7B2F', value: isNum(bar.rsi_12) ? fmtPrice(bar.rsi_12, 1) : '—' },
-        { label: 'RSI24', color: '#7A7480', value: isNum(bar.rsi_24) ? fmtPrice(bar.rsi_24, 1) : '—' },
+        { label: 'RSI6', color: chartTheme.ma5, value: isNum(bar.rsi_6) ? fmtPrice(bar.rsi_6, 1) : '—' },
+        { label: 'RSI12', color: chartTheme.ma20, value: isNum(bar.rsi_12) ? fmtPrice(bar.rsi_12, 1) : '—' },
+        { label: 'RSI24', color: chartTheme.ma60, value: isNum(bar.rsi_24) ? fmtPrice(bar.rsi_24, 1) : '—' },
       ];
     }
     if (sub === 'KDJ') {
       return [
-        { label: 'K', color: '#2D6C8E', value: isNum(bar.kdj_k) ? fmtPrice(bar.kdj_k, 1) : '—' },
-        { label: 'D', color: '#9A7B2F', value: isNum(bar.kdj_d) ? fmtPrice(bar.kdj_d, 1) : '—' },
-        { label: 'J', color: '#B4552E', value: isNum(bar.kdj_j) ? fmtPrice(bar.kdj_j, 1) : '—' },
+        { label: 'K', color: chartTheme.ma5, value: isNum(bar.kdj_k) ? fmtPrice(bar.kdj_k, 1) : '—' },
+        { label: 'D', color: chartTheme.ma20, value: isNum(bar.kdj_d) ? fmtPrice(bar.kdj_d, 1) : '—' },
+        { label: 'J', color: chartTheme.ma10, value: isNum(bar.kdj_j) ? fmtPrice(bar.kdj_j, 1) : '—' },
       ];
     }
-    return [{ label: 'ATR14', color: '#7A7480', value: isNum(bar.atr_14) ? fmtPrice(bar.atr_14) : '—' }];
+    return [{ label: 'ATR14', color: chartTheme.ma60, value: isNum(bar.atr_14) ? fmtPrice(bar.atr_14) : '—' }];
   })();
 
   // Vertical placement of the sub legend mirrors the canvas geometry above.
@@ -827,6 +1027,18 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
               <RotateCcw size={13} />
             </button>
           </div>
+
+          <button
+            type="button"
+            className="btn btn--ghost h-[1.55rem] px-2 text-[0.64rem]"
+            disabled={bars.length === 0}
+            onClick={() => exportBarsIndicatorsToCsv(symbol, timeframe, adjType, bars)}
+            title="导出当前周期 OHLCV 与技术指标 CSV（UTF-8 BOM）"
+            aria-label="导出 CSV"
+          >
+            <Download size={11} />
+            <span className="hidden xl:inline">导出 CSV</span>
+          </button>
         </div>
       </div>
 
@@ -851,19 +1063,19 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
           <>
             <div className="chart-legend">
               <span className="legend-item">
-                <span className="eyebrow" style={{ color: '#9C978E' }}>
+                <span className="eyebrow" style={{ color: 'var(--ink-faint)' }}>
                   {symbol}
                 </span>
               </span>
               {legendItems.map((item) => (
                 <span className="legend-item" key={item.label}>
                   <span className="legend-swatch" style={{ background: item.color }} />
-                  <span style={{ color: '#8C877E' }}>{item.label}</span>
-                  <span style={{ color: '#33322F', fontWeight: 500 }}>{item.value}</span>
+                  <span style={{ color: 'var(--ink-muted)' }}>{item.label}</span>
+                  <span style={{ color: 'var(--ink)', fontWeight: 500 }}>{item.value}</span>
                 </span>
               ))}
               <span className="legend-item chart-range" style={{ marginLeft: 'auto' }}>
-                <span style={{ color: '#B4AFA7' }}>{rangeLabel}</span>
+                <span style={{ color: 'var(--ink-faint)' }}>{rangeLabel}</span>
               </span>
             </div>
 
@@ -871,8 +1083,8 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
               {subLegend.map((item) => (
                 <span className="legend-item" key={item.label}>
                   <span className="legend-swatch" style={{ background: item.color }} />
-                  <span style={{ color: '#8C877E' }}>{item.label}</span>
-                  <span style={{ color: '#33322F', fontWeight: 500 }}>{item.value}</span>
+                  <span style={{ color: 'var(--ink-muted)' }}>{item.label}</span>
+                  <span style={{ color: 'var(--ink)', fontWeight: 500 }}>{item.value}</span>
                 </span>
               ))}
             </div>
@@ -880,19 +1092,20 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
         )}
 
         {visibleBars.length === 0 && !isLoading && (
-          <div className="empty-state">
-            <div className="empty-state__badge">
-              <ChartCandlestick size={16} strokeWidth={1.6} />
-            </div>
-            <div className="empty-state__title">暂无本地真实行情</div>
-            <div className="empty-state__hint">
-              该标的尚未入库，或本地存储未通过质量校验（{qualityStatus}）。系统严格禁止展示合成演示 K 线。
-            </div>
-          </div>
+          <OnboardingEmptyState
+            mode={hasSecurities ? 'single_symbol' : 'cold_start'}
+            symbol={symbol}
+            hasApiToken={hasApiToken}
+            qualityStatus={qualityStatus}
+            onOpenProviders={onOpenProviders}
+            onOpenAuth={onOpenAuth}
+            onQuickDemoPull={onQuickDemoPull}
+            onCustomPull={onCustomPull}
+          />
         )}
 
         {isLoading && (
-          <div className="absolute inset-x-0 top-0 z-10 flex items-center gap-1.5 bg-white/85 px-2 py-1">
+          <div className="chart-loading-bar">
             <Loader2 size={11} className="spin text-warm-500" />
             <span className="eyebrow">LOADING · 正在读取本地存储</span>
           </div>

@@ -18,7 +18,9 @@ import pandas as pd
 import pytest
 from fastapi.testclient import TestClient
 
-from adapters.akshare_adapter import AKShareAdapter
+from acquisition.providers.akshare_provider import AKShareProvider
+from acquisition.registry import ProviderRegistry
+from acquisition.service import AcquisitionService
 from api.app import create_app
 from api.v1.market import (
     _bars_cache,
@@ -31,7 +33,6 @@ from core.entities import (
     Timeframe,
 )
 from storage.composite_engine import CompositeStorageEngine
-from storage.sqlite_meta import SQLiteMetadataManager
 
 
 @pytest.fixture
@@ -59,64 +60,77 @@ def temp_dirs(tmp_path: Path):
 
 
 @pytest.mark.asyncio
-async def test_raw_response_archival_and_sqlite(temp_dirs):
+async def test_raw_response_archival_and_sqlite(temp_dirs, monkeypatch: pytest.MonkeyPatch):
     """Verify raw response is hashed, dumped to disk (if configured), and saved in SQLite."""
+    import sys
+    from types import SimpleNamespace
+
     db_path = temp_dirs["db_path"]
-    sqlite = SQLiteMetadataManager(db_path=db_path)
-    await sqlite.connect()
-
     raw_dir = temp_dirs["raw"]
-    adapter = AKShareAdapter(max_retries=1, raw_storage_dir=raw_dir)
+    engine = CompositeStorageEngine(data_root=temp_dirs["root"], meta_db_path=db_path)
+    await engine.initialise()
+    try:
+        registry = ProviderRegistry(environment="development", allow_mock=False)
+        registry.register(AKShareProvider(max_retries=1))
+        service = AcquisitionService(registry=registry, storage=engine, raw_storage_dir=raw_dir)
 
-    # Mock EastMoney response
-    mock_df = pd.DataFrame(
-        [
-            {
-                "日期": "2026-01-05",
-                "开盘": 100.0,
-                "收盘": 105.0,
-                "最高": 108.0,
-                "最低": 99.0,
-                "成交量": 100000.0,
-                "成交额": 10300000.0,
-            },
-            {
-                "日期": "2026-01-06",
-                "开盘": 105.0,
-                "收盘": 102.0,
-                "最高": 107.0,
-                "最低": 101.0,
-                "成交量": 90000.0,
-                "成交额": 9200000.0,
-            },
-        ]
-    )
+        # Mock EastMoney response (volume in lots -> * 100 shares matches ~10.3M amount)
+        mock_df = pd.DataFrame(
+            [
+                {
+                    "日期": "2026-01-05",
+                    "开盘": 100.0,
+                    "收盘": 105.0,
+                    "最高": 108.0,
+                    "最低": 99.0,
+                    "成交量": 1000.0,
+                    "成交额": 10300000.0,
+                },
+                {
+                    "日期": "2026-01-06",
+                    "开盘": 105.0,
+                    "收盘": 102.0,
+                    "最高": 107.0,
+                    "最低": 101.0,
+                    "成交量": 900.0,
+                    "成交额": 9200000.0,
+                },
+            ]
+        )
 
-    with patch("akshare.stock_zh_a_hist", return_value=mock_df):
+        fake_ak = SimpleNamespace(stock_zh_a_hist_em=lambda **_kwargs: mock_df)
+        monkeypatch.setitem(sys.modules, "akshare", fake_ak)
+
         start = datetime(2026, 1, 1, tzinfo=UTC)
         end = datetime(2026, 1, 10, tzinfo=UTC)
-        bars, archive = await adapter.fetch_bars_with_archive("600519.SH", Timeframe.D1, start, end)
+        bars, _spec, archive = await service.acquire_bars(
+            "600519.SH",
+            Timeframe.D1,
+            start,
+            end,
+            provider_preference="akshare",
+            save_to_storage=False,
+        )
 
-    assert len(bars) == 2
-    assert archive is not None
-    assert archive.symbol == "600519.SH"
-    assert archive.row_count == 2
-    assert archive.response_status == "SUCCESS"
-    assert archive.source_interface == "akshare:stock_zh_a_hist"
-    assert len(archive.raw_response_hash) == 64
-    assert len(archive.normalized_data_hash) == 64
-    assert Path(archive.raw_payload_path).exists()
+        assert len(bars) == 2
+        assert archive is not None
+        assert archive.symbol == "600519.SH"
+        assert archive.row_count == 2
+        assert archive.response_status == "OK"
+        assert archive.source_interface == "akshare:stock_zh_a_hist"
+        assert len(archive.raw_response_hash) == 64
+        assert len(archive.normalized_data_hash) == 64
+        assert Path(archive.raw_payload_path).exists()
 
-    # Save to SQLite and query back
-    await sqlite.insert_raw_response_archive(archive)
-    records = await sqlite.get_raw_response_archives("600519.SH")
-    assert len(records) == 1
-    rec = records[0]
-    assert rec.raw_response_hash == archive.raw_response_hash
-    assert rec.normalized_data_hash == archive.normalized_data_hash
-    assert rec.row_count == 2
-
-    await sqlite.close()
+        # Verify SQLite archival persisted automatically by AcquisitionService
+        records = await engine.sqlite.get_raw_response_archives("600519.SH")
+        assert len(records) == 1
+        rec = records[0]
+        assert rec.raw_response_hash == archive.raw_response_hash
+        assert rec.normalized_data_hash == archive.normalized_data_hash
+        assert rec.row_count == 2
+    finally:
+        await engine.close()
 
 
 # =========================================================================== #

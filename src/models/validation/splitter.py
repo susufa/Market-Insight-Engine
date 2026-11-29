@@ -45,6 +45,7 @@ class TimeSeriesSplitter:
         step_size: int | None = None,
         gap_size: int = 5,
         mode: Literal["expanding", "rolling"] = "expanding",
+        label_horizon: int | None = None,
     ) -> None:
         if min_train_size <= 0:
             raise ValueError(f"min_train_size must be positive, got {min_train_size}")
@@ -52,12 +53,18 @@ class TimeSeriesSplitter:
             raise ValueError(f"test_size must be positive, got {test_size}")
         if gap_size < 0:
             raise ValueError(f"gap_size cannot be negative, got {gap_size}")
+        if label_horizon is not None and label_horizon >= 1 and gap_size < label_horizon:
+            raise ValueError(
+                f"Purging violation: gap_size ({gap_size}) must be >= label_horizon "
+                f"({label_horizon}) to prevent forward return label overlap into test folds."
+            )
 
         self.min_train_size = min_train_size
         self.test_size = test_size
         self.step_size = step_size if step_size is not None else test_size
         self.gap_size = gap_size
         self.mode = mode
+        self.label_horizon = label_horizon
 
     def get_n_splits(self, n_samples: int) -> int:
         """Calculate the total number of walk-forward folds."""

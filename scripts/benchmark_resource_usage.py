@@ -1,32 +1,27 @@
 """
 scripts/benchmark_resource_usage.py
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-Comprehensive 100-iteration resource usage benchmark for MIE_V0.60.
+Comprehensive 100-iteration resource usage benchmark for Market Insight Engine.
 Measures memory (tracemalloc heap), peak allocations, cache stability,
 and write/read/indicator processing latency.
-
-Saves structured evidence to docs/STEP6/evidence/LONG_RUNNING/benchmark_resource_usage.json.
 """
 
 import asyncio
 import json
 import shutil
-import sys
 import tempfile
 import time
 import tracemalloc
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from analysis.indicators.engine import IndicatorEngine
+from api.v1.market import _bars_cache
+from core.entities import AdjustType, DataOrigin, MarketBar, Timeframe
+from storage.composite_engine import CompositeStorageEngine
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(PROJECT_ROOT))
-
-from src.analysis.indicators.engine import IndicatorEngine  # noqa: E402
-from src.api.v1.market import _bars_cache  # noqa: E402
-from src.core.entities import AdjustType, DataOrigin, MarketBar, Timeframe  # noqa: E402
-from src.storage.composite_engine import CompositeStorageEngine  # noqa: E402
-
-EVIDENCE_DIR = PROJECT_ROOT / "docs" / "STEP6" / "evidence" / "LONG_RUNNING"
+EVIDENCE_DIR = PROJECT_ROOT / "reports" / "benchmarks"
 
 
 async def run_benchmark(iterations: int = 100) -> dict:

@@ -6,14 +6,14 @@ Verification of Directive 3: MockProvider Production Environment Isolation.
 
 import pytest
 
-from src.acquisition.providers.akshare_provider import AKShareProvider
-from src.acquisition.providers.mock_provider import MockProvider
-from src.acquisition.registry import (
+from acquisition.providers.akshare_provider import AKShareProvider
+from acquisition.providers.mock_provider import MockProvider
+from acquisition.registry import (
     ProviderNotFoundError,
     ProviderRegistrationError,
     ProviderRegistry,
 )
-from src.core.entities import Market
+from core.entities import Market
 
 
 def test_mock_provider_blocked_in_production():

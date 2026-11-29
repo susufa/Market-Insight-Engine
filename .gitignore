@@ -2,12 +2,13 @@
 #  .gitignore – Market Insight Engine
 # ============================================================
 
-# --- Sensitive configuration ---
+# --- Sensitive configuration & ephemeral runtime credentials ---
 .env
 .env.*
 !.env.example
+.runtime/
 
-# --- Python ---
+# --- Python packaging & bytecode ---
 __pycache__/
 *.py[cod]
 *.pyd
@@ -15,50 +16,52 @@ __pycache__/
 .Python
 *.egg
 *.egg-info/
+src/*.egg-info/
 dist/
 build/
 .eggs/
 site-packages/
 
-# --- Virtual Environments & Local Cache ---
+# --- Virtual environments & unified local cache (.cache/) ---
+# Note: data/ stays at project root; web/node_modules/ stays inside web/.
 .venv/
 venv/
 env/
 .cache/
 web/.npm-cache/
 
-# --- Test & Coverage Reports ---
+# --- Legacy & tool-specific cache / coverage / audit outputs ---
 reports/
+artifacts/
+backups/
 .coverage
 htmlcov/
 .pytest_cache/
-
-# --- Mypy / Ruff Cache ---
 .mypy_cache/
 .ruff_cache/
+tsconfig.tsbuildinfo
 
-# --- Local Data & model artifacts (never commit) ---
+# --- Local data, models & evaluation outputs (never commit) ---
 data/
 
-# --- Logs ---
+# --- Logs & temporary files ---
 logs/
 *.log
+*.tmp
 
-# --- Model weights & artifacts ---
+# --- Model weights & serialized artifacts ---
 src/models/weights/
 *.pt
 *.pth
 *.pkl
 *.joblib
 
-# --- Frontend build artifacts ---
+# --- Frontend dependencies & build outputs ---
 web/node_modules/
 web/dist/
 web/.vite/
 
-# --- Local QA artifacts (browser screenshots / fixtures) ---
-docs/FRONTEND_V2/
-docs/STEP5_RESPONSIVE_TESTS/
+# --- Local QA screenshots ---
 *.screen.png
 
 # --- IDE & OS ---

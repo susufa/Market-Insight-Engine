@@ -1,35 +1,43 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="dark">
   <head>
     <meta charset="UTF-8" />
     <link
       rel="icon"
       type="image/svg+xml"
-      href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%231F1E1D' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'><rect x='2.5' y='3' width='19' height='18' rx='3' fill='%231F1E1D' stroke='none'/><path d='M6 15.5l3.2-4.2 3 2.6L18 7.4' stroke='%23FAF9F5'/><circle cx='18' cy='7.4' r='1.2' fill='%23FAF9F5' stroke='none'/></svg>"
+      href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%231F1E1D' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'><rect x='2.5' y='3' width='19' height='18' rx='3' fill='%23161B22' stroke='%23388BFD' stroke-width='1.4'/><path d='M6 15.5l3.2-4.2 3 2.6L18 7.4' stroke='%23E6EDF3'/><circle cx='18' cy='7.4' r='1.3' fill='%23388BFD' stroke='none'/></svg>"
     />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-    <meta name="color-scheme" content="light" />
-    <meta name="theme-color" content="#FAF9F5" />
+    <meta name="color-scheme" content="dark light" />
+    <meta name="theme-color" content="#0E1117" />
     <meta
       name="description"
       content="Market Insight Engine · 本地优先的行情、指标与预测分析终端"
     />
     <title>Market Insight Engine · 行情终端</title>
+    <script src="./theme-init.js"></script>
     <style>
-      html {
+      html,
+      html[data-theme="dark"] {
+        background: #0e1117;
+      }
+      html[data-theme="light"] {
         background: #faf9f5;
       }
-      /* First paint before React mounts: keep the warm paper ground, no flash. */
       #boot {
         position: fixed;
         inset: 0;
         display: grid;
         place-items: center;
-        background: #faf9f5;
-        color: #9c978e;
-        font: 11px/1.4 "Cascadia Mono", ui-monospace, Consolas, monospace;
+        background: #0e1117;
+        color: #8b949e;
+        font: 11px/1.4 "JetBrains Mono", "Cascadia Mono", ui-monospace, Consolas, monospace;
         letter-spacing: 0.18em;
         text-transform: uppercase;
+      }
+      html[data-theme="light"] #boot {
+        background: #faf9f5;
+        color: #9c978e;
       }
     </style>
   </head>

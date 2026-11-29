@@ -11,17 +11,23 @@ Endpoints:
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
+import threading
+import weakref
 from datetime import UTC, datetime
 from typing import Any
 
 from cachetools import TTLCache
-from fastapi import APIRouter, HTTPException, Query
-from pydantic import BaseModel
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, Field
 
 from analysis.adjustment import compute_adjusted_bars
 from analysis.resample import aggregate_bars
+from api.auth import require_auth, require_read_auth_if_configured
+from api.rate_limit import rate_limit_read, rate_limit_write
+from config import get_settings
 from core.entities import (
     AdjustType,
     DataOrigin,
@@ -30,14 +36,24 @@ from core.entities import (
     Security,
     Timeframe,
 )
+from core.exceptions import InvalidRequestError, NotFoundError
+from core.security import escape_sql_like, validate_date_range, validate_symbol
 from storage.composite_engine import CompositeStorageEngine
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/market", tags=["Market Data"])
+router = APIRouter(
+    prefix="/market",
+    tags=["Market Data"],
+    dependencies=[Depends(rate_limit_read), Depends(require_read_auth_if_configured)],
+)
 
 # Central storage engine instance (initialized lazily or via lifespan)
 _storage_engine: CompositeStorageEngine | None = None
+_storage_init_lock = threading.Lock()
+_storage_async_locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
+    weakref.WeakKeyDictionary()
+)
 
 # In-memory hot query LRU cache (512 items, 180s TTL)
 _bars_cache: TTLCache[tuple[str, str, str, str, str, int], dict[str, Any]] = TTLCache(
@@ -65,13 +81,29 @@ def _on_storage_write(symbol: str, timeframe: Timeframe) -> None:
 
 
 async def get_storage() -> CompositeStorageEngine:
-    """Obtain or initialize the singleton CompositeStorageEngine."""
+    """Obtain or initialize the singleton CompositeStorageEngine safely under concurrent calls."""
     global _storage_engine
-    if _storage_engine is None:
-        _storage_engine = CompositeStorageEngine()
-        await _storage_engine.initialise()
-        _storage_engine.register_post_write_callback(_on_storage_write)
-    return _storage_engine
+    engine = _storage_engine
+    if engine is not None and engine._initialised:
+        return engine
+
+    loop = asyncio.get_running_loop()
+    with _storage_init_lock:
+        lock = _storage_async_locks.get(loop)
+        if lock is None:
+            lock = asyncio.Lock()
+            _storage_async_locks[loop] = lock
+
+    async with lock:
+        if _storage_engine is None:
+            candidate = CompositeStorageEngine()
+            await candidate.initialise()
+            candidate.register_post_write_callback(_on_storage_write)
+            _storage_engine = candidate
+        elif not _storage_engine._initialised:
+            await _storage_engine.initialise()
+            _storage_engine.register_post_write_callback(_on_storage_write)
+        return _storage_engine
 
 
 # =========================================================================== #
@@ -136,9 +168,11 @@ async def list_securities(
     market: Market | None = Query(
         default=None, description="Filter by market (CN_A, CN_HK, INDEX)"
     ),
-    search: str | None = Query(default=None, description="Search keyword in symbol or name"),
+    search: str | None = Query(
+        default=None, max_length=64, description="Search keyword in symbol or name"
+    ),
     limit: int = Query(default=50, ge=1, le=500),
-    offset: int = Query(default=0, ge=0),
+    offset: int = Query(default=0, ge=0, le=50000),
 ) -> SecuritiesResponse:
     """Retrieve filtered listed securities with pagination."""
     storage = await get_storage()
@@ -153,10 +187,15 @@ async def list_securities(
         sql += " AND market = ?"
         params.append(market.value)
 
-    if search:
-        sql += " AND (symbol LIKE ? OR name LIKE ?)"
-        term = f"%{search.strip()}%"
-        params.extend([term, term])
+    if search is not None:
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in search):
+            raise InvalidRequestError("Search query contains illegal control characters.")
+        stripped_search = search.strip()
+        if stripped_search:
+            escaped = escape_sql_like(stripped_search)
+            sql += " AND (symbol LIKE ? ESCAPE '\\' OR name LIKE ? ESCAPE '\\')"
+            term = f"%{escaped}%"
+            params.extend([term, term])
 
     # Count total
     count_sql = f"SELECT count(*) as cnt FROM ({sql})"
@@ -203,7 +242,17 @@ async def get_bars(
     Fetch multi-timeframe OHLCV bars with dynamic adjustment calculation
     and memory caching.
     """
-    clean_symbol = symbol.upper().strip()
+    clean_symbol = validate_symbol(symbol)
+    settings = get_settings()
+    if limit > settings.max_bars_limit:
+        raise InvalidRequestError(f"Requested limit exceeds maximum {settings.max_bars_limit}.")
+
+    # Default date range if not specified: 2010 to now, bounded safely
+    raw_start = start or datetime(2010, 1, 1, tzinfo=UTC)
+    raw_end = end or datetime.now(UTC)
+    range_start, range_end = validate_date_range(
+        raw_start, raw_end, max_days=settings.max_history_range_days
+    )
     storage = await get_storage()
 
     # Cache key
@@ -217,12 +266,16 @@ async def get_bars(
     )
     if cache_key in _bars_cache:
         cached_data = _bars_cache[cache_key]
+        if settings.is_production_or_unknown and (
+            cached_data.get("data_origin") == DataOrigin.SYNTHETIC_TEST.value
+            or cached_data.get("source_id") in ("mock", "mock_synth")
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="Synthetic market data is prohibited in this environment.",
+            )
         cached_resp = BarsResponse(**cached_data)
         return cached_resp.model_copy(update={"is_cached": True})
-
-    # Default date range if not specified: last 10 years to now
-    range_start = start or datetime(2010, 1, 1, tzinfo=UTC)
-    range_end = end or datetime.now(UTC)
 
     # 1. Read raw daily bars from local storage
     raw_df = await storage.read_bars(
@@ -251,6 +304,17 @@ async def get_bars(
         )
 
     # Convert DataFrame to canonical MarketBar entities
+    rows = raw_df.to_dicts()
+    if settings.is_production_or_unknown and any(
+        str(r.get("data_origin", "")) == DataOrigin.SYNTHETIC_TEST.value
+        or str(r.get("source_id", "")) in ("mock", "mock_synth")
+        for r in rows
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Synthetic market data cannot be served in production or unknown environments.",
+        )
+
     raw_bars = [
         MarketBar(
             symbol=clean_symbol,
@@ -268,7 +332,7 @@ async def get_bars(
             source_interface=r.get("source_interface", ""),
             checksum=r.get("checksum", ""),
         )
-        for r in raw_df.to_dicts()
+        for r in rows
     ]
 
     # 2. Dynamic adjustment calculation (QFQ / HFQ / NONE)
@@ -339,7 +403,7 @@ async def get_quote(
     symbol: str = Query(..., description="Canonical symbol, e.g. '600519.SH'"),
 ) -> QuoteResponse:
     """Retrieve the latest quote and change metrics for a security."""
-    clean_symbol = symbol.upper().strip()
+    clean_symbol = validate_symbol(symbol)
     storage = await get_storage()
 
     raw_df = await storage.read_bars(
@@ -356,6 +420,14 @@ async def get_quote(
 
     rows = raw_df.tail(2).to_dicts()
     latest = rows[-1]
+    if get_settings().is_production_or_unknown and (
+        str(latest.get("data_origin", "")) == DataOrigin.SYNTHETIC_TEST.value
+        or str(latest.get("source_id", "")) in ("mock", "mock_synth")
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Synthetic quote data cannot be served in production or unknown environments.",
+        )
     last_price = float(latest["close"])
     open_price = float(latest["open"])
     high_price = float(latest["high"])
@@ -385,3 +457,78 @@ async def get_quote(
         data_origin=str(latest.get("data_origin", "real_provider")),
         source_interface=str(latest.get("source_interface", "local_store")),
     )
+
+
+class WatchlistItemResponse(BaseModel):
+    symbol: str
+    name: str = ""
+    market: str = ""
+    note: str = ""
+    sort_order: int = 0
+    created_at: str
+    updated_at: str
+
+
+class WatchlistListResponse(BaseModel):
+    total: int
+    items: list[WatchlistItemResponse]
+
+
+class WatchlistUpsertRequest(BaseModel):
+    symbol: str = Field(..., min_length=1, max_length=64)
+    note: str = Field("", max_length=200)
+    sort_order: int = Field(0, ge=-10000, le=100000)
+
+
+class WatchlistDeleteResponse(BaseModel):
+    deleted: bool
+    symbol: str
+
+
+_MAX_WATCHLIST_ITEMS = 500
+
+
+@router.get("/watchlist", response_model=WatchlistListResponse)
+async def list_watchlist() -> WatchlistListResponse:
+    """Return user's persisted watchlist symbols ordered by sort_order and symbol."""
+    storage = await get_storage()
+    rows = await storage.sqlite.list_watchlist()
+    items = [WatchlistItemResponse(**row) for row in rows]
+    return WatchlistListResponse(total=len(items), items=items)
+
+
+@router.post(
+    "/watchlist",
+    response_model=WatchlistItemResponse,
+    dependencies=[Depends(rate_limit_write), Depends(require_auth)],
+)
+async def upsert_watchlist(req: WatchlistUpsertRequest) -> WatchlistItemResponse:
+    """Idempotently add or update a symbol in the user's watchlist."""
+    clean_symbol = validate_symbol(req.symbol)
+    storage = await get_storage()
+    existing = await storage.sqlite.get_watchlist_item(clean_symbol)
+    if existing is None and await storage.sqlite.count_watchlist() >= _MAX_WATCHLIST_ITEMS:
+        raise InvalidRequestError(
+            f"Watchlist maximum capacity ({_MAX_WATCHLIST_ITEMS} symbols) reached."
+        )
+    item = await storage.sqlite.upsert_watchlist_item(
+        symbol=clean_symbol,
+        note=req.note.strip(),
+        sort_order=req.sort_order,
+    )
+    return WatchlistItemResponse(**item)
+
+
+@router.delete(
+    "/watchlist/{symbol}",
+    response_model=WatchlistDeleteResponse,
+    dependencies=[Depends(rate_limit_write), Depends(require_auth)],
+)
+async def delete_watchlist(symbol: str) -> WatchlistDeleteResponse:
+    """Remove a symbol from the watchlist or return 404 if not present."""
+    clean_symbol = validate_symbol(symbol)
+    storage = await get_storage()
+    removed = await storage.sqlite.delete_watchlist_item(clean_symbol)
+    if not removed:
+        raise NotFoundError("WatchlistItem", clean_symbol)
+    return WatchlistDeleteResponse(deleted=True, symbol=clean_symbol)

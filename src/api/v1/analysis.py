@@ -13,7 +13,7 @@ from __future__ import annotations
 import logging
 from datetime import UTC, datetime
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel
 
 from analysis.adjustment import compute_adjusted_bars
@@ -22,18 +22,26 @@ from analysis.cache import AnalyticsCacheManager
 from analysis.relative_performance import compute_relative_performance
 from analysis.resample import aggregate_bars
 from analysis.sectors import SectorConstituentQuote, analyze_sectors
+from api.auth import require_read_auth_if_configured
+from api.rate_limit import rate_limit_heavy, rate_limit_read
 from api.v1.market import get_storage
+from config import get_settings
 from core.entities import (
     AdjustType,
     Market,
     MarketBar,
     Timeframe,
 )
+from core.security import validate_symbol
 from storage.composite_engine import CompositeStorageEngine
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/analysis", tags=["Analytics & Technical Indicators"])
+router = APIRouter(
+    prefix="/analysis",
+    tags=["Analytics & Technical Indicators"],
+    dependencies=[Depends(require_read_auth_if_configured)],
+)
 
 # Global analytics cache manager
 _analytics_cache = AnalyticsCacheManager(maxsize=512, ttl=300)
@@ -134,6 +142,7 @@ class SectorsResponse(BaseModel):
     benchmark_symbol: str
     total_sectors: int
     sectors: list[SectorSummaryItem]
+    hint: str | None = None
 
 
 class RelativePerformanceResponse(BaseModel):
@@ -167,7 +176,7 @@ async def _load_bars(
     end: datetime | None = None,
     limit: int = 1500,
 ) -> list[MarketBar]:
-    clean_sym = symbol.upper().strip()
+    clean_sym = validate_symbol(symbol)
     range_start = start or datetime(2015, 1, 1, tzinfo=UTC)
     range_end = end or datetime.now(UTC)
 
@@ -219,7 +228,11 @@ async def _load_bars(
 # =========================================================================== #
 
 
-@router.get("/indicators", response_model=IndicatorsResponse)
+@router.get(
+    "/indicators",
+    response_model=IndicatorsResponse,
+    dependencies=[Depends(rate_limit_read)],
+)
 async def get_indicators(
     symbol: str = Query(..., description="Canonical symbol, e.g. '600519.SH'"),
     timeframe: Timeframe = Query(default=Timeframe.D1, description="Bar timeframe: 1d, 1w, 1M"),
@@ -229,7 +242,7 @@ async def get_indicators(
     """
     Compute full suite of technical indicators with LRU caching.
     """
-    clean_sym = symbol.upper().strip()
+    clean_sym = validate_symbol(symbol)
     storage = await get_storage()
 
     bars = await _load_bars(storage, clean_sym, timeframe, adj_type, limit=limit)
@@ -295,7 +308,11 @@ async def get_indicators(
     )
 
 
-@router.get("/breadth", response_model=BreadthResponse)
+@router.get(
+    "/breadth",
+    response_model=BreadthResponse,
+    dependencies=[Depends(rate_limit_heavy)],
+)
 async def get_market_breadth(
     market: Market = Query(default=Market.CN_A, description="Target market"),
     trade_date: datetime | None = Query(
@@ -308,17 +325,16 @@ async def get_market_breadth(
     storage = await get_storage()
     target_dt = trade_date or datetime.now(UTC)
 
-    # 1. Fetch all securities in the market
-    sql_sec = "SELECT symbol FROM securities WHERE market = ?"
-    async with storage.sqlite.conn.execute(sql_sec, (market.value,)) as cur:
+    # 1. Fetch securities in the market up to configured resource limit
+    settings = get_settings()
+    sql_sec = "SELECT symbol FROM securities WHERE market = ? ORDER BY symbol ASC LIMIT ?"
+    async with storage.sqlite.conn.execute(
+        sql_sec, (market.value, settings.max_breadth_symbols)
+    ) as cur:
         sec_rows = await cur.fetchall()
         symbols = [r[0] for r in sec_rows]
 
     snapshots: list[StockSnapshot] = []
-
-    # If universe is empty, provide synthetic benchmark snapshot for demo/cold-start
-    if not symbols:
-        symbols = ["600519.SH", "000858.SZ", "300750.SZ", "601318.SH", "000001.SZ"]
 
     for sym in symbols:
         df = await storage.read_bars(
@@ -380,7 +396,11 @@ async def get_market_breadth(
     )
 
 
-@router.get("/sectors", response_model=SectorsResponse)
+@router.get(
+    "/sectors",
+    response_model=SectorsResponse,
+    dependencies=[Depends(rate_limit_heavy)],
+)
 async def get_sectors(
     benchmark_symbol: str = Query(
         default="000001.SH", description="Benchmark symbol for relative comparison"
@@ -389,29 +409,31 @@ async def get_sectors(
     """
     Retrieve sector rankings, constituent distributions, and relative strength.
     """
+    clean_benchmark = validate_symbol(benchmark_symbol)
     storage = await get_storage()
 
-    # Pre-seeded core benchmark sectors mapping (Shenwan Level-1 representative coverage)
-    sector_mapping = {
-        "食品饮料": [("600519.SH", "贵州茅台"), ("000858.SZ", "五粮液"), ("600887.SH", "伊利股份")],
-        "电力设备": [("300750.SZ", "宁德时代"), ("002594.SZ", "比亚迪"), ("601012.SH", "隆基绿能")],
-        "电子芯片": [
-            ("603501.SH", "韦尔股份"),
-            ("002475.SZ", "立讯精密"),
-            ("688981.SH", "中芯国际"),
-        ],
-        "金融银行": [
-            ("601398.SH", "工商银行"),
-            ("600036.SH", "招商银行"),
-            ("601318.SH", "中国平安"),
-        ],
-        "医药生物": [
-            ("600276.SH", "恒瑞医药"),
-            ("300122.SZ", "智飞生物"),
-            ("300760.SZ", "迈瑞医疗"),
-        ],
-        "计算机/AI": [("002230.SZ", "科大讯飞"), ("601360.SH", "三六零"), ("300033.SZ", "同花顺")],
-    }
+    sector_mapping = await storage.sqlite.list_sector_constituents()
+    constituents_source = "动态行业板块映射 (SQLite)"
+    hint: str | None = None
+
+    if not sector_mapping:
+        watchlist_items = await storage.sqlite.list_watchlist()
+        if watchlist_items:
+            sector_mapping = {
+                "自选股分组": [
+                    (str(item["symbol"]), str(item.get("name") or item["symbol"]))
+                    for item in watchlist_items
+                ]
+            }
+            constituents_source = "本地自选股分组 (未同步行业映射)"
+            hint = "当前展示基于本地自选股分组；可通过元数据同步接口导入完整行业板块成分。"
+        else:
+            return SectorsResponse(
+                benchmark_symbol=clean_benchmark,
+                total_sectors=0,
+                sectors=[],
+                hint="尚未同步行业板块成分，可通过元数据同步接口或添加自选股后查看",
+            )
 
     quotes: list[SectorConstituentQuote] = []
 
@@ -424,35 +446,42 @@ async def get_sectors(
                 end=datetime.now(UTC),
             )
             if df.is_empty():
-                # Demo baseline quote for seamless rendering
-                quotes.append(
-                    SectorConstituentQuote(
-                        symbol=sym,
-                        name=name,
-                        sector_name=sec_name,
-                        close=100.0,
-                        prev_close=99.0,
-                        volume=50000.0,
-                        amount=5000000.0,
-                    )
+                # Never fabricate placeholder prices when real market bars are missing
+                continue
+            tail = df.tail(2).to_dicts()
+            latest = tail[-1]
+            prev_c = tail[-2]["close"] if len(tail) >= 2 else latest["open"]
+            quotes.append(
+                SectorConstituentQuote(
+                    symbol=sym,
+                    name=name,
+                    sector_name=sec_name,
+                    close=float(latest["close"]),
+                    prev_close=float(prev_c),
+                    volume=float(latest["volume"]),
+                    amount=float(latest["amount"]),
                 )
-            else:
-                tail = df.tail(2).to_dicts()
-                latest = tail[-1]
-                prev_c = tail[-2]["close"] if len(tail) >= 2 else latest["open"]
-                quotes.append(
-                    SectorConstituentQuote(
-                        symbol=sym,
-                        name=name,
-                        sector_name=sec_name,
-                        close=float(latest["close"]),
-                        prev_close=float(prev_c),
-                        volume=float(latest["volume"]),
-                        amount=float(latest["amount"]),
-                    )
-                )
+            )
 
-    summaries = analyze_sectors(quotes, benchmark_return_pct=0.54)
+    bench_ret_pct = 0.0
+    bench_df = await storage.read_bars(
+        symbol=clean_benchmark,
+        timeframe=Timeframe.D1,
+        start=datetime(2023, 1, 1, tzinfo=UTC),
+        end=datetime.now(UTC),
+    )
+    if not bench_df.is_empty():
+        bench_tail = bench_df.tail(2).to_dicts()
+        b_latest = float(bench_tail[-1]["close"])
+        b_prev = float(bench_tail[-2]["close"] if len(bench_tail) >= 2 else bench_tail[-1]["open"])
+        if b_prev > 0:
+            bench_ret_pct = ((b_latest - b_prev) / b_prev) * 100.0
+
+    summaries = analyze_sectors(
+        quotes,
+        benchmark_return_pct=bench_ret_pct,
+        constituents_source=constituents_source,
+    )
 
     items = [
         SectorSummaryItem(
@@ -477,14 +506,22 @@ async def get_sectors(
         for s in summaries
     ]
 
+    if not items and hint is None:
+        hint = "已存在板块映射，但成分股尚无本地行情数据，请先下载对应日线数据。"
+
     return SectorsResponse(
-        benchmark_symbol=benchmark_symbol,
+        benchmark_symbol=clean_benchmark,
         total_sectors=len(items),
         sectors=items,
+        hint=hint,
     )
 
 
-@router.get("/relative-performance", response_model=RelativePerformanceResponse)
+@router.get(
+    "/relative-performance",
+    response_model=RelativePerformanceResponse,
+    dependencies=[Depends(rate_limit_read)],
+)
 async def get_relative_performance(
     symbol: str = Query(..., description="Target security symbol, e.g. '600519.SH'"),
     benchmark_symbol: str = Query(default="000001.SH", description="Benchmark index symbol"),
@@ -495,8 +532,8 @@ async def get_relative_performance(
     """
     Compute statistical Beta, Alpha, and Pearson Correlation against benchmark.
     """
-    clean_sym = symbol.upper().strip()
-    clean_bench = benchmark_symbol.upper().strip()
+    clean_sym = validate_symbol(symbol)
+    clean_bench = validate_symbol(benchmark_symbol)
     storage = await get_storage()
 
     stock_bars = await _load_bars(storage, clean_sym, timeframe, adj_type, limit=limit)

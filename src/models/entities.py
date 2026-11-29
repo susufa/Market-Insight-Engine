@@ -6,12 +6,15 @@ Standard data models and schemas for the prediction framework.
 
 from __future__ import annotations
 
-from datetime import datetime
+import hashlib
+from datetime import UTC, datetime
 from enum import Enum, StrEnum
+from typing import Any
 
 from pydantic import BaseModel, Field, model_validator
 
 from core.entities import DataOrigin
+from core.security import sanitize_path_component, validate_model_name, validate_symbol
 
 
 class PredictionHorizon(int, Enum):
@@ -31,6 +34,89 @@ class PredictionTaskType(StrEnum):
     TREND_CLASSIFICATION = "trend_classification"
 
 
+class ModelScope(StrEnum):
+    """Isolation scope for trained predictive models."""
+
+    PER_SYMBOL = "per_symbol"
+    GLOBAL = "global"
+
+
+class ModelIdentity(BaseModel):
+    """
+    Canonical multi-dimensional identity key preventing cross-symbol,
+    cross-horizon, cross-timeframe, or schema contamination in ModelRegistry.
+    """
+
+    model_name: str
+    model_version: str = "1.0.0"
+    scope: ModelScope = ModelScope.PER_SYMBOL
+    symbol: str = "GLOBAL"
+    market: str = "CN_A"
+    timeframe: str = "1d"
+    horizon: int = Field(default=5, ge=1, le=60)
+    feature_schema_hash: str
+    config_fingerprint: str = "default"
+
+    @model_validator(mode="after")
+    def _validate_identity_fields(self) -> ModelIdentity:
+        object.__setattr__(self, "model_name", validate_model_name(self.model_name))
+        object.__setattr__(
+            self,
+            "model_version",
+            sanitize_path_component(self.model_version, field_name="model_version"),
+        )
+        object.__setattr__(
+            self,
+            "market",
+            sanitize_path_component(self.market, field_name="market"),
+        )
+        object.__setattr__(
+            self,
+            "timeframe",
+            sanitize_path_component(self.timeframe, field_name="timeframe"),
+        )
+        if self.scope == ModelScope.PER_SYMBOL:
+            object.__setattr__(self, "symbol", validate_symbol(self.symbol))
+        else:
+            object.__setattr__(self, "symbol", "GLOBAL")
+        object.__setattr__(
+            self,
+            "feature_schema_hash",
+            sanitize_path_component(self.feature_schema_hash, field_name="feature_schema_hash"),
+        )
+        object.__setattr__(
+            self,
+            "config_fingerprint",
+            sanitize_path_component(self.config_fingerprint, field_name="config_fingerprint"),
+        )
+        return self
+
+    def canonical_string(self) -> str:
+        """Return unambiguous canonical string identifying this model configuration."""
+        return (
+            f"{self.model_name}:{self.model_version}:{self.scope.value}:"
+            f"{self.symbol}:{self.market}:{self.timeframe}:h{self.horizon}:"
+            f"{self.feature_schema_hash}:{self.config_fingerprint}"
+        )
+
+    def digest(self) -> str:
+        """Return short SHA-256 hex fingerprint of canonical key."""
+        return hashlib.sha256(self.canonical_string().encode("utf-8")).hexdigest()[:16]
+
+    @property
+    def model_id(self) -> str:
+        """Compact filesystem-safe unique identifier (<= 64 chars)."""
+        suffix = f"_h{self.horizon}_{self.digest()[:10]}"
+        prefix_budget = max(8, 64 - len(suffix))
+        clean_prefix = self.model_name[:prefix_budget].rstrip("_-")
+        return f"{clean_prefix}{suffix}"
+
+    def relative_segments(self) -> tuple[str, str, str]:
+        """Return safe 3-level relative directory segments under `artifacts_dir`."""
+        variant_dir = f"{self.timeframe}_h{self.horizon}_{self.digest()[:12]}"
+        return (self.model_name, self.symbol, variant_dir)
+
+
 class PredictionResult(BaseModel):
     """
     Standard structured prediction output across all model types.
@@ -47,10 +133,20 @@ class PredictionResult(BaseModel):
     point_estimate: float = Field(
         ..., description="Expected return over horizon, e.g. 0.024 (+2.4%)"
     )
-    lower_bound: float = Field(..., description="Lower uncertainty bound (10th percentile)")
-    upper_bound: float = Field(..., description="Upper uncertainty bound (90th percentile)")
+    lower_bound: float = Field(..., description="Lower 80% uncertainty bound (10th percentile)")
+    upper_bound: float = Field(..., description="Upper 80% uncertainty bound (90th percentile)")
+    lower_bound_95: float | None = Field(
+        default=None, description="Lower 95% uncertainty bound (2.5th percentile)"
+    )
+    upper_bound_95: float | None = Field(
+        default=None, description="Upper 95% uncertainty bound (97.5th percentile)"
+    )
+    target_name: str = Field(default="forward_return", description="Predicted target identifier")
+    target_unit: str = Field(
+        default="decimal_return", description="Unit of point_estimate and bounds"
+    )
     confidence: float = Field(
-        default=0.80, description="Confidence interval level, e.g. 0.80 for 80%"
+        default=0.80, description="Primary confidence interval level, e.g. 0.80 for 80%"
     )
     probabilities: dict[str, float] = Field(
         default_factory=dict,
@@ -87,6 +183,26 @@ class PredictionResult(BaseModel):
         default=None,
         description="Operational warning, insufficient data notice, or demo disclaimer",
     )
+    model_id: str | None = Field(
+        default=None,
+        description="Canonical isolated model key identifier",
+    )
+    model_scope: str = Field(
+        default=ModelScope.PER_SYMBOL.value,
+        description="Model training isolation scope ('per_symbol' or 'global')",
+    )
+    threshold_policy: dict[str, Any] = Field(
+        default_factory=dict,
+        description="Horizon-aware directional threshold calibration metadata",
+    )
+    uncertainty_source: str = Field(
+        default="uncalibrated",
+        description="Provenance of residual scale used for confidence bounds",
+    )
+    loaded_from_artifact: bool = Field(
+        default=False,
+        description="Whether weights were restored from verified persisted artifact",
+    )
 
     @model_validator(mode="after")
     def validate_bounds_and_probs(self) -> PredictionResult:
@@ -109,6 +225,10 @@ class ModelEvaluationSummary(BaseModel):
 
     model_name: str
     model_version: str
+    model_id: str | None = None
+    symbol: str | None = None
+    horizon: int = Field(default=5, ge=1, le=60)
+    timeframe: str = Field(default="1d")
     sample_count: int
     fold_count: int
     win_rate: float = Field(..., description="Directional accuracy / win rate, e.g. 0.562")
@@ -120,6 +240,41 @@ class ModelEvaluationSummary(BaseModel):
     baseline_sharpe: float = Field(default=0.80, description="Baseline model Sharpe ratio")
     outperformed_baseline: bool = Field(
         default=True, description="Whether model passed the admission gate"
+    )
+    oof_residual_std: float | None = Field(
+        default=None, description="Purged out-of-sample residual standard deviation"
+    )
+    threshold_policy: dict[str, Any] = Field(
+        default_factory=dict, description="Horizon-aware threshold calibration summary"
+    )
+    uncertainty_source: str = Field(
+        default="purged_walk_forward_oof",
+        description="Provenance of out-of-sample residual estimation",
+    )
+    artifact_persisted: bool = Field(
+        default=False, description="Whether validated model artifact was safely saved to disk"
+    )
+    failed_folds: int = Field(default=0, description="Count of failed walk-forward folds")
+    invalid_samples: int = Field(
+        default=0, description="Count of NaN/Inf or invalid predictions excluded from aggregates"
+    )
+    directional_accuracy: float | None = Field(
+        default=None, description="3-class Up/Flat/Down accuracy under ThresholdPolicy"
+    )
+    macro_f1: float | None = Field(
+        default=None, description="Macro-averaged F1 across Up/Flat/Down classes"
+    )
+    picp_80: float | None = Field(
+        default=None, description="Empirical coverage of nominal 80% prediction intervals"
+    )
+    picp_95: float | None = Field(
+        default=None, description="Empirical coverage of nominal 95% prediction intervals"
+    )
+    interval_score_80: float | None = Field(
+        default=None, description="Winkler interval score at 80% nominal level"
+    )
+    evaluation_detail: dict[str, Any] | None = Field(
+        default=None, description="Full Step 3 fold-level and pooled evaluation breakdown"
     )
     data_origin: DataOrigin = Field(
         default=DataOrigin.UNKNOWN, description="Origin of evaluation dataset"
@@ -135,4 +290,4 @@ class ModelEvaluationSummary(BaseModel):
         default=None,
         description="Operational warning, insufficient data notice, or demo disclaimer",
     )
-    evaluation_time: datetime = Field(default_factory=datetime.utcnow)
+    evaluation_time: datetime = Field(default_factory=lambda: datetime.now(UTC))

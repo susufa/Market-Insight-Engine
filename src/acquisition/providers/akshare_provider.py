@@ -17,9 +17,9 @@ from typing import Any
 
 import pandas as pd
 
-from src.acquisition.base import BaseProvider, RawProviderResponse, VolumeUnit
-from src.core.entities import AssetType, ListingStatus, Market, Security, Timeframe
-from src.core.exceptions import (
+from acquisition.base import BaseProvider, RawProviderResponse, VolumeUnit
+from core.entities import AssetType, ListingStatus, Market, Security, Timeframe
+from core.exceptions import (
     DataSourceRateLimitError,
     DataSourceSchemaChangedError,
     DataSourceUnavailableError,
@@ -267,8 +267,13 @@ class AKShareProvider(BaseProvider):
             source_interface = "akshare:stock_hk_hist"
             # EastMoney HK returns volume in individual shares
             volume_unit = VolumeUnit.SHARE
+            hk_fn = getattr(ak, "stock_hk_hist_em", getattr(ak, "stock_hk_hist", None))
+            if hk_fn is None:
+                raise DataSourceUnavailableError(
+                    self.provider_id, "HK hist function not found in akshare"
+                )
             df = await self._execute_with_retry(
-                ak.stock_hk_hist,
+                hk_fn,
                 symbol=code,
                 period="daily",
                 start_date=start_str,
@@ -279,8 +284,13 @@ class AKShareProvider(BaseProvider):
             source_interface = "akshare:index_zh_a_hist"
             # EastMoney A-share index returns volume in hands/lots
             volume_unit = VolumeUnit.LOT
+            idx_fn = getattr(ak, "index_zh_hist_em", getattr(ak, "index_zh_a_hist", None))
+            if idx_fn is None:
+                raise DataSourceUnavailableError(
+                    self.provider_id, "Index hist function not found in akshare"
+                )
             df = await self._execute_with_retry(
-                ak.index_zh_a_hist,
+                idx_fn,
                 symbol=code,
                 period="daily",
                 start_date=start_str,
@@ -295,7 +305,9 @@ class AKShareProvider(BaseProvider):
                 # EastMoney stock_zh_a_hist returns volume in LOTS (手)
                 volume_unit = VolumeUnit.LOT
                 if em_fn is None:
-                    raise DataSourceUnavailableError(self.provider_id, "EastMoney hist function not found")
+                    raise DataSourceUnavailableError(
+                        self.provider_id, "EastMoney hist function not found"
+                    )
                 df = await self._execute_with_retry(
                     em_fn,
                     symbol=code,
@@ -321,7 +333,9 @@ class AKShareProvider(BaseProvider):
                 is_sh = exchange == "SH" or code.startswith("6")
                 sina_code = f"sh{code}" if is_sh else f"sz{code}"
                 if sina_fn is None:
-                    raise DataSourceUnavailableError(self.provider_id, "Sina hist function not found")
+                    raise DataSourceUnavailableError(
+                        self.provider_id, "Sina hist function not found"
+                    ) from em_err
                 df = await self._execute_with_retry(
                     sina_fn,
                     symbol=sina_code,

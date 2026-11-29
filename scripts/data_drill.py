@@ -16,24 +16,21 @@ Records real results without fabrication:
 from __future__ import annotations
 
 import asyncio
-from datetime import UTC, datetime
 import json
 import logging
-from pathlib import Path
-import sys
 import time
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
-# Ensure project root and src are in sys.path
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(PROJECT_ROOT))
-sys.path.insert(0, str(PROJECT_ROOT / "src"))
-
-from adapters.akshare_adapter import AKShareAdapter
+from acquisition.normalizer import BarNormalizer
+from acquisition.providers.akshare_provider import AKShareProvider
 from config import get_settings
 from core.entities import DataQualityStatus, Timeframe
 from quality.validator import QualityValidator
 from storage.composite_engine import CompositeStorageEngine
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 # Configure logging
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -67,7 +64,7 @@ async def run_data_drill() -> dict[str, Any]:
     settings = get_settings()
     settings.ensure_data_dirs()
 
-    adapter = AKShareAdapter(requests_per_second=4.0, max_retries=3, request_timeout=20.0)
+    provider = AKShareProvider(requests_per_second=4.0, max_retries=3, request_timeout=20.0)
     validator = QualityValidator()
     storage = CompositeStorageEngine()
     await storage.initialise()
@@ -102,17 +99,31 @@ async def run_data_drill() -> dict[str, Any]:
 
         if ip_throttled:
             res["status"] = "UPSTREAM_RATE_LIMITED"
-            res["error"] = f"Upstream IP throttle active: {throttle_reason}. Query halted to obey access policy."
+            res["error"] = (
+                f"Upstream IP throttle active: {throttle_reason}. "
+                "Query halted to obey access policy."
+            )
             fail_count += 1
             drill_results.append(res)
-            logger.warning("[%d/%d] %s: Skipped (Upstream IP Throttled)", idx, len(BENCHMARK_100), symbol)
+            logger.warning(
+                "[%d/%d] %s: Skipped (Upstream IP Throttled)",
+                idx,
+                len(BENCHMARK_100),
+                symbol,
+            )
             continue
 
         try:
-            # 1. Fetch bars from AKShare
-            bars = await adapter.fetch_bars(
+            # 1. Fetch and normalize bars from AKShare
+            raw_resp = await provider.fetch_raw_bars(
                 symbol=symbol,
                 timeframe=Timeframe.D1,
+                start=start_date,
+                end=end_date,
+            )
+            bars, _ = BarNormalizer.normalize_and_validate(
+                raw_response=raw_resp,
+                expected_symbol=symbol,
                 start=start_date,
                 end=end_date,
             )
@@ -154,7 +165,10 @@ async def run_data_drill() -> dict[str, Any]:
             if "临时限流" in err_str or "断开了连接" in err_str or "429" in err_str:
                 ip_throttled = True
                 throttle_reason = "EastMoney push2 server IP throttle detected"
-                logger.warning("Upstream IP throttle detected; pausing further network requests to respect provider.")
+                logger.warning(
+                    "Upstream IP throttle detected; pausing further network requests "
+                    "to respect provider."
+                )
 
         item_latency = (time.time() - item_start) * 1000.0
         res["latency_ms"] = round(item_latency, 2)
@@ -188,8 +202,8 @@ async def run_data_drill() -> dict[str, Any]:
         "details": drill_results,
     }
 
-    # Save to reports/gate2_drill_report.json
-    report_dir = Path("reports")
+    # Save to .cache/reports/gate2_drill_report.json
+    report_dir = settings.cache_root / "reports"
     report_dir.mkdir(parents=True, exist_ok=True)
     report_file = report_dir / "gate2_drill_report.json"
     with open(report_file, "w", encoding="utf-8") as f:

@@ -24,6 +24,9 @@ from uuid import UUID, uuid4
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from core.exceptions import InvalidRequestError
+from core.security import validate_symbol
+
 # =========================================================================== #
 # Enumerations
 # =========================================================================== #
@@ -119,7 +122,10 @@ class Security(BaseModel):
     @field_validator("symbol")
     @classmethod
     def symbol_uppercase(cls, v: str) -> str:
-        return v.upper().strip()
+        try:
+            return validate_symbol(v)
+        except InvalidRequestError as exc:
+            raise ValueError(str(exc)) from exc
 
 
 class MarketBar(BaseModel):
@@ -164,6 +170,14 @@ class MarketBar(BaseModel):
         description="Payload or record SHA-256 fingerprint for auditability",
     )
     fetched_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+
+    @field_validator("symbol")
+    @classmethod
+    def validate_bar_symbol(cls, v: str) -> str:
+        try:
+            return validate_symbol(v)
+        except InvalidRequestError as exc:
+            raise ValueError(str(exc)) from exc
 
     @field_validator("ts", "fetched_at", mode="before")
     @classmethod

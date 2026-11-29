@@ -15,28 +15,33 @@ import gzip
 import hashlib
 import logging
 import time
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
-from src.acquisition.base import (
+from acquisition.base import (
     BaseProvider,
     RawProviderResponse,
     VolumeNormalizationSpec,
 )
-from src.acquisition.normalizer import BarNormalizer
-from src.acquisition.providers.akshare_provider import normalize_symbol_parts
-from src.acquisition.registry import ProviderRegistry
-from src.core.entities import (
+from acquisition.normalizer import BarNormalizer
+from acquisition.providers.akshare_provider import normalize_symbol_parts
+from acquisition.registry import ProviderRegistry
+from core.entities import (
+    AdjustmentEvent,
     Market,
     MarketBar,
     RawResponseArchive,
     Timeframe,
 )
-from src.core.exceptions import (
+from core.exceptions import (
     DataSourceUnavailableError,
+    InvalidRequestError,
     StorageError,
 )
-from src.storage.composite_engine import CompositeStorageEngine
+from core.security import resolve_safe_path, sanitize_path_component, validate_symbol
+from quality.calendar import TradingCalendar
+from storage.composite_engine import CompositeStorageEngine
 
 logger = logging.getLogger("AcquisitionService")
 
@@ -81,7 +86,7 @@ class AcquisitionService:
         """
         Execute full acquisition pipeline for a single security symbol.
         """
-        canonical_symbol = symbol.upper().strip()
+        canonical_symbol = validate_symbol(symbol)
         market = infer_market_from_symbol(canonical_symbol)
 
         # 1. Resolve providers
@@ -192,15 +197,21 @@ class AcquisitionService:
         )
 
         raw_payload_path_str = ""
+        safe_symbol = validate_symbol(raw_resp.symbol)
         if payload_text and self.raw_storage_dir:
+            safe_source = sanitize_path_component(raw_resp.source_id, field_name="source_id")
+            safe_iface = sanitize_path_component(
+                raw_resp.source_interface.replace(":", "_").replace("/", "_"),
+                field_name="source_interface",
+            )
+            day_str = sanitize_path_component(
+                raw_resp.request_ts.strftime("%Y%m%d"), field_name="day_str"
+            )
+            target_dir = resolve_safe_path(self.raw_storage_dir, safe_source, day_str)
+            ts_ms = int(time.time() * 1000)
+            gz_file = resolve_safe_path(target_dir, f"{safe_symbol}_{safe_iface}_{ts_ms}.json.gz")
             try:
-                day_str = raw_resp.request_ts.strftime("%Y%m%d")
-                target_dir = self.raw_storage_dir / raw_resp.source_id / day_str
                 target_dir.mkdir(parents=True, exist_ok=True)
-
-                safe_iface = raw_resp.source_interface.replace(":", "_").replace("/", "_")
-                ts_ms = int(time.time() * 1000)
-                gz_file = target_dir / f"{raw_resp.symbol}_{safe_iface}_{ts_ms}.json.gz"
 
                 with gzip.open(gz_file, "wt", encoding="utf-8") as gz:
                     gz.write(payload_text)
@@ -237,3 +248,163 @@ class AcquisitionService:
             logger.warning("Failed to record raw_response_audit in SQLite: %s", audit_err)
 
         return archive
+
+    # ------------------------------------------------------------------ #
+    # Lightweight Metadata Synchronization (Step 10)
+    # ------------------------------------------------------------------ #
+
+    def _resolve_providers_for_market(self, market: Market) -> list[BaseProvider]:
+        providers = list(self.registry.get_providers_for_market(market))
+        if not providers:
+            providers = [self.registry.get_provider(pid) for pid in self.registry.list_providers()]
+        return providers
+
+    async def sync_securities(self, market: Market = Market.CN_A) -> dict[str, Any]:
+        """Fetch active security catalog from registered providers and upsert into SQLite."""
+        providers = self._resolve_providers_for_market(market)
+        if not providers:
+            raise DataSourceUnavailableError(f"No provider registered for market {market.value}.")
+
+        last_err: Exception | None = None
+        for provider in providers:
+            try:
+                securities = await provider.fetch_security_list(market)
+                count = await self.storage.sqlite.upsert_securities(securities)
+                return {
+                    "target": "securities",
+                    "synced_count": count,
+                    "source": provider.provider_id,
+                    "synced_at": datetime.now(UTC),
+                }
+            except Exception as exc:
+                last_err = exc
+                logger.warning(
+                    "sync_securities failed via provider %s: %s", provider.provider_id, exc
+                )
+
+        raise DataSourceUnavailableError(
+            f"All providers failed syncing securities for {market.value}: {last_err}"
+        )
+
+    async def sync_trading_calendar(
+        self,
+        market: Market = Market.CN_A,
+        entries: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Persist trading calendar entries into SQLite and refresh process-level overrides."""
+        source_label = "manual_sync"
+        normalized_entries: list[dict[str, Any]] = []
+
+        if entries is not None:
+            for item in entries:
+                if not isinstance(item, dict) or "trade_date" not in item:
+                    raise InvalidRequestError("Calendar entry requires 'trade_date'.")
+                entry_source = str(item.get("source") or "manual_sync")
+                if entry_source != "manual_sync":
+                    source_label = entry_source
+                normalized_entries.append(
+                    {
+                        "market": item.get("market", market),
+                        "trade_date": item["trade_date"],
+                        "is_open": bool(item.get("is_open", True)),
+                        "holiday_name": str(item.get("holiday_name", "") or ""),
+                        "source": entry_source,
+                    }
+                )
+        else:
+            providers = self._resolve_providers_for_market(market)
+            fetched: list[dict[str, Any]] | None = None
+            for provider in providers:
+                fetcher = getattr(provider, "fetch_trading_calendar", None)
+                if callable(fetcher):
+                    try:
+                        raw_entries = await fetcher(market)
+                        fetched = [
+                            dict(row, market=row.get("market", market)) for row in raw_entries
+                        ]
+                        source_label = provider.provider_id
+                        break
+                    except Exception as exc:
+                        logger.warning(
+                            "sync_trading_calendar failed via provider %s: %s",
+                            provider.provider_id,
+                            exc,
+                        )
+            if fetched is not None:
+                normalized_entries = fetched
+            else:
+                today = datetime.now(UTC).date()
+                end_day = today + timedelta(days=30)
+                source_label = f"calendar_baseline:{market.value}"
+                cur = today
+                while cur <= end_day:
+                    normalized_entries.append(
+                        {
+                            "market": market,
+                            "trade_date": cur.isoformat(),
+                            "is_open": TradingCalendar.is_trading_day(cur, market),
+                            "holiday_name": "",
+                            "source": source_label,
+                        }
+                    )
+                    cur += timedelta(days=1)
+
+        count = await self.storage.sqlite.upsert_trading_calendar_entries(normalized_entries)
+        overrides = await self.storage.sqlite.get_trading_calendar_overrides(market)
+        TradingCalendar.load_dynamic_overrides(market, overrides)
+        return {
+            "target": "trading_calendar",
+            "synced_count": count,
+            "source": source_label,
+            "synced_at": datetime.now(UTC),
+        }
+
+    async def sync_sector_constituents(self, mappings: list[dict[str, Any]]) -> dict[str, Any]:
+        """Validate sector-to-symbol mappings and persist into `sector_constituents`."""
+        cleaned: list[dict[str, Any]] = []
+        sources: set[str] = set()
+        for row in mappings:
+            if not isinstance(row, dict):
+                raise InvalidRequestError("Each sector constituent entry must be an object.")
+            sector_name = str(row.get("sector_name", "") or "").strip()
+            if not sector_name:
+                raise InvalidRequestError("Sector constituent requires non-empty 'sector_name'.")
+            clean_symbol = validate_symbol(str(row.get("symbol", "")))
+            sec_name = str(row.get("security_name") or row.get("name") or clean_symbol).strip()
+            src = str(row.get("source") or "manual_sync").strip()
+            sources.add(src)
+            cleaned.append(
+                {
+                    "sector_name": sector_name,
+                    "symbol": clean_symbol,
+                    "security_name": sec_name,
+                    "source": src,
+                }
+            )
+
+        count = await self.storage.sqlite.upsert_sector_constituents(cleaned)
+        source_label = next(iter(sources)) if len(sources) == 1 else "manual_sync"
+        return {
+            "target": "sectors",
+            "synced_count": count,
+            "source": source_label,
+            "synced_at": datetime.now(UTC),
+        }
+
+    async def sync_adjustment_events(
+        self, symbol: str, events: list[AdjustmentEvent]
+    ) -> dict[str, Any]:
+        """Validate canonical symbol and persist corporate action events idempotently."""
+        clean_symbol = validate_symbol(symbol)
+        normalized = [
+            ev if ev.symbol == clean_symbol else ev.model_copy(update={"symbol": clean_symbol})
+            for ev in events
+        ]
+        count = await self.storage.sqlite.upsert_adjustment_events(normalized)
+        source_label = normalized[0].source_id if normalized else "manual_sync"
+        return {
+            "target": "adjustments",
+            "synced_count": count,
+            "source": source_label,
+            "synced_at": datetime.now(UTC),
+        }

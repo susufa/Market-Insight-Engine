@@ -2,12 +2,16 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { X, Download, Layers, CalendarClock, TriangleAlert, RefreshCw } from 'lucide-react';
 import { createAcquisitionTask } from '../api';
 import { useModalBehavior } from '../hooks/useDisplay';
+import { parseApiError, type FriendlyError } from '../lib/errorMessages';
 
 interface DataUpdateDialogProps {
   isOpen: boolean;
   onClose: () => void;
   currentSymbol: string;
+  initialSymbols?: string[] | null;
   onTaskCreated: (taskId: string) => void;
+  onOpenAuth?: () => void;
+  onOpenProviders?: () => void;
 }
 
 type Mode = 'current' | 'batch';
@@ -28,15 +32,18 @@ export const DataUpdateDialog: React.FC<DataUpdateDialogProps> = ({
   isOpen,
   onClose,
   currentSymbol,
+  initialSymbols,
   onTaskCreated,
+  onOpenAuth,
+  onOpenProviders,
 }) => {
   const [mode, setMode] = useState<Mode>('current');
-  const [batch, setBatch] = useState('600519.SH, 000858.SZ, 300750.SZ, 601318.SH');
+  const [batch, setBatch] = useState('600519.SH, 000858.SZ, 300750.SZ, 601318.SH, 600036.SH');
   const [range, setRange] = useState<Range>('1y');
   const [provider, setProvider] = useState<'auto' | 'akshare'>('auto');
   const [force, setForce] = useState(false);
   const [submitting, setSubmitting] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<FriendlyError | null>(null);
   const firstBtn = useRef<HTMLButtonElement | null>(null);
 
   useModalBehavior(isOpen, onClose);
@@ -45,9 +52,19 @@ export const DataUpdateDialog: React.FC<DataUpdateDialogProps> = ({
     if (!isOpen) return;
     setError(null);
     setSubmitting(false);
+    if (initialSymbols && initialSymbols.length > 0) {
+      if (initialSymbols.length === 1 && initialSymbols[0].toUpperCase() === currentSymbol.toUpperCase()) {
+        setMode('current');
+      } else {
+        setMode('batch');
+        setBatch(initialSymbols.join(', '));
+      }
+    } else {
+      setMode('current');
+    }
     const timer = window.setTimeout(() => firstBtn.current?.focus(), 30);
     return () => window.clearTimeout(timer);
-  }, [isOpen]);
+  }, [isOpen, initialSymbols, currentSymbol]);
 
   const symbols = useMemo(() => {
     if (mode === 'current') return [currentSymbol];
@@ -76,7 +93,12 @@ export const DataUpdateDialog: React.FC<DataUpdateDialogProps> = ({
   const submit = async (event: React.FormEvent) => {
     event.preventDefault();
     if (symbols.length === 0) {
-      setError('请输入至少一个有效的标的代码');
+      setError({
+        code: 'VALIDATION_ERROR',
+        title: '股票代码为空',
+        message: '请输入至少一个有效的股票代码（例如 600519.SH）。',
+        actionKind: 'none',
+      });
       return;
     }
     setSubmitting(true);
@@ -93,7 +115,7 @@ export const DataUpdateDialog: React.FC<DataUpdateDialogProps> = ({
       onTaskCreated(res.task_id);
       onClose();
     } catch (err) {
-      setError(err instanceof Error ? err.message : '创建数据更新任务失败');
+      setError(parseApiError(err));
     } finally {
       setSubmitting(false);
     }
@@ -129,9 +151,39 @@ export const DataUpdateDialog: React.FC<DataUpdateDialogProps> = ({
 
         <div className="dialog__body">
           {error && (
-            <div className="note note--warn">
-              <TriangleAlert size={12} className="mt-0.5 shrink-0" />
-              <span>{error}</span>
+            <div className="note note--warn justify-between gap-2">
+              <div className="flex items-start gap-1.5">
+                <TriangleAlert size={12} className="mt-0.5 shrink-0" />
+                <div className="flex flex-col gap-0.5">
+                  <span className="font-medium">{error.title}</span>
+                  <span>{error.message}</span>
+                  {error.hint && <span className="opacity-85">{error.hint}</span>}
+                </div>
+              </div>
+              {error.actionKind === 'open_auth' && onOpenAuth && (
+                <button
+                  type="button"
+                  className="btn btn--primary shrink-0"
+                  onClick={() => {
+                    onClose();
+                    onOpenAuth();
+                  }}
+                >
+                  {error.actionLabel ?? '配置 Token'}
+                </button>
+              )}
+              {error.actionKind === 'open_provider_settings' && onOpenProviders && (
+                <button
+                  type="button"
+                  className="btn btn--ghost shrink-0"
+                  onClick={() => {
+                    onClose();
+                    onOpenProviders();
+                  }}
+                >
+                  {error.actionLabel ?? '检查数据源'}
+                </button>
+              )}
             </div>
           )}
 

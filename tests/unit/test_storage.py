@@ -8,7 +8,8 @@ and CompositeStorageEngine.
 from __future__ import annotations
 
 import tempfile
-from datetime import UTC, datetime
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import polars as pl
@@ -253,3 +254,67 @@ async def test_composite_storage_engine_full(temp_dirs: tuple[Path, Path, Path, 
     assert await storage.verify_integrity("600519.SH", Timeframe.D1) is True
 
     await storage.close()
+
+
+def test_parquet_concurrent_writes_same_symbol_no_lost_updates(
+    temp_dirs: tuple[Path, Path, Path, Path],
+) -> None:
+    prod, stag, quar, _ = temp_dirs
+    pm = ParquetStorageManager(production_dir=prod, staging_dir=stag, quarantine_dir=quar)
+
+    base = datetime(2024, 1, 1, tzinfo=UTC)
+    batches = [
+        [make_bar(symbol="600519.SH", ts=base + timedelta(days=w * 5 + d)) for d in range(5)]
+        for w in range(8)
+    ]
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(lambda b: pm.write_bars_atomic(b, Timeframe.D1), batches))
+
+    assert all(r[0] == 5 for r in results)
+    df = pm.read_bars(
+        "600519.SH",
+        Timeframe.D1,
+        base - timedelta(days=1),
+        base + timedelta(days=60),
+    )
+    assert len(df) == 40
+    assert pm.cleanup_temp_files() == 0
+
+
+def test_parquet_concurrent_writes_different_symbols_revision_isolation(
+    temp_dirs: tuple[Path, Path, Path, Path],
+) -> None:
+    prod, stag, quar, _ = temp_dirs
+    pm = ParquetStorageManager(production_dir=prod, staging_dir=stag, quarantine_dir=quar)
+    symbols = [
+        "600519.SH",
+        "000001.SZ",
+        "300750.SZ",
+        "000858.SZ",
+        "600036.SH",
+        "601318.SH",
+        "000333.SZ",
+        "002594.SZ",
+    ]
+    ts1 = datetime(2024, 2, 1, tzinfo=UTC)
+
+    for sym in symbols:
+        pm.write_bars_atomic_with_revision(
+            [make_bar(symbol=sym, ts=ts1, close=100.0)],
+            Timeframe.D1,
+        )
+
+    def _revise(sym: str):
+        return pm.write_bars_atomic_with_revision(
+            [make_bar(symbol=sym, ts=ts1, high=130.0, close=125.0)],
+            Timeframe.D1,
+            overwrite_existing=True,
+        )
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(_revise, symbols))
+
+    for sym, res in zip(symbols, results, strict=True):
+        assert res.revision is not None
+        assert res.revision.symbol == sym

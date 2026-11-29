@@ -13,14 +13,15 @@ import asyncio
 import sys
 from datetime import UTC, datetime
 
+from acquisition.providers.akshare_provider import AKShareProvider
+from acquisition.providers.mock_provider import MockProvider
+from acquisition.registry import ProviderRegistrationError, ProviderRegistry
+from acquisition.service import AcquisitionService
+from acquisition.task_manager import AcquisitionTaskManager
 from config import get_settings
-from src.acquisition.providers.akshare_provider import AKShareProvider
-from src.acquisition.providers.mock_provider import MockProvider
-from src.acquisition.registry import ProviderRegistry
-from src.acquisition.service import AcquisitionService
-from src.acquisition.task_manager import AcquisitionTaskManager
-from src.core.entities import Timeframe
-from src.storage.composite_engine import CompositeStorageEngine
+from core.entities import Timeframe
+from core.security import validate_symbol
+from storage.composite_engine import CompositeStorageEngine
 
 
 def setup_engine_and_manager(
@@ -28,21 +29,26 @@ def setup_engine_and_manager(
 ) -> tuple[CompositeStorageEngine, AcquisitionTaskManager]:
     """Initialize storage engine, provider registry, and task manager."""
     settings = get_settings()
-    storage = CompositeStorageEngine()
+    if allow_mock and settings.is_production_or_unknown:
+        raise ProviderRegistrationError(
+            f"Security Error: Mock provider is strictly prohibited in '{settings.env}' environment."
+        )
 
-    env_name = getattr(settings, "env", "production")
-    allow_mock_flag = allow_mock or getattr(settings, "allow_mock_data", False)
+    storage = CompositeStorageEngine()
+    allow_mock_flag = bool(
+        (allow_mock or settings.mock_data_allowed) and settings.env in ("development", "test")
+    )
 
     registry = ProviderRegistry(
-        environment=env_name,
+        environment=settings.env,
         allow_mock=allow_mock_flag,
     )
 
     # Register AKShare provider
     registry.register(AKShareProvider())
 
-    # Register mock only if explicitly allowed and not production
-    if allow_mock_flag and env_name != "production":
+    # Register mock only if explicitly allowed and in development/test
+    if allow_mock_flag:
         registry.register(MockProvider())
 
     service = AcquisitionService(registry=registry, storage=storage)
@@ -63,7 +69,19 @@ def format_progress_bar(current: int, total: int, width: int = 30) -> str:
 
 async def cmd_fetch(args: argparse.Namespace) -> int:
     """Fetch bars for a single symbol."""
-    storage, manager = setup_engine_and_manager(allow_mock=args.mock)
+    clean_symbol = validate_symbol(args.symbol)
+    pref = str(getattr(args, "provider", "auto") or "auto").strip().lower()
+    if pref == "mock" and not (args.mock or get_settings().mock_data_allowed):
+        print(
+            "Security Error: '--provider mock' requires '--mock' in non-production.",
+            file=sys.stderr,
+        )
+        return 1
+    try:
+        storage, manager = setup_engine_and_manager(allow_mock=args.mock)
+    except ProviderRegistrationError as sec_err:
+        print(str(sec_err), file=sys.stderr)
+        return 1
     await storage.initialise()
 
     try:
@@ -79,13 +97,13 @@ async def cmd_fetch(args: argparse.Namespace) -> int:
         )
         tf = Timeframe(args.timeframe)
 
-        print(f"Fetching '{args.symbol}' ({tf.value}) from {start.date()} to {end.date()}...")
+        print(f"Fetching '{clean_symbol}' ({tf.value}) from {start.date()} to {end.date()}...")
         task_id = await manager.create_task(
-            symbols=[args.symbol],
+            symbols=[clean_symbol],
             timeframe=tf,
             start_date=start,
             end_date=end,
-            params={"provider_preference": args.provider},
+            params={"provider_preference": pref},
         )
 
         def _on_progress(done: int, total: int, sym: str, msg: str) -> None:
@@ -102,11 +120,22 @@ async def cmd_fetch(args: argparse.Namespace) -> int:
 
 async def cmd_batch(args: argparse.Namespace) -> int:
     """Fetch bars for a batch of symbols."""
-    storage, manager = setup_engine_and_manager(allow_mock=args.mock)
+    pref = str(getattr(args, "provider", "auto") or "auto").strip().lower()
+    if pref == "mock" and not (args.mock or get_settings().mock_data_allowed):
+        print(
+            "Security Error: '--provider mock' requires '--mock' in non-production.",
+            file=sys.stderr,
+        )
+        return 1
+    try:
+        storage, manager = setup_engine_and_manager(allow_mock=args.mock)
+    except ProviderRegistrationError as sec_err:
+        print(str(sec_err), file=sys.stderr)
+        return 1
     await storage.initialise()
 
     try:
-        symbols = [s.strip() for s in args.symbols.split(",") if s.strip()]
+        symbols = [validate_symbol(s) for s in args.symbols.split(",") if s.strip()]
         if not symbols:
             print("Error: No symbols provided.")
             return 1
@@ -224,7 +253,11 @@ async def cmd_cleanup_zombies(args: argparse.Namespace) -> int:
 
 async def cmd_health(args: argparse.Namespace) -> int:
     """Probe connectivity for all registered providers."""
-    storage, manager = setup_engine_and_manager(allow_mock=args.mock)
+    try:
+        storage, manager = setup_engine_and_manager(allow_mock=args.mock)
+    except ProviderRegistrationError as sec_err:
+        print(str(sec_err), file=sys.stderr)
+        return 1
     await storage.initialise()
 
     try:
@@ -244,7 +277,7 @@ async def cmd_health(args: argparse.Namespace) -> int:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        prog="python -m src.acquisition.cli",
+        prog="python -m acquisition.cli",
         description="Market Insight Engine - Modular Data Acquisition CLI",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)

@@ -17,9 +17,9 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 
-from src.acquisition.service import AcquisitionService
-from src.core.entities import Timeframe
-from src.storage.composite_engine import CompositeStorageEngine
+from acquisition.service import AcquisitionService
+from core.entities import Timeframe
+from storage.composite_engine import CompositeStorageEngine
 
 logger = logging.getLogger("AcquisitionTaskManager")
 
@@ -95,12 +95,14 @@ class AcquisitionTaskManager:
         def _cleanup_callback(fut: asyncio.Future[Any]) -> None:
             self._running_tasks.pop(task_id, None)
             self._cancellation_events.pop(task_id, None)
-            if fut.exception():
-                logger.error(
-                    "Background task %s failed with exception: %s",
-                    task_id,
-                    fut.exception(),
-                )
+            if not fut.cancelled():
+                exc = fut.exception()
+                if exc is not None:
+                    logger.error(
+                        "Background task %s failed with exception: %s",
+                        task_id,
+                        exc,
+                    )
 
         task.add_done_callback(_cleanup_callback)
 
@@ -130,6 +132,25 @@ class AcquisitionTaskManager:
         )
         logger.info("Task %s cancellation requested", task_id)
         return True
+
+    async def shutdown(self, *, timeout_seconds: float = 5.0) -> None:
+        """Request graceful cancellation and await running background acquisition tasks."""
+        for ev in list(self._cancellation_events.values()):
+            ev.set()
+
+        pending = [t for t in list(self._running_tasks.values()) if not t.done()]
+        for task in pending:
+            task.cancel()
+
+        if pending:
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(
+                    asyncio.gather(*pending, return_exceptions=True),
+                    timeout=max(0.1, timeout_seconds),
+                )
+
+        self._running_tasks.clear()
+        self._cancellation_events.clear()
 
     async def resume_task(
         self,
@@ -172,10 +193,53 @@ class AcquisitionTaskManager:
         items = await self.storage.sqlite.get_acquisition_task_items(task_id)
         task_rec["items"] = items
 
-        # Compute progress percentage
+        # Compute progress percentage & timing metrics
         total = int(task_rec["total_symbols"])
         done = int(task_rec["completed_symbols"]) + int(task_rec["failed_symbols"])
         task_rec["progress_percent"] = (done / total * 100.0) if total > 0 else 100.0
+
+        elapsed_seconds: float | None = None
+        started_raw = task_rec.get("started_at") or task_rec.get("created_at")
+        if started_raw:
+            try:
+                start_dt = datetime.fromisoformat(str(started_raw))
+                if start_dt.tzinfo is None:
+                    start_dt = start_dt.replace(tzinfo=UTC)
+                finished_raw = task_rec.get("finished_at")
+                if finished_raw:
+                    end_dt = datetime.fromisoformat(str(finished_raw))
+                    if end_dt.tzinfo is None:
+                        end_dt = end_dt.replace(tzinfo=UTC)
+                else:
+                    end_dt = datetime.now(UTC)
+                elapsed_seconds = max(0.0, round((end_dt - start_dt).total_seconds(), 2))
+            except ValueError:
+                elapsed_seconds = None
+
+        task_status = str(task_rec.get("status", "")).upper()
+        terminal_statuses = {"SUCCESS", "FAILED", "CANCELLED", "PARTIAL_SUCCESS", "INTERRUPTED"}
+        if task_status in terminal_statuses:
+            eta_seconds: float | None = 0.0
+        elif done > 0 and total > done and elapsed_seconds is not None and elapsed_seconds > 0:
+            eta_seconds = round((elapsed_seconds / done) * (total - done), 2)
+        else:
+            eta_seconds = None
+
+        current_symbol: str | None = None
+        if task_status not in terminal_statuses:
+            for item in items:
+                if str(item.get("status", "")).upper() == "RUNNING":
+                    current_symbol = str(item["symbol"])
+                    break
+            if current_symbol is None:
+                for item in items:
+                    if str(item.get("status", "")).upper() == "PENDING":
+                        current_symbol = str(item["symbol"])
+                        break
+
+        task_rec["elapsed_seconds"] = elapsed_seconds
+        task_rec["eta_seconds"] = eta_seconds
+        task_rec["current_symbol"] = current_symbol
         return task_rec
 
     # ------------------------------------------------------------------ #

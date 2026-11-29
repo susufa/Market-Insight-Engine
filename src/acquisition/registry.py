@@ -9,8 +9,9 @@ from __future__ import annotations
 
 import logging
 
-from src.acquisition.base import BaseProvider
-from src.core.entities import Market
+from acquisition.base import BaseProvider
+from config.settings import canonicalize_env_name
+from core.entities import Market
 
 logger = logging.getLogger("ProviderRegistry")
 
@@ -38,8 +39,9 @@ class ProviderRegistry:
         environment: str = "production",
         allow_mock: bool = False,
     ) -> None:
-        self._environment = environment.lower().strip()
-        self._allow_mock = allow_mock
+        self._environment = canonicalize_env_name(environment)
+        # Fail-closed: mock is never allowed in production or unknown environments.
+        self._allow_mock = bool(allow_mock and self._environment in ("development", "test"))
         self._providers: dict[str, BaseProvider] = {}
         self._market_routing: dict[Market, list[str]] = {
             Market.CN_A: [],
@@ -62,8 +64,10 @@ class ProviderRegistry:
         """
         pid = provider.provider_id.lower().strip()
 
-        # Directive 3: Strict production isolation for mock
-        if pid == "mock" and (self._environment == "production" or not self._allow_mock):
+        # Directive 3: Strict production/unknown isolation for mock
+        if pid == "mock" and (
+            self._environment not in ("development", "test") or not self._allow_mock
+        ):
             error_msg = (
                 f"Security Error: MockProvider registration rejected. "
                 f"Mock providers are strictly prohibited in '{self._environment}' environment "
@@ -97,7 +101,9 @@ class ProviderRegistry:
     def get_provider(self, provider_id: str) -> BaseProvider:
         """Retrieve a registered provider by its identifier."""
         pid = provider_id.lower().strip()
-        if pid == "mock" and (self._environment == "production" or not self._allow_mock):
+        if pid == "mock" and (
+            self._environment not in ("development", "test") or not self._allow_mock
+        ):
             raise ProviderRegistrationError(
                 f"Access Denied: MockProvider forbidden in '{self._environment}' environment."
             )

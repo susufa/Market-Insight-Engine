@@ -11,10 +11,10 @@ from datetime import UTC, datetime, timedelta
 import pandas as pd
 import pytest
 
-from src.acquisition.base import RawProviderResponse, VolumeUnit
-from src.acquisition.normalizer import BarNormalizer
-from src.core.entities import AdjustType, DataOrigin, Timeframe
-from src.core.exceptions import DataQualityError, DataSourceSchemaChangedError
+from acquisition.base import RawProviderResponse, VolumeUnit
+from acquisition.normalizer import BarNormalizer
+from core.entities import AdjustType, DataOrigin, Timeframe
+from core.exceptions import DataQualityError, DataSourceSchemaChangedError
 
 
 @pytest.fixture

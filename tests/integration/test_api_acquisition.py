@@ -7,12 +7,15 @@ Integration tests for data acquisition REST endpoints (/api/v1/acquisition/...).
 import pytest
 from fastapi.testclient import TestClient
 
-from src.api.app import app
+from api.app import app
+from api.auth import resolve_active_api_token
 
 
 @pytest.fixture(scope="module")
 def client():
+    token, _ = resolve_active_api_token()
     with TestClient(app) as c:
+        c.headers.update({"Authorization": f"Bearer {token}"})
         yield c
 
 

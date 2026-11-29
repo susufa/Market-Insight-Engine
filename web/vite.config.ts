@@ -7,6 +7,7 @@ export default defineConfig({
   // Relative base keeps the same build working both on the Vite dev server and
   // behind FastAPI's StaticFiles mount at /ui.
   base: './',
+  cacheDir: '../.cache/vite',
   plugins: [
     react(),
     tailwindcss(),

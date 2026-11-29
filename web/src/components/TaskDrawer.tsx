@@ -17,9 +17,11 @@ import {
   fetchAcquisitionTask,
   listAcquisitionTasks,
   resumeAcquisitionTask,
+  subscribeAcquisitionTaskEvents,
 } from '../api';
-import type { AcquisitionTaskRecord } from '../types';
+import type { AcquisitionTaskEventSnapshot, AcquisitionTaskRecord } from '../types';
 import { useModalBehavior } from '../hooks/useDisplay';
+import { parseApiError } from '../lib/errorMessages';
 import { fmtClock } from '../lib/format';
 
 interface TaskDrawerProps {
@@ -31,6 +33,17 @@ interface TaskDrawerProps {
 }
 
 const ACTIVE_STATES = ['PENDING', 'RUNNING'];
+
+function fmtDuration(seconds: number | null | undefined, emptyText: string = '计算中'): string {
+  if (seconds === null || seconds === undefined || !Number.isFinite(seconds)) {
+    return emptyText;
+  }
+  const total = Math.max(0, Math.round(seconds));
+  if (total < 60) return `${total}s`;
+  const mins = Math.floor(total / 60);
+  const secs = total % 60;
+  return `${mins}m ${String(secs).padStart(2, '0')}s`;
+}
 
 function StatusChip({ status }: { status: string }) {
   if (status === 'SUCCESS') {
@@ -107,39 +120,85 @@ export const TaskDrawer: React.FC<TaskDrawerProps> = ({
     void loadRecent();
   }, [isOpen, loadRecent]);
 
-  // Poll the selected task until it reaches a terminal state.
+  // Stream live SSE progress for the selected task (with automatic polling fallback).
   useEffect(() => {
     if (!isOpen || !activeTaskId) {
       setTask(null);
       return;
     }
     let cancelled = false;
-    let timer = 0;
+    let lastStatus = '';
 
-    const tick = async () => {
+    const loadFullDetail = async () => {
       try {
-        const data = await fetchAcquisitionTask(activeTaskId);
-        if (cancelled) return;
-        setTask(data);
-        if (data.status === 'SUCCESS' && completedRef.current !== data.task_id) {
-          completedRef.current = data.task_id;
-          onTaskCompleted();
-          void loadRecent();
-        }
-        if (ACTIVE_STATES.includes(data.status)) {
-          timer = window.setTimeout(tick, 2000);
-        } else {
-          void loadRecent();
+        const full = await fetchAcquisitionTask(activeTaskId);
+        if (!cancelled) {
+          setTask(full);
+          lastStatus = full.status;
         }
       } catch {
-        if (!cancelled) timer = window.setTimeout(tick, 4000);
+        /* SSE handler or recent list handles availability */
       }
     };
 
-    void tick();
+    void loadFullDetail();
+
+    const unsubscribe = subscribeAcquisitionTaskEvents(
+      activeTaskId,
+      (snap: AcquisitionTaskEventSnapshot) => {
+        if (cancelled) return;
+        setTask((prev) =>
+          prev && prev.task_id === snap.task_id
+            ? {
+                ...prev,
+                status: snap.status,
+                total_symbols: snap.total_symbols,
+                completed_symbols: snap.completed_symbols,
+                failed_symbols: snap.failed_symbols,
+                progress_percent: snap.progress_percent,
+                elapsed_seconds: snap.elapsed_seconds,
+                eta_seconds: snap.eta_seconds,
+                current_symbol: snap.current_symbol,
+              }
+            : {
+                task_id: snap.task_id,
+                status: snap.status,
+                symbols: snap.current_symbol ? [snap.current_symbol] : [],
+                timeframe: '1d',
+                start_date: '',
+                end_date: '',
+                total_symbols: snap.total_symbols,
+                completed_symbols: snap.completed_symbols,
+                failed_symbols: snap.failed_symbols,
+                created_at: new Date().toISOString(),
+                progress_percent: snap.progress_percent,
+                elapsed_seconds: snap.elapsed_seconds,
+                eta_seconds: snap.eta_seconds,
+                current_symbol: snap.current_symbol,
+              },
+        );
+
+        const terminal = !ACTIVE_STATES.includes(snap.status);
+        if (snap.status !== lastStatus || terminal) {
+          lastStatus = snap.status;
+          void loadFullDetail();
+        }
+        if (
+          (snap.status === 'SUCCESS' || (snap.status === 'PARTIAL_SUCCESS' && snap.completed_symbols > 0)) &&
+          completedRef.current !== snap.task_id
+        ) {
+          completedRef.current = snap.task_id;
+          onTaskCompleted();
+          void loadRecent();
+        } else if (terminal) {
+          void loadRecent();
+        }
+      },
+    );
+
     return () => {
       cancelled = true;
-      window.clearTimeout(timer);
+      unsubscribe();
     };
   }, [isOpen, activeTaskId, onTaskCompleted, loadRecent]);
 
@@ -152,18 +211,32 @@ export const TaskDrawer: React.FC<TaskDrawerProps> = ({
       if (activeTaskId) setTask(await fetchAcquisitionTask(activeTaskId));
       void loadRecent();
     } catch (err) {
-      setMessage(failText + ': ' + (err instanceof Error ? err.message : '未知错误'));
+      const friendly = parseApiError(err);
+      setMessage(`${failText}: ${friendly.message}`);
     }
   };
 
   const progress = task
     ? task.progress_percent ??
-      (task.total_symbols > 0 ? (task.completed_symbols / task.total_symbols) * 100 : 0)
+      (task.total_symbols > 0
+        ? ((task.completed_symbols + task.failed_symbols) / task.total_symbols) * 100
+        : 0)
     : 0;
   const clampedProgress = Math.max(0, Math.min(100, progress));
+  const pendingCount = task
+    ? Math.max(0, task.total_symbols - task.completed_symbols - task.failed_symbols)
+    : 0;
   const radius = 26;
   const circumference = 2 * Math.PI * radius;
   const isRunning = task !== null && ACTIVE_STATES.includes(task.status);
+  const barToneColor =
+    task?.status === 'FAILED'
+      ? 'var(--danger-tint)'
+      : task?.status === 'SUCCESS'
+        ? 'var(--ok-tint)'
+        : task?.status === 'PARTIAL_SUCCESS'
+          ? 'var(--warn-tint)'
+          : 'var(--accent)';
 
   return (
     <>
@@ -225,20 +298,20 @@ export const TaskDrawer: React.FC<TaskDrawerProps> = ({
                   </span>
                 </div>
                 <div className="flex shrink-0 items-center gap-1.5">
-                  {task.status === 'RUNNING' && (
+                  {isRunning && (
                     <button
                       type="button"
                       className="btn btn--ghost"
                       onClick={() =>
                         act(
                           () => cancelAcquisitionTask(task.task_id),
-                          '已发送终止请求',
-                          '终止失败',
+                          '已发送取消任务请求',
+                          '取消失败',
                         )
                       }
                     >
                       <Square size={10} />
-                      终止
+                      取消任务
                     </button>
                   )}
                   {(task.status === 'INTERRUPTED' ||
@@ -250,13 +323,13 @@ export const TaskDrawer: React.FC<TaskDrawerProps> = ({
                       onClick={() =>
                         act(
                           () => resumeAcquisitionTask(task.task_id),
-                          '已从断点恢复执行',
-                          '恢复失败',
+                          '已启动失败标的断点重试',
+                          '重试失败',
                         )
                       }
                     >
                       <Play size={10} />
-                      断点续传
+                      仅重试失败标的
                     </button>
                   )}
                 </div>
@@ -281,7 +354,7 @@ export const TaskDrawer: React.FC<TaskDrawerProps> = ({
                       fill="none"
                       strokeWidth="5"
                       strokeLinecap="round"
-                      stroke={task.status === 'FAILED' ? '#DC2626' : task.status === 'SUCCESS' ? '#16A34A' : '#1F1E1D'}
+                      stroke={barToneColor}
                       strokeDasharray={circumference}
                       strokeDashoffset={circumference * (1 - clampedProgress / 100)}
                     />
@@ -291,34 +364,36 @@ export const TaskDrawer: React.FC<TaskDrawerProps> = ({
                   </span>
                 </div>
 
-                <div className="flex min-w-0 flex-1 flex-col gap-1">
-                  <div className="flex items-baseline justify-between">
-                    <span className="eyebrow">执行进度</span>
+                <div className="flex min-w-0 flex-1 flex-col gap-1.5">
+                  <div className="flex items-baseline justify-between gap-2">
+                    <span className="eyebrow">
+                      {isRunning && task.current_symbol
+                        ? `当前拉取 · ${task.current_symbol}`
+                        : '执行进度'}
+                    </span>
                     <span className="num text-[0.72rem] text-warm-700">
-                      {task.completed_symbols} / {task.total_symbols} 标的
+                      已完成 {task.completed_symbols} · 失败 {task.failed_symbols} · 待处理{' '}
+                      {pendingCount}
                     </span>
                   </div>
-                  <div className="ratio-bar" style={{ height: '0.3rem' }}>
+                  <div className="ratio-bar" style={{ height: '0.35rem' }}>
                     <div
                       className="h-full"
                       style={{
                         width: clampedProgress + '%',
-                        background:
-                          task.status === 'FAILED'
-                            ? '#DC2626'
-                            : task.status === 'SUCCESS'
-                              ? '#16A34A'
-                              : '#1F1E1D',
-                        transition: 'width .4s cubic-bezier(.2,.7,.2,1)',
+                        background: barToneColor,
+                        transition: 'width .35s cubic-bezier(.2,.7,.2,1)',
                       }}
                     />
                   </div>
-                  <div className="flex items-center justify-between text-[0.62rem] num text-warm-400">
+                  <div className="flex flex-wrap items-center justify-between gap-x-2 text-[0.62rem] num text-warm-400">
                     <span className="flex items-center gap-1">
                       <span className={'led ' + (isRunning ? 'led--live' : 'led--off')} />
-                      心跳 {fmtClock(task.last_heartbeat_at)}
+                      已耗时 {fmtDuration(task.elapsed_seconds, '0s')}
+                      {' · '}
+                      预计剩余 {isRunning ? fmtDuration(task.eta_seconds) : '0s'}
                     </span>
-                    <span>失败 {task.failed_symbols}</span>
+                    <span>心跳 {fmtClock(task.last_heartbeat_at)}</span>
                   </div>
                 </div>
               </div>
@@ -326,7 +401,7 @@ export const TaskDrawer: React.FC<TaskDrawerProps> = ({
               {task.error_message && (
                 <div className="note note--warn mx-3 mb-3">
                   <TriangleAlert size={11} className="mt-0.5 shrink-0" />
-                  <span>{task.error_message}</span>
+                  <span>{parseApiError(new Error(task.error_message)).message}</span>
                 </div>
               )}
 
@@ -338,25 +413,32 @@ export const TaskDrawer: React.FC<TaskDrawerProps> = ({
                   </div>
                   <div className="max-h-56 overflow-y-auto">
                     {task.items.map((item) => (
-                      <div className="task-item" key={item.item_id}>
-                        <span className="flex items-center gap-2">
-                          <span className="num text-[0.72rem] font-semibold text-warm-900">
-                            {item.symbol}
+                      <div className="task-item flex-col items-stretch gap-1" key={item.item_id}>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="flex items-center gap-2">
+                            <span className="num text-[0.72rem] font-semibold text-warm-900">
+                              {item.symbol}
+                            </span>
+                            {item.row_count > 0 && (
+                              <span className="num text-[0.6rem] text-warm-400">
+                                {item.row_count} 行
+                              </span>
+                            )}
                           </span>
-                          {item.row_count > 0 && (
-                            <span className="num text-[0.6rem] text-warm-400">
-                              {item.row_count} 行
-                            </span>
-                          )}
-                        </span>
-                        <span className="flex items-center gap-2">
-                          {item.execution_latency_ms != null && (
-                            <span className="num text-[0.6rem] text-warm-400">
-                              {item.execution_latency_ms.toFixed(0)}ms
-                            </span>
-                          )}
-                          <StatusChip status={item.status} />
-                        </span>
+                          <span className="flex items-center gap-2">
+                            {item.execution_latency_ms != null && (
+                              <span className="num text-[0.6rem] text-warm-400">
+                                {item.execution_latency_ms.toFixed(0)}ms
+                              </span>
+                            )}
+                            <StatusChip status={item.status} />
+                          </span>
+                        </div>
+                        {item.error_message && (
+                          <span className="text-[0.62rem] text-warm-500">
+                            {parseApiError(new Error(item.error_message)).title}：{parseApiError(new Error(item.error_message)).message}
+                          </span>
+                        )}
                       </div>
                     ))}
                   </div>
@@ -390,7 +472,7 @@ export const TaskDrawer: React.FC<TaskDrawerProps> = ({
                     className="task-item w-full text-left"
                     style={
                       item.task_id === activeTaskId
-                        ? { background: '#F7F5EF' }
+                        ? { background: 'var(--surface-sunk)' }
                         : undefined
                     }
                     onClick={() => onSelectTaskId(item.task_id)}
@@ -421,7 +503,7 @@ export const TaskDrawer: React.FC<TaskDrawerProps> = ({
 
           <div className="note">
             <span>
-              任务状态由 SQLite WAL 事务表持久化，前端每 2 秒轮询一次；进程崩溃后可在重启后断点续传。
+              任务状态由 SQLite WAL 事务表持久化，前端通过 SSE 实时推送进度（断线自动降级轮询），进程重启后可断点续传失败标的。
             </span>
           </div>
         </div>

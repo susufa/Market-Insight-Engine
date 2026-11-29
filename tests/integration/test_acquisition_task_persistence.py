@@ -7,6 +7,8 @@ Integration test suite verifying:
 - Raw response archival and provenance tracking in SQLite
 """
 
+import asyncio
+import logging
 import shutil
 import tempfile
 from datetime import UTC, datetime, timedelta
@@ -14,13 +16,13 @@ from pathlib import Path
 
 import pytest
 
-from src.acquisition.base import VolumeUnit
-from src.acquisition.providers.mock_provider import MockProvider
-from src.acquisition.registry import ProviderRegistry
-from src.acquisition.service import AcquisitionService
-from src.acquisition.task_manager import AcquisitionTaskManager
-from src.core.entities import Timeframe
-from src.storage.composite_engine import CompositeStorageEngine
+from acquisition.base import VolumeUnit
+from acquisition.providers.mock_provider import MockProvider
+from acquisition.registry import ProviderRegistry
+from acquisition.service import AcquisitionService
+from acquisition.task_manager import AcquisitionTaskManager
+from core.entities import Timeframe
+from storage.composite_engine import CompositeStorageEngine
 
 
 @pytest.fixture
@@ -177,3 +179,26 @@ async def test_breakpoint_resumption_skips_success(temp_env):
     assert final_status["status"] == "SUCCESS"
     assert final_status["completed_symbols"] == 3
     assert final_status["failed_symbols"] == 0
+
+
+@pytest.mark.asyncio
+async def test_background_task_cancel_callback_no_cancelled_error(temp_env, caplog):
+    """Verify cancelling a running background acquisition task triggers zero callback errors."""
+    manager: AcquisitionTaskManager = temp_env["manager"]
+    task_id = await manager.create_task(symbols=["600519.SH"])
+
+    started = asyncio.Event()
+
+    async def _slow_pipeline(tid: str) -> None:
+        started.set()
+        await asyncio.sleep(30.0)
+
+    manager._execute_task_pipeline = _slow_pipeline  # type: ignore[method-assign]
+    with caplog.at_level(logging.ERROR):
+        manager.start_background_task(task_id)
+        await started.wait()
+        await manager.shutdown(timeout_seconds=1.0)
+
+    assert task_id not in manager._running_tasks
+    assert task_id not in manager._cancellation_events
+    assert "failed with exception" not in caplog.text

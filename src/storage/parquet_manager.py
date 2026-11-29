@@ -12,8 +12,11 @@ import hashlib
 import json
 import logging
 import os
+import tempfile
+import threading
 import time
 import zlib
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -28,6 +31,7 @@ from core.entities import (
     Timeframe,
 )
 from core.exceptions import AtomicWriteError, StorageCorruptionError
+from core.security import resolve_safe_path, validate_symbol
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +77,16 @@ def calculate_file_checksums(path: Path) -> tuple[str, str]:
     return f"{crc & 0xFFFFFFFF:08x}", sha256.hexdigest()
 
 
+@dataclass(frozen=True)
+class WriteBarsResult:
+    """Immutable result of an atomic Parquet bar write, including revision metadata."""
+
+    new_rows_count: int
+    sha256_hash: str
+    final_path: Path
+    revision: DataRevisionRecord | None = None
+
+
 class ParquetStorageManager:
     """
     Manages local Parquet files for market bars with atomic commit semantics.
@@ -87,38 +101,54 @@ class ParquetStorageManager:
         self.production_dir = production_dir
         self.staging_dir = staging_dir
         self.quarantine_dir = quarantine_dir
-        self.last_detected_revision: DataRevisionRecord | None = None
+        self._locks_guard = threading.Lock()
+        self._symbol_locks: dict[tuple[str, str], threading.Lock] = {}
+
+    def _get_symbol_lock(self, symbol: str, timeframe: Timeframe) -> threading.Lock:
+        """Return a stable per-(symbol, timeframe) mutex without blocking other symbols."""
+        key = (symbol, timeframe.value)
+        with self._locks_guard:
+            lock = self._symbol_locks.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                self._symbol_locks[key] = lock
+            return lock
 
     def get_production_path(self, symbol: str, timeframe: Timeframe) -> Path:
         """Resolve production path: production/{market}/{timeframe}/{symbol}.parquet"""
-        market = infer_market_from_symbol(symbol)
-        return (
-            self.production_dir
-            / market.value
-            / str(timeframe.value)
-            / f"{symbol.upper().strip()}.parquet"
+        clean_symbol = validate_symbol(symbol)
+        market = infer_market_from_symbol(clean_symbol)
+        return resolve_safe_path(
+            self.production_dir,
+            market.value,
+            str(timeframe.value),
+            f"{clean_symbol}.parquet",
         )
 
-    def write_bars_atomic(
+    def write_bars_atomic_with_revision(
         self,
         bars: list[MarketBar],
         timeframe: Timeframe,
         *,
         overwrite_existing: bool = False,
-    ) -> tuple[int, str, Path]:
+    ) -> WriteBarsResult:
         """
         Atomically write or upsert bars into the production Parquet store.
 
-        Returns (new_rows_count, sha256_hash, final_path).
+        Serializes concurrent writers per (symbol, timeframe), uses unique mkstemp
+        files with fsync before os.replace, and returns revision metadata immutably.
         """
         if not bars:
-            return 0, "", Path()
+            return WriteBarsResult(
+                new_rows_count=0,
+                sha256_hash="",
+                final_path=Path(),
+                revision=None,
+            )
 
-        symbol = bars[0].symbol.upper().strip()
-        final_path = self.get_production_path(symbol, timeframe)
-        final_path.parent.mkdir(parents=True, exist_ok=True)
+        symbol = validate_symbol(bars[0].symbol)
 
-        # Convert incoming bars to Polars DataFrame
+        # Convert incoming bars to Polars DataFrame before acquiring file lock
         incoming_dicts = [
             {
                 "symbol": b.symbol,
@@ -141,116 +171,154 @@ class ParquetStorageManager:
         ]
         incoming_df = pl.DataFrame(incoming_dicts, schema=BAR_SCHEMA)
 
-        # Merge with existing file if present
-        self.last_detected_revision = None
-        if final_path.exists():
-            try:
-                existing_df = pl.read_parquet(final_path)
-                incoming_ts = set(incoming_df["ts"].to_list())
-                existing_ts = set(existing_df["ts"].to_list())
-                overlap_ts = incoming_ts.intersection(existing_ts)
+        detected_revision: DataRevisionRecord | None = None
+        symbol_lock = self._get_symbol_lock(symbol, timeframe)
 
-                # Step6 Revision Detection on overlapping timestamps
-                if overlap_ts:
-                    overlap_list = list(overlap_ts)
-                    old_sub = existing_df.filter(pl.col("ts").is_in(overlap_list)).sort("ts")
-                    new_sub = incoming_df.filter(pl.col("ts").is_in(overlap_list)).sort("ts")
+        with symbol_lock:
+            final_path = self.get_production_path(symbol, timeframe)
+            final_path.parent.mkdir(parents=True, exist_ok=True)
 
-                    diff_samples: list[dict[str, str]] = []
-                    for old_row, new_row in zip(
-                        old_sub.to_dicts(), new_sub.to_dicts(), strict=False
-                    ):
-                        p_diff = abs(float(old_row["close"]) - float(new_row["close"])) > 1e-4
-                        v_diff = abs(float(old_row["volume"]) - float(new_row["volume"])) > 1e-4
-                        if p_diff or v_diff:
-                            diff_samples.append(
-                                {
-                                    "ts": str(old_row["ts"]),
-                                    "old_close": str(old_row["close"]),
-                                    "new_close": str(new_row["close"]),
-                                    "old_volume": str(old_row["volume"]),
-                                    "new_volume": str(new_row["volume"]),
-                                }
+            if final_path.exists():
+                try:
+                    existing_df = pl.read_parquet(final_path)
+                    incoming_ts = set(incoming_df["ts"].to_list())
+                    existing_ts = set(existing_df["ts"].to_list())
+                    overlap_ts = incoming_ts.intersection(existing_ts)
+
+                    # Step6 Revision Detection on overlapping timestamps
+                    if overlap_ts:
+                        overlap_list = list(overlap_ts)
+                        old_sub = existing_df.filter(pl.col("ts").is_in(overlap_list)).sort("ts")
+                        new_sub = incoming_df.filter(pl.col("ts").is_in(overlap_list)).sort("ts")
+
+                        diff_samples: list[dict[str, str]] = []
+                        for old_row, new_row in zip(
+                            old_sub.to_dicts(), new_sub.to_dicts(), strict=False
+                        ):
+                            p_diff = abs(float(old_row["close"]) - float(new_row["close"])) > 1e-4
+                            v_diff = (
+                                abs(float(old_row["volume"]) - float(new_row["volume"])) > 1e-4
+                            )
+                            if p_diff or v_diff:
+                                diff_samples.append(
+                                    {
+                                        "ts": str(old_row["ts"]),
+                                        "old_close": str(old_row["close"]),
+                                        "new_close": str(new_row["close"]),
+                                        "old_volume": str(old_row["volume"]),
+                                        "new_volume": str(new_row["volume"]),
+                                    }
+                                )
+
+                        if diff_samples:
+                            old_s = "".join(
+                                f"{r['close']}:{r['volume']}" for r in old_sub.to_dicts()
+                            )
+                            old_fp = hashlib.sha256(old_s.encode()).hexdigest()[:16]
+                            new_s = "".join(
+                                f"{r['close']}:{r['volume']}" for r in new_sub.to_dicts()
+                            )
+                            new_fp = hashlib.sha256(new_s.encode()).hexdigest()[:16]
+                            detected_revision = DataRevisionRecord(
+                                symbol=symbol,
+                                timeframe=timeframe,
+                                revised_ts_count=len(diff_samples),
+                                sample_diffs=diff_samples[:10],
+                                old_fingerprint=old_fp,
+                                new_fingerprint=new_fp,
+                                reason="historical_bar_revision_detected",
+                            )
+                            logger.warning(
+                                "Historical bar revision detected for %s (%s): %d bars modified",
+                                symbol,
+                                timeframe.value,
+                                len(diff_samples),
                             )
 
-                    if diff_samples:
-                        old_s = "".join(f"{r['close']}:{r['volume']}" for r in old_sub.to_dicts())
-                        old_fp = hashlib.sha256(old_s.encode()).hexdigest()[:16]
-                        new_s = "".join(f"{r['close']}:{r['volume']}" for r in new_sub.to_dicts())
-                        new_fp = hashlib.sha256(new_s.encode()).hexdigest()[:16]
-                        self.last_detected_revision = DataRevisionRecord(
-                            symbol=symbol,
-                            timeframe=timeframe,
-                            revised_ts_count=len(diff_samples),
-                            sample_diffs=diff_samples[:10],
-                            old_fingerprint=old_fp,
-                            new_fingerprint=new_fp,
-                            reason="historical_bar_revision_detected",
+                    if overwrite_existing:
+                        filtered_existing = existing_df.filter(
+                            ~pl.col("ts").is_in(list(incoming_ts))
                         )
-                        logger.warning(
-                            "Historical bar revision detected for %s (%s): %d bars modified",
-                            symbol,
-                            timeframe.value,
-                            len(diff_samples),
-                        )
+                        merged_df = pl.concat([filtered_existing, incoming_df])
+                    else:
+                        new_rows = incoming_df.filter(~pl.col("ts").is_in(list(existing_ts)))
+                        merged_df = pl.concat([existing_df, new_rows])
+                except Exception as e:
+                    logger.error("Failed to read existing parquet at %s: %s", final_path, e)
+                    raise StorageCorruptionError(str(final_path)) from e
+            else:
+                merged_df = incoming_df
 
-                if overwrite_existing:
-                    # Remove timestamps present in incoming from existing
-                    filtered_existing = existing_df.filter(~pl.col("ts").is_in(list(incoming_ts)))
-                    merged_df = pl.concat([filtered_existing, incoming_df])
-                else:
-                    # Keep existing, append only new timestamps
-                    new_rows = incoming_df.filter(~pl.col("ts").is_in(list(existing_ts)))
-                    merged_df = pl.concat([existing_df, new_rows])
-            except Exception as e:
-                logger.error("Failed to read existing parquet at %s: %s", final_path, e)
-                raise StorageCorruptionError(str(final_path)) from e
-        else:
-            merged_df = incoming_df
+            merged_df = merged_df.unique(subset=["ts"], keep="last").sort("ts")
+            total_rows = len(merged_df)
 
-        # Sort and deduplicate by timestamp
-        merged_df = merged_df.unique(subset=["ts"], keep="last").sort("ts")
-        total_rows = len(merged_df)
+            fd, raw_tmp = tempfile.mkstemp(
+                prefix=f".{symbol}_",
+                suffix=".tmp",
+                dir=str(final_path.parent),
+            )
+            os.close(fd)
+            temp_file = resolve_safe_path(final_path.parent, Path(raw_tmp).name)
 
-        # Temporary file path in the same directory (ensures same filesystem volume)
-        temp_file = final_path.with_name(f".{symbol}_{int(time.time() * 1000)}.tmp")
+            try:
+                # 1. Write to unique temporary file and flush OS buffers
+                merged_df.write_parquet(temp_file, compression="zstd")
+                with open(temp_file, "r+b") as fh:
+                    fh.flush()
+                    os.fsync(fh.fileno())
 
-        try:
-            # 1. Write to temporary file
-            merged_df.write_parquet(temp_file, compression="zstd")
+                # 2. Integrity verification on temp file
+                meta = pq.read_metadata(temp_file)
+                if meta.num_rows != total_rows:
+                    raise AtomicWriteError(
+                        str(temp_file),
+                        f"Row count mismatch: expected {total_rows}, got {meta.num_rows}",
+                    )
 
-            # 2. Integrity verification on temp file
-            meta = pq.read_metadata(temp_file)
-            if meta.num_rows != total_rows:
-                raise AtomicWriteError(
-                    str(temp_file),
-                    f"Row count mismatch: expected {total_rows}, got {meta.num_rows}",
+                _crc32_hex, sha256_hex = calculate_file_checksums(temp_file)
+
+                # 3. Atomic rename with Windows retry mechanism
+                max_replace_retries = 5
+                for attempt in range(max_replace_retries):
+                    try:
+                        os.replace(temp_file, final_path)
+                        break
+                    except OSError as os_err:
+                        if attempt == max_replace_retries - 1:
+                            raise AtomicWriteError(
+                                str(final_path), f"os.replace failed after retries: {os_err}"
+                            ) from os_err
+                        time.sleep(0.05 * (attempt + 1))
+
+                return WriteBarsResult(
+                    new_rows_count=len(incoming_df),
+                    sha256_hash=sha256_hex,
+                    final_path=final_path,
+                    revision=detected_revision,
                 )
+            finally:
+                if temp_file.exists():
+                    with contextlib.suppress(Exception):
+                        temp_file.unlink()
 
-            crc32_hex, sha256_hex = calculate_file_checksums(temp_file)
+    def write_bars_atomic(
+        self,
+        bars: list[MarketBar],
+        timeframe: Timeframe,
+        *,
+        overwrite_existing: bool = False,
+    ) -> tuple[int, str, Path]:
+        """
+        Atomically write or upsert bars into the production Parquet store.
 
-            # 3. Atomic rename with Windows retry mechanism
-            max_replace_retries = 5
-            for attempt in range(max_replace_retries):
-                try:
-                    os.replace(temp_file, final_path)
-                    break
-                except OSError as os_err:
-                    if attempt == max_replace_retries - 1:
-                        raise AtomicWriteError(
-                            str(final_path), f"os.replace failed after retries: {os_err}"
-                        ) from os_err
-                    time.sleep(0.05 * (attempt + 1))
-
-            new_rows_count = len(incoming_df)
-            return new_rows_count, sha256_hex, final_path
-
-        except Exception:
-            # If any failure occurs, clean up temporary file
-            if temp_file.exists():
-                with contextlib.suppress(Exception):
-                    temp_file.unlink()
-            raise
+        Returns `(new_rows_count, sha256_hash, final_path)` for backward compatibility.
+        """
+        result = self.write_bars_atomic_with_revision(
+            bars=bars,
+            timeframe=timeframe,
+            overwrite_existing=overwrite_existing,
+        )
+        return result.new_rows_count, result.sha256_hash, result.final_path
 
     def read_bars(
         self,
@@ -263,18 +331,19 @@ class ParquetStorageManager:
         Read bars for `symbol` within [start, end].
         Returns empty DataFrame with correct schema if no data exists.
         """
-        path = self.get_production_path(symbol, timeframe)
-        if not path.exists():
-            return pl.DataFrame(schema=BAR_SCHEMA)
+        clean_symbol = validate_symbol(symbol)
+        path = self.get_production_path(clean_symbol, timeframe)
+        with self._get_symbol_lock(clean_symbol, timeframe):
+            if not path.exists():
+                return pl.DataFrame(schema=BAR_SCHEMA)
 
-        try:
-            df = pl.read_parquet(path)
-            # Filter range
-            filtered = df.filter((pl.col("ts") >= start) & (pl.col("ts") <= end)).sort("ts")
-            return filtered
-        except Exception as e:
-            logger.error("Failed to read parquet file %s: %s", path, e)
-            raise StorageCorruptionError(str(path)) from e
+            try:
+                df = pl.read_parquet(path)
+                filtered = df.filter((pl.col("ts") >= start) & (pl.col("ts") <= end)).sort("ts")
+                return filtered
+            except Exception as e:
+                logger.error("Failed to read parquet file %s: %s", path, e)
+                raise StorageCorruptionError(str(path)) from e
 
     def route_to_quarantine(
         self,
@@ -286,11 +355,11 @@ class ParquetStorageManager:
         its inspection report for auditability.
         """
         self.quarantine_dir.mkdir(parents=True, exist_ok=True)
-        symbol = bars[0].symbol if bars else "UNKNOWN"
+        symbol = validate_symbol(bars[0].symbol) if bars else "UNKNOWN"
         time_tag = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
         base_name = f"{symbol}_{time_tag}_{report.id.hex[:8]}"
-        parquet_path = self.quarantine_dir / f"{base_name}.parquet"
-        report_path = self.quarantine_dir / f"{base_name}.json"
+        parquet_path = resolve_safe_path(self.quarantine_dir, f"{base_name}.parquet")
+        report_path = resolve_safe_path(self.quarantine_dir, f"{base_name}.json")
 
         # Save bars as parquet if possible
         if bars:
