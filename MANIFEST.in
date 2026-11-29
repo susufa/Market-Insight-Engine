@@ -6,7 +6,6 @@ include pyproject.toml
 include .env.example
 include .gitignore
 include .gitattributes
-include .editorconfig
 
 recursive-include config *.py
 recursive-include src *.py

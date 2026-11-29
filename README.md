@@ -1,9 +1,9 @@
 # Market Insight Engine (MIE)
 
-> **Version:** `0.3.0` (Python `0.3.0` · Web `0.3.0`) · **License:** [MIT](LICENSE) · **Language:** [简体中文](README_CN.md)
+> **Version:** `0.3.3` (Python `0.3.3` · Web `0.3.3`) · **License:** [MIT](LICENSE) · **Language:** [简体中文](README_CN.md)
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-v0.3.0-brightgreen" alt="Version v0.3.0">
+  <img src="https://img.shields.io/badge/Version-v0.3.3-brightgreen" alt="Version v0.3.3">
   <img src="https://img.shields.io/badge/Python-3.11%2B-blue" alt="Python 3.11+">
   <img src="https://img.shields.io/badge/FastAPI-0.115%2B-009688" alt="FastAPI">
   <img src="https://img.shields.io/badge/React-19-61DAFB" alt="React 19">
@@ -14,10 +14,10 @@
 
 **Market Insight Engine (MIE)** is a local-first, modular stock market data acquisition, quantitative analytics, and model evaluation workspace built with FastAPI, Polars, DuckDB, SQLite WAL, LightGBM, and React 19.
 
-* **Release Milestone (`0.3.0` GA)**: Production-ready containerization, dual-platform CI/CD, pluginized prediction contracts, SQLite V2 schema migrations, and dark-first interactive web terminal.
+* **Release `0.3.3`**: Slim repository release featuring dark-first interactive web terminal (`v0.3.3`), blue-framed trend brand icon & unified SVG favicon, 4-row adaptive scrollable symbol dropdown with direct code-jump, automatic security catalog linking & fast AKShare CN_A listing, and unified 3-second prediction cooldown protection.
 * **Research Disclaimer**: All indicators, forecasts, and evaluation outputs are strictly for quantitative engineering and academic research. Nothing in this project constitutes financial or investment advice.
 
-## 2. Web Terminal Preview (`v0.3.0`)
+## 2. Web Terminal Preview (`v0.3.3`)
 
 | Dark Slate Terminal (`terminal-dark.png`) | Warm Paper Light Theme (`terminal-light.png`) |
 | :---: | :---: |
@@ -29,16 +29,16 @@
 
 ## 3. Key Features
 
-* **Dark-First Dual-Theme Terminal (`web/`)**: React 19 + TypeScript + Vite 8 interface with slate dark and warm paper light themes, external CSP-compliant `theme-init.js`, React `ErrorBoundary`, localized error hints, watchlist chips, and high-DPI canvas candlesticks + 80%/95% forecast uncertainty fans.
-* **Decoupled Data Acquisition & Metadata Sync (`src/acquisition/`)**: `AKShareProvider` raw retrieval + `BarNormalizer` single-pass volume conversion, SQLite WAL task persistence with SSE progress streams, provider API settings & SSRF-safe connectivity probes, multi-market `AcquisitionScheduler`, 2025–2027 `TradingCalendar` + dynamic SQLite overrides, and `POST /api/v1/acquisition/metadata/sync`.
-* **Composite Local Storage (`src/storage/`)**: Atomic Apache Parquet partitions + native sandboxed DuckDB OLAP engine + SQLite WAL metadata (`schema_migrations` v1/v2, `watchlist`, `prediction_tasks`, `sector_constituents`, `trading_calendar`, and audit logs).
-* **Vectorized Technical Analytics (`src/analysis/`)**: Polars-computed `MA`, `EMA`, `MACD`, `RSI`, `KDJ`, `BOLL`, `ATR`, market breadth, dynamic SQLite-backed sector rotation (with watchlist fallback), relative performance, `QFQ`/`HFQ` adjustments, and formula-safe CSV/JSON/Markdown exports.
-* **Pluginized Predictor Contract (`src/models/`)**: Extensible `BasePredictor` interface (`mie.predictors` entry-point discovery), built-in `NaiveBaselinePredictor`, `MovingAverageLinearPredictor`, and `LightGBMPredictor`, `TemplateMomentumPredictor`, zero-pickle SHA-256 manifest verification, `FeaturePipeline(standardize=True)` leak-free scaling, and durable SQLite `prediction_tasks`.
-* **Unified `.cache/` & Clean Tooling (`scripts/`)**: Virtualenvs, caches, logs, and runtime tokens stay strictly inside `.cache/` (`scripts/clean_cache.py` preserves `data/` and `web/node_modules/`).
+* **Dark-First Dual-Theme Terminal (`web/`)**: React 19 + TypeScript + Vite 8 interface with slate dark and warm paper light themes, external CSP-compliant `theme-init.js`, React `ErrorBoundary`, localized error hints, 4-row fixed-height scrollable security selector with direct Enter symbol jump, watchlist chips, and high-DPI canvas candlesticks + 80%/95% forecast uncertainty fans.
+* **Decoupled Data Acquisition & Catalog Sync (`src/acquisition/`)**: `AKShareProvider` using lightweight `stock_info_a_code_name()` (with `stock_zh_a_spot_em` fallback) + `BarNormalizer` single-pass volume conversion, automatic `securities` placeholder registration on bar writes and startup backfill from `bar_coverage`, SQLite WAL task persistence with SSE progress streams, SSRF-safe connectivity probes, multi-market `AcquisitionScheduler`, and 2021–2027 `TradingCalendar`.
+* **Composite Local Storage (`src/storage/`)**: Atomic Apache Parquet partitions + sandboxed DuckDB OLAP engine + SQLite WAL metadata (`schema_migrations` v1/v2, `watchlist`, `prediction_tasks`, `sector_constituents`, `trading_calendar`, and provenance audit logs).
+* **Vectorized Technical Analytics (`src/analysis/`)**: Polars-computed `MA`, `EMA`, `MACD`, `RSI`, `KDJ`, `BOLL`, `ATR`, market breadth, dynamic SQLite-backed sector rotation, relative performance, `QFQ`/`HFQ` adjustments, and formula-safe CSV/JSON/Markdown exports.
+* **Pluginized Predictor Contract (`src/models/`)**: Extensible `BasePredictor` interface (`mie.predictors` entry-point discovery), built-in `NaiveBaselinePredictor`, `MovingAverageLinearPredictor`, `LightGBMPredictor`, and `TemplateMomentumPredictor`, zero-pickle SHA-256 manifest verification, `FeaturePipeline(standardize=True)`, durable SQLite `prediction_tasks`, and unified 3-second cooldown throttling (`rate_limit_prediction`) across prediction & evaluation compute routes.
+* **Unified `.cache/` & Clean Tooling (`scripts/clean_cache.py`)**: Virtualenvs, tool caches, logs, and runtime tokens stay strictly inside `.cache/` while preserving `data/` and `web/node_modules/`.
 
 ## 4. Quick Start
 
-### Option A: Docker Compose (One-Command Deployment)
+### Option A: Docker Compose
 
 ```bash
 cp .env.example .env
@@ -46,11 +46,11 @@ cp .env.example .env
 docker compose up -d --build
 ```
 
-Open `http://127.0.0.1:8000/ui/` once healthy. See [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) for Nginx HTTPS reverse-proxy setup.
+Open `http://127.0.0.1:8000/ui/` once the container is healthy.
 
 ### Option B: Local Source Setup
 
-1. **Create a `.cache/venv` Python 3.11+ environment and install MIE**:
+1. **Create `.cache/venv` (Python 3.11+) and install MIE**:
    ```powershell
    # Windows PowerShell
    python -m venv .cache\venv
@@ -85,63 +85,47 @@ Open `http://127.0.0.1:8000/ui/` once healthy. See [`docs/DEPLOYMENT.md`](docs/D
    - OpenAPI Docs (`development` only): `http://127.0.0.1:8000/docs`
    - Standalone CLI: `python -m acquisition.cli health` (or `mie-acquire health`)
 
-## 5. Documentation & Governance
-
-| Document | Topic |
-| :--- | :--- |
-| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Layered Mermaid architecture, data lineage, plugin model & security boundaries |
-| [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) | Docker Compose, local deployment, port overrides & Nginx HTTPS + SSE config |
-| [`docs/API.md`](docs/API.md) | Complete `/api/v1/*` endpoint catalog, auth/rate limits & 25 `ErrorCode` mappings |
-| [`docs/CUSTOM_MODEL_GUIDE.md`](docs/CUSTOM_MODEL_GUIDE.md) | Implementing & registering custom `BasePredictor` plugins via `mie.predictors` |
-| [`CONTRIBUTING.md`](CONTRIBUTING.md) | Local dev setup, `.cache/` conventions, pre-commit quality gates & commit rules |
-| [`SECURITY.md`](SECURITY.md) | Vulnerability disclosure channel, response SLA & defensive guarantees |
-| [`CHANGELOG.md`](CHANGELOG.md) | Detailed `0.3.0` release notes |
-| [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md) | Community Code of Conduct (Contributor Covenant v2.1) |
-
-## 6. Architecture & Directory Layout
+## 5. Architecture & Directory Layout
 
 ```text
 Market_Insight_Engine/
-├── .github/                  # Dual-platform CI/CD workflows & Issue/PR templates
+├── .github/                  # GitHub Actions CI (`ci.yml`) & tag release (`release.yml`)
 ├── config/                   # Typed Settings (pydantic-settings MIE_*) and logging config
-├── data/                     # Local persistent Parquet/DuckDB/SQLite data & models (gitignored)
-├── docs/                     # Architecture, Deployment, API, Custom Model guides & screenshots
-├── scripts/                  # Cache cleanup (`clean_cache.py`), benchmarks & screenshot capture
+├── docs/assets/screenshots/  # Terminal UI screenshots
+├── scripts/clean_cache.py    # Safe `.cache/` cleanup utility
 ├── src/                      # Canonical src-layout backend packages
 │   ├── acquisition/          # Market data providers, normalizer, scheduler, CLI & task manager
 │   ├── analysis/             # Polars indicators, breadth, sectors, resampling & adjustments
 │   ├── api/                  # FastAPI app factory, Bearer auth, rate limiter & `/api/v1/*`
-│   ├── core/                 # Domain entities, 25 ErrorCodes, interfaces, security & version
+│   ├── core/                 # Domain entities, 25 ErrorCodes, interfaces, security & version (`0.3.3`)
 │   ├── models/               # Feature pipeline, leakage guard, predictors, registry & evaluator
 │   ├── quality/              # Data quality validator & multi-market TradingCalendar (2021-2027)
 │   └── storage/              # CompositeStorageEngine (Parquet + DuckDB + SQLite WAL v1/v2)
-├── tests/                    # Offline unit, integration & security suites
+├── tests/                    # Curated offline unit & security test suites
 ├── web/                      # React 19 + TypeScript + Tailwind v4 + Vite 8 + Vitest frontend
-├── .cache/                   # Unified rebuildable caches (venv, pytest, mypy, ruff, vite, logs, runtime)
-├── .dockerignore             # Minimal context exclusions for container builds
+├── .dockerignore             # Docker build context exclusions
 ├── .env.example              # Portable environment configuration template
+├── .gitattributes            # Cross-platform line-ending policy
+├── .gitignore                # Repository ignore rules
 ├── Dockerfile                # Multi-stage Node 22 + Python 3.11-slim container build
-├── docker-compose.yml        # One-command stack with persistent `./data` mount & healthcheck
-├── pyproject.toml            # Packaging metadata (`0.3.0`), dependencies, Ruff, Mypy & Pytest
-├── CHANGELOG.md              # Release history
-├── CONTRIBUTING.md           # Contributor guidelines
-├── CODE_OF_CONDUCT.md        # Community standards
+├── docker-compose.yml        # One-command stack (`market-insight-engine:0.3.3`)
 ├── LICENSE                   # MIT License
-├── SECURITY.md               # Security policy & disclosure process
+├── MANIFEST.in               # Source distribution rules
+├── pyproject.toml            # Packaging metadata (`0.3.3`), Ruff, Mypy & Pytest config
 ├── README.md                 # English documentation (this file)
 └── README_CN.md              # Simplified Chinese documentation
 ```
 
-## 7. Configuration Reference
+## 6. Configuration Reference
 
-All settings in `config/settings.py` load from process environment variables first and `.env` second (`env_prefix="MIE_"`). Refer to [`.env.example`](.env.example).
+All settings in `config/settings.py` load from environment variables first and `.env` second (`env_prefix="MIE_"`). Refer to [`.env.example`](.env.example).
 
 | Variable | Type | Default | Sensitive | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | `MIE_ENV` | `Literal` | `development` | No | `development` / `test` / `production` (unrecognized values become `unknown`, fail-closed) |
 | `MIE_LOG_LEVEL` | `Literal` | `INFO` | No | `DEBUG` / `INFO` / `WARNING` / `ERROR` |
 | `MIE_ALLOW_MOCK_DATA` | `bool` | `false` | No | Allow synthetic/mock data in `development`/`test` only; forcibly `false` in `production`/`unknown` |
-| `MIE_HOST` | `str` | `127.0.0.1` | No | HTTP bind address (loopback recommended locally; `0.0.0.0` in containers) |
+| `MIE_HOST` | `str` | `127.0.0.1` | No | HTTP bind address (`127.0.0.1` locally; `0.0.0.0` in containers) |
 | `MIE_PORT` | `int` | `8000` | No | HTTP port (`1024`–`65535`) |
 | `MIE_ALLOWED_HOSTS` | `list[str]` | `["127.0.0.1","localhost","testserver"]` | No | TrustedHost allowlist |
 | `MIE_CORS_ORIGINS` | `list[str]` | `["http://localhost:5173", ...]` | No | Allowed browser origins |
@@ -151,7 +135,7 @@ All settings in `config/settings.py` load from process environment variables fir
 | `MIE_RATE_LIMIT_ENABLED` | `bool` | `true` | No | Enable sliding-window HTTP rate limiting |
 | `MIE_RATE_LIMIT_WINDOW_SECONDS` | `int` | `60` | No | Rate-limit window length in seconds (`1`–`3600`) |
 | `MIE_RATE_LIMIT_READ_MAX` | `int` | `120` | No | Max read requests per window |
-| `MIE_RATE_LIMIT_HEAVY_MAX` | `int` | `20` | No | Max heavy analytics/forecast requests per window |
+| `MIE_RATE_LIMIT_HEAVY_MAX` | `int` | `20` | No | Max heavy analytics requests per window |
 | `MIE_RATE_LIMIT_WRITE_MAX` | `int` | `10` | No | Max state-mutating requests per window |
 | `MIE_RATE_LIMIT_AUTH_FAIL_MAX` | `int` | `10` | No | Max auth failures before temporary lockout |
 | `MIE_RATE_LIMIT_PREDICTION_COOLDOWN_SECONDS` | `int` | `3` | No | Unified per-client cooldown across prediction compute & evaluation endpoints (`1`–`3600`s) |
@@ -170,10 +154,10 @@ All settings in `config/settings.py` load from process environment variables fir
 | `MIE_MAX_CPU_PERCENT` | `float` | `75.0` | No | CPU scheduling guardrail (`10.0`–`100.0`) |
 | `MIE_ENABLE_GPU` | `bool` | `false` | No | GPU feature flag |
 
-## 8. Testing & Verification
+## 7. Testing & Verification
 
 ```bash
-# Backend offline regression, lint & strict typing
+# Backend offline tests, lint & strict typing
 pytest tests/ -m "not live" --no-cov
 ruff check src tests config scripts
 mypy src
@@ -182,6 +166,6 @@ mypy src
 cd web && npx tsc --noEmit && npm run test && npm run build
 ```
 
-## 9. License
+## 8. License
 
 This project is licensed under the **MIT License** — see [LICENSE](LICENSE).

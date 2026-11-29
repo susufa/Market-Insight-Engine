@@ -870,7 +870,7 @@ export const App: React.FC = () => {
         <div className="statusbar__group">
           <span className="flex items-center gap-1.5">
             <span className={'led ' + (health === 'live' ? 'led--live' : health === 'checking' ? 'led--warn' : 'led--off')} />
-            MIE · v0.3.0
+            MIE · v0.3.3
           </span>
           <span className="statusbar__sep" />
           <span className="hidden sm:inline">本地优先 · FastAPI / Polars / Parquet</span>

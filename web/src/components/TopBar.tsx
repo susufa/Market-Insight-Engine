@@ -196,7 +196,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           </div>
           <div>
             <div className="brand__name">Market Insight Engine</div>
-            <div className="brand__sub">本地优先 · 行情终端 v0.3.0</div>
+            <div className="brand__sub">本地优先 · 行情终端 v0.3.3</div>
           </div>
         </div>
 

@@ -1,7 +1,7 @@
 """
 src/api/v1/prediction.py
 ~~~~~~~~~~~~~~~~~~~~~~~~
-FastAPI endpoints for the Predictive Framework & Verification engine (`beta0.3.0step3`):
+FastAPI endpoints for the Predictive Framework & Verification engine (`0.3.3`):
 - GET    /api/v1/prediction/models               : Catalog of registered model families
 - GET    /api/v1/prediction/artifacts            : Verified saved model manifests on disk
 - POST   /api/v1/prediction/models/load          : Explicitly verify & load persisted artifact

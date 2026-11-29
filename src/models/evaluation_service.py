@@ -8,7 +8,7 @@ Guarantees (Step 3 Phases 5, 8, 9):
   folds, target definition, horizon, and sample range (never silently dropping failed models).
 - Records reproducibility metadata: evaluation_id, model identities, config fingerprints,
   feature_schema_hash, deterministic input_data_fingerprint, random_seed, dependency
-  versions, and STEP_VERSION (`beta0.3.0step3`) with zero secrets or host paths.
+  versions, and STEP_VERSION (`0.3.3`) with zero secrets or host paths.
 - Persists pure JSON under `evaluations_dir` with path containment, size caps, atomic
   writes, and owner-only ACL tightening.
 """

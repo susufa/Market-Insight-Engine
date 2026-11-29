@@ -86,7 +86,7 @@ describe('exportUtils', () => {
       horizon: 5,
       timeframe: '1d',
       threshold_mode: 'horizon_scaled',
-      code_version: '0.3.0',
+      code_version: '0.3.3',
       feature_schema_hash: 'sha256_schema_demo',
       input_data_fingerprint: 'sha256_data_demo',
       sample_count: 320,

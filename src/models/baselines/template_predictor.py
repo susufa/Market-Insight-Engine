@@ -2,7 +2,7 @@
 models/baselines/template_predictor.py
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 Minimal reference custom predictor (`TemplateMomentumPredictor`) demonstrating
-how to extend Market Insight Engine (`beta0.3.0`) via `BasePredictor` and the
+how to extend Market Insight Engine (`0.3.3`) via `BasePredictor` and the
 `mie.predictors` entry-point contract without touching core registry internals.
 
 Security & Engineering Rules Demonstrated:

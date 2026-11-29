@@ -37,7 +37,7 @@ export const SystemStatusModal: React.FC<SystemStatusModalProps> = ({
   onOpenAuth,
 }) => {
   const [overview, setOverview] = useState<SystemOverview | null>(null);
-  const [versionLabel, setVersionLabel] = useState('0.3.0');
+  const [versionLabel, setVersionLabel] = useState('0.3.3');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<FriendlyError | null>(null);
 

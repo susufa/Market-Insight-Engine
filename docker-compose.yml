@@ -1,7 +1,7 @@
 services:
   mie:
     build: .
-    image: market-insight-engine:0.3.0
+    image: market-insight-engine:0.3.3
     container_name: mie-app
     restart: unless-stopped
     # Override MIE_HOST_PORT (e.g. MIE_HOST_PORT=18080) if host port 8000 is occupied,

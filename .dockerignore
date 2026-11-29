@@ -15,6 +15,5 @@ __pycache__/
 *.db
 *.db-shm
 *.db-wal
-beta_ver_0.3.0_*_total_report.md
-docs/OPERATIONAL_RELIABILITY/
+*_total_report.md
 tests/

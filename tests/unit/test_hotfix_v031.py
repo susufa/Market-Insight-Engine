@@ -1,7 +1,7 @@
 """
 tests/unit/test_hotfix_v031.py
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-Regression suite for v0.3.1实机验收 Hotfix:
+Regression suite for 0.3.3 UI & API hotfix behavior:
 1. Bar writes automatically create placeholder rows in `securities` without
    overwriting existing Chinese security names, and `sync_securities_from_coverage`
    backfills pre-existing `bar_coverage` rows.

@@ -1,19 +1,18 @@
 # ============================================================
-#  .gitignore – Market Insight Engine
+#  .gitignore – Market Insight Engine (0.3.3)
 # ============================================================
 
-# --- Sensitive configuration & ephemeral runtime credentials ---
+# --- Secrets & ephemeral runtime credentials ---
 .env
 .env.*
 !.env.example
 .runtime/
 
-# --- Python packaging & bytecode ---
+# --- Python bytecode & packaging build artifacts ---
 __pycache__/
 *.py[cod]
 *.pyd
 *.pyo
-.Python
 *.egg
 *.egg-info/
 src/*.egg-info/
@@ -22,34 +21,27 @@ build/
 .eggs/
 site-packages/
 
-# --- Virtual environments & unified local cache (.cache/) ---
-# Note: data/ stays at project root; web/node_modules/ stays inside web/.
+# --- Virtualenvs & unified cache (.cache/) ---
 .venv/
 venv/
 env/
 .cache/
-web/.npm-cache/
-
-# --- Legacy & tool-specific cache / coverage / audit outputs ---
-reports/
-artifacts/
-backups/
-.coverage
-htmlcov/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+.coverage
+htmlcov/
 tsconfig.tsbuildinfo
 
-# --- Local data, models & evaluation outputs (never commit) ---
+# --- Local market data, SQLite DBs & serialized artifacts ---
 data/
-
-# --- Logs & temporary files ---
 logs/
+*.db
+*.db-shm
+*.db-wal
+*.parquet
 *.log
 *.tmp
-
-# --- Model weights & serialized artifacts ---
 src/models/weights/
 *.pt
 *.pth
@@ -60,11 +52,11 @@ src/models/weights/
 web/node_modules/
 web/dist/
 web/.vite/
+web/.npm-cache/
 
-# --- Local QA screenshots ---
+# --- Local dev reports & OS/IDE artifacts ---
+*_total_report.md
 *.screen.png
-
-# --- IDE & OS ---
 .idea/
 .vscode/
 *.swp
