@@ -1,0 +1,38 @@
+/* ==========================================================================
+   Market Insight Engine — 外置免编译实时主题覆写文件 (`config/custom_theme.css`)
+   --------------------------------------------------------------------------
+   使用说明：
+   1. 本文件由后端同源路由 `GET /ui/custom-theme.css` 动态下发（Cache-Control: no-cache），
+      位于前端主样式表之后加载，完全符合 CSP `style-src 'self'` 安全策略。
+   2. 默认全部注释，保持原版 Mossbeam Dark / Warm Light 视觉 100% 不变。
+   3. 用任意文本编辑器（如记事本）取消下方对应变量注释并保存后，
+      刷新页面或重启 `MIE_Launcher.exe` 即可即时生效——无需安装 Node.js 或重编 exe。
+   ========================================================================== */
+
+/*
+:root[data-theme="dark"] {
+  --paper: #0A0C09;          /* 全局画布底色 */
+  --surface: #121511;        /* 主 Bento 卡片背景色 */
+  --surface-sunk: #0D100C;   /* 沉降内嵌面板 / 表格区背景 */
+  --line: #1F241D;           /* 细分割线 / 边框颜色 */
+  --accent: #C8F135;         /* 品牌高亮强调色 (Moss-Lime) */
+  --accent-hover: #D7F956;   /* 按钮悬停高亮色 */
+  --ink: #F2F4EF;            /* 主文字前景颜色 */
+  --up: #F25C54;             /* A股默认涨色（红） */
+  --down: #34D399;           /* A股默认跌色（绿） */
+  --radius: 1rem;            /* 卡片统一圆角大小 */
+}
+
+:root[data-theme="light"] {
+  --paper: #FAF9F5;
+  --surface: #F5F3EC;
+  --surface-sunk: #EAE6DF;
+  --line: #D6D1C6;
+  --accent: #4D7C0F;
+  --accent-hover: #3F6212;
+  --ink: #121110;
+  --up: #DC2626;
+  --down: #16A34A;
+  --radius: 1rem;
+}
+*/

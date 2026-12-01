@@ -1,0 +1,33 @@
+# Packaging inclusion/exclusion rules for source distributions (sdist)
+include LICENSE
+include README.md
+include README_CN.md
+include pyproject.toml
+include .env.example
+include .gitignore
+include .gitattributes
+
+recursive-include config *.py *.css
+recursive-include desktop *.py *.ico
+recursive-include src *.py *.gz
+
+global-exclude __pycache__/* *.py[cod] *.pyo *.so *.dll *.tmp *.log .DS_Store Thumbs.db
+prune .git
+prune .venv
+prune .runtime
+prune .cache
+prune .pytest_cache
+prune .mypy_cache
+prune .ruff_cache
+prune artifacts
+prune backups
+prune data
+prune logs
+prune reports
+prune build
+prune dist
+prune web/node_modules
+prune web/dist
+prune web/.vite
+prune src/*.egg-info
+prune *.egg-info

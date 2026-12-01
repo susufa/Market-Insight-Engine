@@ -1,0 +1,68 @@
+# ============================================================
+#  .gitignore – Market Insight Engine (0.4.7)
+# ============================================================
+
+# --- Secrets & ephemeral runtime credentials ---
+.env
+.env.*
+!.env.example
+.runtime/
+
+# --- Python bytecode & packaging build artifacts ---
+__pycache__/
+*.py[cod]
+*.pyd
+*.pyo
+*.egg
+*.egg-info/
+src/*.egg-info/
+dist/
+dist_release/
+build/
+MIE_Launcher.exe
+.eggs/
+site-packages/
+
+# --- Virtualenvs & unified cache (.cache/) ---
+.venv/
+venv/
+env/
+.cache/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+tsconfig.tsbuildinfo
+
+# --- Local market data, SQLite DBs & serialized artifacts ---
+data/
+logs/
+*.db
+*.db-shm
+*.db-wal
+*.parquet
+*.log
+*.tmp
+src/models/weights/
+*.pt
+*.pth
+*.pkl
+*.joblib
+
+# --- Frontend dependencies & build outputs ---
+web/node_modules/
+web/dist/
+web/.vite/
+web/.npm-cache/
+
+# --- Local dev reports & OS/IDE artifacts ---
+*_total_report.md
+*.screen.png
+.idea/
+.vscode/
+*.swp
+*.swo
+Thumbs.db
+.DS_Store
+desktop.ini

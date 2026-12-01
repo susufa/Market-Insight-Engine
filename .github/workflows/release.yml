@@ -1,0 +1,209 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: read
+
+jobs:
+  quality-gate:
+    name: Release Version & Quality Gate
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Set up Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Verify tag matches project versions
+        shell: python
+        run: |
+          import json, os, pathlib, re, tomllib
+          tag = os.environ["GITHUB_REF_NAME"].lstrip("v")
+          pyproject_ver = tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+          pkg_ver = json.loads(pathlib.Path("web/package.json").read_text(encoding="utf-8"))["version"]
+          ver_src = pathlib.Path("src/core/version.py").read_text(encoding="utf-8")
+          app_match = re.search(r'APP_VERSION\s*=\s*"([^"]+)"', ver_src)
+          assert app_match, "APP_VERSION not found in src/core/version.py"
+          app_ver = app_match.group(1)
+          assert tag == pyproject_ver == pkg_ver == app_ver, (
+              f"Version mismatch: tag={tag}, pyproject={pyproject_ver}, package.json={pkg_ver}, version.py={app_ver}"
+          )
+          print(f"Verified unified release version: {tag}")
+
+      - name: Install backend and run offline quality checks
+        run: |
+          pip install -e ".[dev]"
+          ruff check src tests config scripts
+          mypy src
+          pytest tests/ -m "not live" --no-cov
+
+      - name: Run frontend checks and build assets
+        working-directory: web
+        run: |
+          npm install
+          npm ci
+          npx tsc --noEmit
+          npm run test
+          npm run build
+
+      - name: Upload built web/dist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+          retention-days: 1
+
+  build-python-dist:
+    name: Build Python Wheel & Sdist + Checksums
+    needs: quality-gate
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Download web/dist
+        uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+
+      - name: Build sdist and wheel
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build --outdir dist
+          sha256sum dist/*.whl dist/*.tar.gz > dist/SHA256SUMS.txt
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload release distribution artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-dist
+          path: dist/
+          retention-days: 7
+
+  publish-pypi:
+    name: Publish to PyPI (Optional / Secret-Guarded)
+    needs: build-python-dist
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    env:
+      PYPI_API_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
+      ENABLE_PYPI_OIDC: ${{ vars.ENABLE_PYPI_OIDC }}
+
+    steps:
+      - name: Check PyPI publishing eligibility
+        id: check
+        run: |
+          if [ -n "${PYPI_API_TOKEN}" ] || [ "${ENABLE_PYPI_OIDC}" = "true" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "PyPI credentials / OIDC not configured; skipping PyPI publish gracefully."
+          fi
+
+      - name: Download distribution artifacts
+        if: steps.check.outputs.enabled == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: python-dist
+          path: dist/
+
+      - name: Publish via OIDC Trusted Publishing
+        if: steps.check.outputs.enabled == 'true' && env.ENABLE_PYPI_OIDC == 'true'
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          skip-existing: true
+
+      - name: Publish via PyPI API Token
+        if: steps.check.outputs.enabled == 'true' && env.ENABLE_PYPI_OIDC != 'true' && env.PYPI_API_TOKEN != ''
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          password: ${{ secrets.PYPI_API_TOKEN }}
+          skip-existing: true
+
+  publish-ghcr:
+    name: Build & Push Image to GHCR
+    needs: quality-gate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata tags
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=raw,value=latest
+
+      - name: Build and push multi-platform image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  github-release:
+    name: Create GitHub Release
+    needs: [build-python-dist, publish-pypi, publish-ghcr]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download distribution artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: python-dist
+          path: dist/
+
+      - name: Create GitHub Release with wheels, sdist & SHA256SUMS
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/*.whl
+            dist/*.tar.gz
+            dist/SHA256SUMS.txt

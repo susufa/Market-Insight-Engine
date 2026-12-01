@@ -1,0 +1,112 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    name: Backend (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.11", "3.12"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      - name: Install package and dev dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Ruff lint check
+        run: ruff check src tests config scripts
+
+      - name: Mypy strict type check
+        run: mypy src
+
+      - name: Run offline test suite
+        run: pytest tests/ -m "not live" --no-cov
+
+      - name: Build Python wheel
+        run: pip wheel --no-deps --wheel-dir dist .
+
+      - name: Dependency vulnerability audit (Linux / Python 3.11)
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.11'
+        continue-on-error: true
+        run: |
+          pip install pip-audit
+          pip-audit --desc
+
+  frontend:
+    name: Frontend (Node 22, Vitest, Build & CSP)
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: web
+        run: |
+          npm install
+          npm ci
+
+      - name: TypeScript typecheck
+        working-directory: web
+        run: npx tsc --noEmit
+
+      - name: Run Vitest unit tests
+        working-directory: web
+        run: npm run test
+
+      - name: Build production bundle
+        working-directory: web
+        run: npm run build
+
+      - name: Verify CSP compliance (no inline scripts & external theme-init.js)
+        run: |
+          python -c "import pathlib, re; html = pathlib.Path('web/dist/index.html').read_text(encoding='utf-8'); assert not re.search(r'<script(?![^>]*\bsrc=)[^>]*>', html, re.I), 'Inline script detected in dist/index.html'; assert pathlib.Path('web/dist/theme-init.js').exists(), 'theme-init.js missing'; print('CI_CSP_CHECK_OK')"
+
+      - name: Frontend dependency audit
+        working-directory: web
+        continue-on-error: true
+        run: npm audit --audit-level=high
+
+  docker:
+    name: Docker Multi-Stage Build Check
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build multi-stage Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          load: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
