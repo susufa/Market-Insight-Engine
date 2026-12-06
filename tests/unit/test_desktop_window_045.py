@@ -21,11 +21,20 @@ import pytest
 
 from desktop.bridge import JsApi
 from desktop.display import (
+    _GWL_STYLE,
+    _SWP_FRAMECHANGED,
+    _WS_MAXIMIZEBOX,
+    _WS_MINIMIZEBOX,
+    _WS_SYSMENU,
+    _WS_THICKFRAME,
     MonitorMetrics,
     WindowGeometry,
+    compute_frameless_window_style,
     compute_window_geometry,
     compute_workarea_geometry,
+    strip_resizable_frame,
 )
+from desktop.launcher import build_splash_html
 from desktop.server import EmbeddedBackendServer, find_free_port
 from desktop.single_instance import SingleInstanceGuard
 
@@ -190,3 +199,118 @@ def test_embedded_backend_server_and_js_bridge(
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
         probe.settimeout(0.2)
         assert probe.connect_ex(("127.0.0.1", port)) != 0
+
+
+def test_strip_resizable_frame_preserves_taskbar_minimize_style(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`strip_resizable_frame()` strips resize/max bits while keeping taskbar minimize."""
+    initial_style = _WS_THICKFRAME | _WS_MAXIMIZEBOX | 0x10000000  # WS_VISIBLE
+    computed = compute_frameless_window_style(initial_style)
+    assert (computed & _WS_THICKFRAME) == 0
+    assert (computed & _WS_MAXIMIZEBOX) == 0
+    assert (computed & _WS_MINIMIZEBOX) == _WS_MINIMIZEBOX
+    assert (computed & _WS_SYSMENU) == _WS_SYSMENU
+
+    if sys.platform != "win32":
+        return
+
+    style_box = [initial_style]
+    swp_flags: list[int] = []
+
+    class _FakeUser32:
+        def GetWindowLongW(self, _hwnd: int, idx: int) -> int:
+            assert idx == _GWL_STYLE
+            return style_box[0]
+
+        def SetWindowLongW(self, _hwnd: int, idx: int, val: int) -> int:
+            assert idx == _GWL_STYLE
+            prev = style_box[0]
+            style_box[0] = val
+            return prev
+
+        def SetWindowPos(
+            self,
+            _hwnd: int,
+            _after: int,
+            _x: int,
+            _y: int,
+            _cx: int,
+            _cy: int,
+            flags: int,
+        ) -> int:
+            swp_flags.append(flags)
+            return 1
+
+    class _FakeHandle:
+        def ToInt64(self) -> int:
+            return 987654
+
+    class _FakeNative:
+        Handle = _FakeHandle()
+
+    class _FakeWin:
+        native = _FakeNative()
+
+    import ctypes
+
+    monkeypatch.setattr(ctypes.windll, "user32", _FakeUser32())
+    assert strip_resizable_frame(_FakeWin()) is True
+    assert (style_box[0] & _WS_THICKFRAME) == 0
+    assert (style_box[0] & _WS_MAXIMIZEBOX) == 0
+    assert (style_box[0] & _WS_MINIMIZEBOX) == _WS_MINIMIZEBOX
+    assert (style_box[0] & _WS_SYSMENU) == _WS_SYSMENU
+    assert swp_flags and (swp_flags[0] & _SWP_FRAMECHANGED) == _SWP_FRAMECHANGED
+
+
+def test_js_api_close_window_hides_immediately_and_releases_server() -> None:
+    """`close_window()` hides synchronously (0ms exit) then tears down backend & port async."""
+    port = find_free_port("127.0.0.1")
+    server = EmbeddedBackendServer(host="127.0.0.1", port=port)
+    server.start(timeout_seconds=12.0)
+
+    events: list[str] = []
+
+    class _FakeWindow:
+        def hide(self) -> None:
+            events.append("hide")
+
+        def destroy(self) -> None:
+            events.append("destroy")
+
+    def _shutdown() -> None:
+        server.shutdown(timeout_seconds=6.0)
+        events.append("shutdown")
+
+    geom = WindowGeometry(
+        width=1600,
+        height=960,
+        x=160,
+        y=40,
+        physical_width=1600,
+        physical_height=960,
+        aspect_ratio=round(5.0 / 3.0, 4),
+        dpi_scale=1.0,
+    )
+    api = JsApi(server=server, default_geometry=geom, on_shutdown=_shutdown)
+    api.attach_window(_FakeWindow())
+
+    res = api.close_window()
+    assert res == {"ok": True}
+    assert events[0] == "hide"
+
+    assert api._shutdown_thread is not None
+    api._shutdown_thread.join(timeout=8.0)
+    assert events == ["hide", "shutdown", "destroy"]
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.settimeout(0.2)
+        assert probe.connect_ex(("127.0.0.1", port)) != 0
+
+
+def test_splash_html_pure_black_and_self_contained() -> None:
+    html = build_splash_html()
+    assert "#000000" in html
+    assert "#C8F135" in html
+    assert "正在唤醒本地引擎" in html
+    assert "fonts.googleapis.com" not in html

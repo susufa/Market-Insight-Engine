@@ -26,6 +26,7 @@ from acquisition.catalog_seed import (
     get_builtin_seed_map,
     is_placeholder_security_name,
     load_builtin_catalog_seed,
+    load_global_catalog_seed,
 )
 from config import get_settings
 from core.entities import (
@@ -42,16 +43,23 @@ from core.entities import (
     infer_security_industry,
 )
 from core.exceptions import StorageError
+from core.market_profile import get_market_profile, infer_exchange_code, infer_listing_region
 from core.security import validate_symbol
 from storage.parquet_manager import (
     ParquetStorageManager,
     calculate_file_checksums,
     infer_market_from_symbol,
 )
+from storage.read_cache import (
+    CACHE_PREFIX_OVERVIEW,
+    CACHE_PREFIX_STORAGE,
+    CACHE_PREFIX_TASKS,
+    ShortTTLCache,
+)
 
 logger = logging.getLogger(__name__)
 
-LATEST_SCHEMA_VERSION: int = 4
+LATEST_SCHEMA_VERSION: int = 7
 
 
 async def _migrate_v1(conn: aiosqlite.Connection) -> None:
@@ -371,11 +379,148 @@ async def _migrate_v4(conn: aiosqlite.Connection) -> None:
         )
 
 
+async def _migrate_v5(conn: aiosqlite.Connection) -> None:
+    """Version 5 extension: add `region`, `exchange`, composite index & currency backfill."""
+    async with conn.execute("PRAGMA table_info(securities);") as cur:
+        cols_info = await cur.fetchall()
+    existing_cols = {str(r[1]) for r in cols_info}
+
+    async with conn.cursor() as cur:
+        if "region" not in existing_cols:
+            await cur.execute(
+                "ALTER TABLE securities ADD COLUMN region TEXT NOT NULL DEFAULT 'CN';"
+            )
+        if "exchange" not in existing_cols:
+            await cur.execute(
+                "ALTER TABLE securities ADD COLUMN exchange TEXT NOT NULL DEFAULT '';"
+            )
+
+        async with conn.execute("SELECT symbol, market, currency FROM securities;") as read_cur:
+            existing_rows = await read_cur.fetchall()
+
+        updates: list[tuple[str, str, str, str]] = []
+        for sym_raw, market_raw, currency_raw in existing_rows:
+            sym = str(sym_raw or "").upper().strip()
+            mkt = str(market_raw or "").strip()
+            region = infer_listing_region(sym, mkt)
+            exchange = infer_exchange_code(sym)
+            cur_ccy = str(currency_raw or "").strip().upper()
+            resolved_ccy = cur_ccy
+            if not resolved_ccy:
+                resolved_ccy = get_market_profile(region).currency
+            elif region == "CN" and mkt == "CN_HK":
+                resolved_ccy = "HKD"
+            elif region != "CN" and resolved_ccy == "CNY":
+                resolved_ccy = get_market_profile(region).currency
+            updates.append((region, exchange, resolved_ccy, sym))
+
+        if updates:
+            await cur.executemany(
+                "UPDATE securities SET region = ?, exchange = ?, currency = ? WHERE symbol = ?;",
+                updates,
+            )
+
+        await cur.execute(
+            "CREATE INDEX IF NOT EXISTS idx_securities_region_symbol "
+            "ON securities(region, symbol);"
+        )
+
+
+async def _migrate_v6(conn: aiosqlite.Connection) -> None:
+    """Version 6 extension: expand `model_registry` and add `ml_training_tasks`."""
+    async with conn.execute("PRAGMA table_info(model_registry);") as cur:
+        cols_info = await cur.fetchall()
+    existing_cols = {str(r[1]) for r in cols_info}
+
+    async with conn.cursor() as cur:
+        if "model_family" not in existing_cols:
+            await cur.execute(
+                "ALTER TABLE model_registry ADD COLUMN model_family TEXT DEFAULT 'ridge';"
+            )
+        if "feature_schema_version" not in existing_cols:
+            await cur.execute(
+                "ALTER TABLE model_registry "
+                "ADD COLUMN feature_schema_version TEXT DEFAULT '0.6.5.v1';"
+            )
+        if "sha256" not in existing_cols:
+            await cur.execute(
+                "ALTER TABLE model_registry ADD COLUMN sha256 TEXT DEFAULT '';"
+            )
+        if "file_size_bytes" not in existing_cols:
+            await cur.execute(
+                "ALTER TABLE model_registry ADD COLUMN file_size_bytes INTEGER DEFAULT 0;"
+            )
+        if "is_default" not in existing_cols:
+            await cur.execute(
+                "ALTER TABLE model_registry ADD COLUMN is_default INTEGER NOT NULL DEFAULT 0;"
+            )
+        await cur.execute(
+            "CREATE INDEX IF NOT EXISTS idx_model_registry_default "
+            "ON model_registry(symbol, horizon, is_default);"
+        )
+        await cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS ml_training_tasks (
+                task_id TEXT PRIMARY KEY,
+                task_type TEXT NOT NULL DEFAULT 'training',
+                symbol TEXT NOT NULL,
+                horizons_json TEXT NOT NULL,
+                model_family TEXT NOT NULL DEFAULT 'lgbm',
+                status TEXT NOT NULL DEFAULT 'queued',
+                stage TEXT NOT NULL DEFAULT 'queued',
+                progress_pct INTEGER NOT NULL DEFAULT 0,
+                stage_timings_json TEXT,
+                set_as_default INTEGER NOT NULL DEFAULT 1,
+                results_json TEXT,
+                error TEXT,
+                created_at TEXT NOT NULL,
+                started_at TEXT,
+                finished_at TEXT,
+                updated_at TEXT NOT NULL
+            );
+            """
+        )
+        await cur.execute(
+            "CREATE INDEX IF NOT EXISTS idx_ml_training_tasks_created "
+            "ON ml_training_tasks(created_at DESC);"
+        )
+
+
+async def _migrate_v7(conn: aiosqlite.Connection) -> None:
+    """Version 7 extension: add `ml_arena_runs` leaderboard & fairness snapshot table."""
+    async with conn.cursor() as cur:
+        await cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS ml_arena_runs (
+                arena_id TEXT PRIMARY KEY,
+                symbol TEXT NOT NULL,
+                horizon INTEGER NOT NULL,
+                window_start TEXT NOT NULL,
+                window_end TEXT NOT NULL,
+                oos_sample_count INTEGER NOT NULL,
+                fold_count INTEGER NOT NULL,
+                oos_dates_hash TEXT NOT NULL,
+                champion_model_id TEXT,
+                champion_family TEXT,
+                payload_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            """
+        )
+        await cur.execute(
+            "CREATE INDEX IF NOT EXISTS idx_ml_arena_runs_lookup "
+            "ON ml_arena_runs(symbol, horizon, created_at DESC);"
+        )
+
+
 MIGRATIONS: tuple[tuple[int, Callable[[aiosqlite.Connection], Awaitable[None]]], ...] = (
     (1, _migrate_v1),
     (2, _migrate_v2),
     (3, _migrate_v3),
     (4, _migrate_v4),
+    (5, _migrate_v5),
+    (6, _migrate_v6),
+    (7, _migrate_v7),
 )
 
 
@@ -405,6 +550,8 @@ class SQLiteMetadataManager:
         self._sync_local = threading.local()
         self._sync_conns_lock = threading.Lock()
         self._sync_conns: dict[int, sqlite3.Connection] = {}
+        self.read_cache = ShortTTLCache(default_ttl=30.0)
+        self._catalog_bootstrapped: bool = False
 
     def _get_write_lock(self) -> asyncio.Lock:
         loop = asyncio.get_running_loop()
@@ -486,6 +633,7 @@ class SQLiteMetadataManager:
             await self.checkpoint_wal("PASSIVE")
             await self._conn.close()
             self._conn = None
+        self.read_cache.clear()
 
     async def _maybe_commit(self) -> None:
         """Commit immediately unless inside a batched transaction context."""
@@ -589,6 +737,12 @@ class SQLiteMetadataManager:
                 or (seed_entry.industry if seed_entry else "")
                 or infer_security_industry(clean_sym)
             )
+            resolved_region = (
+                getattr(s, "region", "") or infer_listing_region(clean_sym, s.market.value)
+            ).upper()
+            resolved_exchange = (
+                getattr(s, "exchange", "") or infer_exchange_code(clean_sym)
+            ).upper()
             records.append(
                 (
                     clean_sym,
@@ -597,6 +751,8 @@ class SQLiteMetadataManager:
                     resolved_py,
                     resolved_ind,
                     s.market.value,
+                    resolved_region,
+                    resolved_exchange,
                     s.asset_type.value,
                     s.listing_status.value,
                     s.listed_date.isoformat() if s.listed_date else None,
@@ -609,9 +765,9 @@ class SQLiteMetadataManager:
         sql = """
             INSERT INTO securities (
                 symbol, name, en_name, pinyin_initials, industry,
-                market, asset_type, listing_status,
+                market, region, exchange, asset_type, listing_status,
                 listed_date, delisted_date, currency, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(symbol) DO UPDATE SET
                 name = CASE
                     WHEN TRIM(excluded.name) = ''
@@ -638,6 +794,8 @@ class SQLiteMetadataManager:
                     ELSE securities.industry
                 END,
                 market = excluded.market,
+                region = excluded.region,
+                exchange = excluded.exchange,
                 asset_type = excluded.asset_type,
                 listing_status = excluded.listing_status,
                 listed_date = COALESCE(excluded.listed_date, securities.listed_date),
@@ -648,6 +806,8 @@ class SQLiteMetadataManager:
         async with self.conn.cursor() as cur:
             await cur.executemany(sql, records)
         await self._maybe_commit()
+        self.read_cache.invalidate_prefix(CACHE_PREFIX_OVERVIEW)
+        self._catalog_bootstrapped = False
         return len(records)
 
     async def repair_placeholder_securities(self) -> int:
@@ -703,27 +863,43 @@ class SQLiteMetadataManager:
                 updates,
             )
         await self._maybe_commit()
+        if updates:
+            self.read_cache.invalidate_prefix(CACHE_PREFIX_OVERVIEW)
         return len(updates)
 
     async def seed_builtin_catalog_if_sparse(self, *, min_threshold: int = 50) -> int:
-        """Seed full-market catalog on cold start or sparse DB (`count < min_threshold`)."""
+        """Seed full-market CN + global HK/US catalog on cold start or upgrade."""
         async with self.conn.execute("SELECT COUNT(*) FROM securities;") as cur:
             row = await cur.fetchone()
         count = int(row[0]) if row else 0
-        if count >= min_threshold:
+        if count < min_threshold:
+            seed_items = list(load_builtin_catalog_seed())
+            if not seed_items:
+                return 0
+            written = await self.upsert_securities(seed_items)
+            await self.repair_placeholder_securities()
+            return written
+
+        global_items = load_global_catalog_seed()
+        if not global_items:
             return 0
-        seed_items = list(load_builtin_catalog_seed())
-        if not seed_items:
+        sql_existing = (
+            "SELECT symbol FROM securities "
+            "WHERE region IN ('HK', 'US', 'TW', 'JP', 'KR') OR market = 'INDEX';"
+        )
+        async with self.conn.execute(sql_existing) as cur:
+            existing_rows = await cur.fetchall()
+        existing_syms = {str(r[0]).upper().strip() for r in existing_rows}
+        missing = [s for s in global_items if s.symbol not in existing_syms]
+        if not missing:
             return 0
-        written = await self.upsert_securities(seed_items)
-        await self.repair_placeholder_securities()
-        return written
+        return await self.upsert_securities(missing)
 
     async def get_security(self, symbol: str) -> Security | None:
         """Fetch Security record by canonical symbol."""
         sql = """
             SELECT symbol, name, en_name, pinyin_initials, industry,
-                   market, asset_type, listing_status,
+                   market, region, exchange, asset_type, listing_status,
                    listed_date, delisted_date, currency
             FROM securities WHERE symbol = ?
         """
@@ -738,11 +914,13 @@ class SQLiteMetadataManager:
                 pinyin_initials=row[3] or "",
                 industry=row[4] or "",
                 market=Market(row[5]),
-                asset_type=AssetType(row[6]),
-                listing_status=ListingStatus(row[7]),
-                listed_date=datetime.fromisoformat(row[8]) if row[8] else None,
-                delisted_date=datetime.fromisoformat(row[9]) if row[9] else None,
-                currency=row[10],
+                region=row[6] or infer_listing_region(row[0], row[5]),
+                exchange=row[7] or infer_exchange_code(row[0]),
+                asset_type=AssetType(row[8]),
+                listing_status=ListingStatus(row[9]),
+                listed_date=datetime.fromisoformat(row[10]) if row[10] else None,
+                delisted_date=datetime.fromisoformat(row[11]) if row[11] else None,
+                currency=row[12],
             )
 
     async def ensure_security_placeholder(
@@ -756,10 +934,20 @@ class SQLiteMetadataManager:
         """
         clean_symbol = validate_symbol(symbol)
         resolved_market = market or infer_market_from_symbol(clean_symbol)
+        resolved_region = infer_listing_region(clean_symbol, resolved_market.value)
+        resolved_exchange = infer_exchange_code(clean_symbol)
         asset_type = (
             AssetType.INDEX.value if resolved_market == Market.INDEX else AssetType.STOCK.value
         )
-        currency = "HKD" if resolved_market == Market.CN_HK else "CNY"
+        currency = (
+            "HKD"
+            if resolved_market == Market.CN_HK
+            else (
+                get_market_profile(resolved_region).currency
+                if resolved_region != "CN"
+                else "CNY"
+            )
+        )
         now_str = datetime.now(UTC).isoformat()
         en_name = infer_security_en_name(clean_symbol, clean_symbol)
         pinyin = compute_pinyin_initials(clean_symbol, clean_symbol)
@@ -768,9 +956,9 @@ class SQLiteMetadataManager:
         sql = """
             INSERT OR IGNORE INTO securities (
                 symbol, name, en_name, pinyin_initials, industry,
-                market, asset_type, listing_status,
+                market, region, exchange, asset_type, listing_status,
                 listed_date, delisted_date, currency, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?);
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?);
         """
         async with self.conn.cursor() as cur:
             await cur.execute(
@@ -782,6 +970,8 @@ class SQLiteMetadataManager:
                     pinyin,
                     industry,
                     resolved_market.value,
+                    resolved_region,
+                    resolved_exchange,
                     asset_type,
                     ListingStatus.LISTED.value,
                     currency,
@@ -791,6 +981,7 @@ class SQLiteMetadataManager:
             inserted = bool(cur.rowcount and cur.rowcount > 0)
         if inserted:
             await self._maybe_commit()
+            self.read_cache.invalidate_prefix(CACHE_PREFIX_OVERVIEW)
         return inserted
 
     async def sync_securities_from_coverage(self) -> int:
@@ -808,7 +999,7 @@ class SQLiteMetadataManager:
             return 0
 
         now_str = datetime.now(UTC).isoformat()
-        records: list[tuple[str, str, str, str, str, str, str, str, str, str]] = []
+        records: list[tuple[str, str, str, str, str, str, str, str, str, str, str, str]] = []
         seen: set[str] = set()
         for raw_symbol, raw_market in missing_rows:
             try:
@@ -822,10 +1013,20 @@ class SQLiteMetadataManager:
                 resolved_market = Market(str(raw_market))
             except Exception:
                 resolved_market = infer_market_from_symbol(clean_symbol)
+            resolved_region = infer_listing_region(clean_symbol, resolved_market.value)
+            resolved_exchange = infer_exchange_code(clean_symbol)
             asset_type = (
                 AssetType.INDEX.value if resolved_market == Market.INDEX else AssetType.STOCK.value
             )
-            currency = "HKD" if resolved_market == Market.CN_HK else "CNY"
+            currency = (
+                "HKD"
+                if resolved_market == Market.CN_HK
+                else (
+                    get_market_profile(resolved_region).currency
+                    if resolved_region != "CN"
+                    else "CNY"
+                )
+            )
             records.append(
                 (
                     clean_symbol,
@@ -834,6 +1035,8 @@ class SQLiteMetadataManager:
                     compute_pinyin_initials(clean_symbol, clean_symbol),
                     infer_security_industry(clean_symbol),
                     resolved_market.value,
+                    resolved_region,
+                    resolved_exchange,
                     asset_type,
                     ListingStatus.LISTED.value,
                     currency,
@@ -847,14 +1050,16 @@ class SQLiteMetadataManager:
         sql_insert = """
             INSERT OR IGNORE INTO securities (
                 symbol, name, en_name, pinyin_initials, industry,
-                market, asset_type, listing_status,
+                market, region, exchange, asset_type, listing_status,
                 listed_date, delisted_date, currency, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?);
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?);
         """
         async with self.conn.cursor() as cur:
             await cur.executemany(sql_insert, records)
             inserted_count = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
         await self.conn.commit()
+        if inserted_count > 0:
+            self.read_cache.invalidate_prefix(CACHE_PREFIX_OVERVIEW)
         return inserted_count
 
     # ------------------------------------------------------------------ #
@@ -968,6 +1173,8 @@ class SQLiteMetadataManager:
         async with self.conn.cursor() as cur:
             await cur.execute(sql, params)
         await self._maybe_commit()
+        self.read_cache.invalidate_prefix(CACHE_PREFIX_OVERVIEW)
+        self.read_cache.invalidate_prefix(CACHE_PREFIX_STORAGE)
 
     async def batch_upsert_coverage(self, entries: list[dict[str, Any]]) -> int:
         """Upsert multiple bar_coverage records inside a single SQLite batch transaction."""
@@ -1022,6 +1229,8 @@ class SQLiteMetadataManager:
             )
         async with self.batch_transaction(), self.conn.cursor() as cur:
             await cur.executemany(sql, rows)
+        self.read_cache.invalidate_prefix(CACHE_PREFIX_OVERVIEW)
+        self.read_cache.invalidate_prefix(CACHE_PREFIX_STORAGE)
         return len(rows)
 
     def sync_batch_commit_writes(
@@ -1069,9 +1278,9 @@ class SQLiteMetadataManager:
         sec_sql = """
             INSERT OR IGNORE INTO securities (
                 symbol, name, en_name, pinyin_initials, industry,
-                market, asset_type, listing_status,
+                market, region, exchange, asset_type, listing_status,
                 listed_date, delisted_date, currency, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?);
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?);
         """
         rev_sql = """
             INSERT INTO data_revision_audit (
@@ -1106,10 +1315,20 @@ class SQLiteMetadataManager:
             )
             if ensure_placeholders and sym not in seen_syms:
                 seen_syms.add(sym)
+                resolved_region = infer_listing_region(sym, market.value)
+                resolved_exchange = infer_exchange_code(sym)
                 asset_type = (
                     AssetType.INDEX.value if market == Market.INDEX else AssetType.STOCK.value
                 )
-                currency = "HKD" if market == Market.CN_HK else "CNY"
+                currency = (
+                    "HKD"
+                    if market == Market.CN_HK
+                    else (
+                        get_market_profile(resolved_region).currency
+                        if resolved_region != "CN"
+                        else "CNY"
+                    )
+                )
                 sec_rows.append(
                     (
                         sym,
@@ -1118,6 +1337,8 @@ class SQLiteMetadataManager:
                         compute_pinyin_initials(sym, sym),
                         infer_security_industry(sym),
                         market.value,
+                        resolved_region,
+                        resolved_exchange,
                         asset_type,
                         ListingStatus.LISTED.value,
                         currency,
@@ -1148,6 +1369,8 @@ class SQLiteMetadataManager:
                 s_conn.executemany(sec_sql, sec_rows)
             if rev_rows:
                 s_conn.executemany(rev_sql, rev_rows)
+        self.read_cache.invalidate_prefix(CACHE_PREFIX_OVERVIEW)
+        self.read_cache.invalidate_prefix(CACHE_PREFIX_STORAGE)
         return len(cov_rows)
 
     def sync_get_adjustment_events(
@@ -1277,6 +1500,8 @@ class SQLiteMetadataManager:
                         "DELETE FROM bar_coverage WHERE symbol = ? AND timeframe = ?", (sym, tf)
                     )
                     deleted_orphans_count += 1
+        self.read_cache.invalidate_prefix(CACHE_PREFIX_OVERVIEW)
+        self.read_cache.invalidate_prefix(CACHE_PREFIX_STORAGE)
         return {
             "reconciled_files": reconciled_count,
             "deleted_orphans": deleted_orphans_count,
@@ -1470,6 +1695,7 @@ class SQLiteMetadataManager:
             )
 
         await self.conn.commit()
+        self.read_cache.invalidate_prefix(CACHE_PREFIX_TASKS)
 
     def _row_to_task_dict(self, row: tuple[Any, ...]) -> dict[str, Any]:
         """Convert an acquisition_tasks SELECT row to an API/domain dictionary."""
@@ -1603,6 +1829,7 @@ class SQLiteMetadataManager:
             sql = "UPDATE acquisition_tasks SET status = ? WHERE task_id = ?;"
             await self.conn.execute(sql, (upper_status, task_id))
         await self.conn.commit()
+        self.read_cache.invalidate_prefix(CACHE_PREFIX_TASKS)
 
     async def update_acquisition_task_item(
         self,
@@ -1700,6 +1927,7 @@ class SQLiteMetadataManager:
         """
         await self.conn.execute(sql_count, (task_id, task_id, now_str, task_id))
         await self.conn.commit()
+        self.read_cache.invalidate_prefix(CACHE_PREFIX_TASKS)
 
     async def upsert_acquisition_checkpoint(
         self,
@@ -1848,6 +2076,7 @@ class SQLiteMetadataManager:
             (now_str, task_id),
         )
         await self.conn.commit()
+        self.read_cache.invalidate_prefix(CACHE_PREFIX_TASKS)
         return symbols
 
     async def get_coverage_map(self, timeframe: str = "1d") -> dict[str, dict[str, Any]]:
@@ -1875,16 +2104,32 @@ class SQLiteMetadataManager:
                 }
         return coverage
 
+    async def get_region_counts(self) -> dict[str, int]:
+        """Return exact security counts grouped by listing region (`CN/HK/TW/JP/KR/US`)."""
+        counts: dict[str, int] = {"CN": 0, "HK": 0, "TW": 0, "JP": 0, "KR": 0, "US": 0}
+        sql = (
+            "SELECT COALESCE(NULLIF(UPPER(TRIM(region)), ''), 'CN') AS reg, COUNT(*) "
+            "FROM securities GROUP BY reg;"
+        )
+        async with self.conn.execute(sql) as cur:
+            rows = await cur.fetchall()
+        for reg_raw, cnt in rows:
+            reg = str(reg_raw or "CN").strip().upper()
+            counts[reg] = counts.get(reg, 0) + int(cnt)
+        return counts
+
     async def list_all_securities(
         self,
         *,
         market: str | None = None,
+        regions: list[str] | None = None,
         limit: int | None = None,
     ) -> list[dict[str, Any]]:
         """List securities with enriched metadata for acquisition pools and preflight."""
         sql = """
         SELECT symbol, name, en_name, pinyin_initials, industry,
-               market, asset_type, listing_status, listed_date, delisted_date, currency
+               market, region, exchange, asset_type, listing_status,
+               listed_date, delisted_date, currency
         FROM securities
         WHERE 1=1
         """
@@ -1892,6 +2137,12 @@ class SQLiteMetadataManager:
         if market:
             sql += " AND market = ?"
             params.append(market.upper())
+        if regions:
+            clean_regions = [r.strip().upper() for r in regions if r.strip()]
+            if clean_regions:
+                placeholders = ", ".join("?" for _ in clean_regions)
+                sql += f" AND region IN ({placeholders})"
+                params.extend(clean_regions)
         sql += " ORDER BY symbol ASC"
         if limit is not None:
             sql += " LIMIT ?"
@@ -1909,11 +2160,13 @@ class SQLiteMetadataManager:
                         "pinyin_initials": r[3] or compute_pinyin_initials(r[0], r[1]),
                         "industry": r[4] or infer_security_industry(r[0]),
                         "market": r[5],
-                        "asset_type": r[6],
-                        "listing_status": r[7],
-                        "listed_date": r[8],
-                        "delisted_date": r[9],
-                        "currency": r[10],
+                        "region": r[6] or infer_listing_region(r[0], r[5]),
+                        "exchange": r[7] or infer_exchange_code(r[0]),
+                        "asset_type": r[8],
+                        "listing_status": r[9],
+                        "listed_date": r[10],
+                        "delisted_date": r[11],
+                        "currency": r[12],
                     }
                 )
         return out
@@ -1994,6 +2247,8 @@ class SQLiteMetadataManager:
             )
 
         await self.conn.commit()
+        if zombies:
+            self.read_cache.invalidate_prefix(CACHE_PREFIX_TASKS)
         return len(zombies)
 
     # ------------------------------------------------------------------ #
@@ -2085,6 +2340,7 @@ class SQLiteMetadataManager:
         """
         await self.conn.execute(sql, (clean_symbol, note, int(sort_order), now_str, now_str))
         await self.conn.commit()
+        self.read_cache.invalidate_prefix(CACHE_PREFIX_OVERVIEW)
         item = await self.get_watchlist_item(clean_symbol)
         assert item is not None
         return item
@@ -2097,6 +2353,8 @@ class SQLiteMetadataManager:
         ) as cur:
             removed = (cur.rowcount or 0) > 0
         await self.conn.commit()
+        if removed:
+            self.read_cache.invalidate_prefix(CACHE_PREFIX_OVERVIEW)
         return removed
 
     async def get_storage_overview(self) -> dict[str, Any]:
@@ -2353,7 +2611,7 @@ class SQLiteMetadataManager:
         return removed
 
     # ------------------------------------------------------------------ #
-    # 0.5.x Reserved Model Registry Metadata (Schema V4)
+    # 0.6.5 Model Registry & ML Training Task Persistence (Schema V6)
     # ------------------------------------------------------------------ #
 
     async def upsert_model_registry(
@@ -2366,6 +2624,11 @@ class SQLiteMetadataManager:
         artifact_path: str,
         symbol: str | None = None,
         timeframe: str = "1d",
+        model_family: str = "ridge",
+        feature_schema_version: str = "0.6.5.v1",
+        sha256: str = "",
+        file_size_bytes: int = 0,
+        is_default: bool = False,
         metrics_json: dict[str, Any] | str | None = None,
         status: str = "ready",
         created_at: str | None = None,
@@ -2381,6 +2644,11 @@ class SQLiteMetadataManager:
                 "model_registry requires model_id, model_name, model_version, and artifact_path."
             )
         clean_symbol = validate_symbol(symbol) if symbol else None
+        clean_family = str(model_family or "ridge").strip().lower()
+        clean_schema_ver = str(feature_schema_version or "0.6.5.v1").strip()
+        clean_sha = str(sha256 or "").strip().lower()
+        clean_size = max(0, int(file_size_bytes or 0))
+        default_flag = 1 if is_default else 0
         now_str = datetime.now(UTC).isoformat()
         created = created_at or now_str
         updated = updated_at or now_str
@@ -2392,8 +2660,10 @@ class SQLiteMetadataManager:
         sql = """
         INSERT INTO model_registry (
             model_id, symbol, model_name, model_version, horizon,
-            timeframe, artifact_path, metrics_json, status, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            timeframe, artifact_path, model_family, feature_schema_version,
+            sha256, file_size_bytes, is_default, metrics_json, status,
+            created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(model_id) DO UPDATE SET
             symbol = excluded.symbol,
             model_name = excluded.model_name,
@@ -2401,11 +2671,27 @@ class SQLiteMetadataManager:
             horizon = excluded.horizon,
             timeframe = excluded.timeframe,
             artifact_path = excluded.artifact_path,
+            model_family = excluded.model_family,
+            feature_schema_version = excluded.feature_schema_version,
+            sha256 = excluded.sha256,
+            file_size_bytes = excluded.file_size_bytes,
+            is_default = excluded.is_default,
             metrics_json = excluded.metrics_json,
             status = excluded.status,
             updated_at = excluded.updated_at;
         """
         async with self._get_write_lock():
+            if default_flag == 1:
+                await self.conn.execute(
+                    """
+                    UPDATE model_registry
+                    SET is_default = 0
+                    WHERE COALESCE(symbol, '') = COALESCE(?, '')
+                      AND horizon = ?
+                      AND model_id != ?;
+                    """,
+                    (clean_symbol, int(horizon), clean_id),
+                )
             await self.conn.execute(
                 sql,
                 (
@@ -2416,6 +2702,11 @@ class SQLiteMetadataManager:
                     int(horizon),
                     str(timeframe or "1d"),
                     clean_path,
+                    clean_family,
+                    clean_schema_ver,
+                    clean_sha,
+                    clean_size,
+                    default_flag,
                     metrics_str,
                     str(status or "ready"),
                     created,
@@ -2424,6 +2715,10 @@ class SQLiteMetadataManager:
             )
             await self._maybe_commit()
 
+        parsed_out: Any = metrics_str
+        if isinstance(metrics_str, str):
+            with contextlib.suppress(Exception):
+                parsed_out = json.loads(metrics_str)
         return {
             "model_id": clean_id,
             "symbol": clean_symbol,
@@ -2432,10 +2727,40 @@ class SQLiteMetadataManager:
             "horizon": int(horizon),
             "timeframe": str(timeframe or "1d"),
             "artifact_path": clean_path,
-            "metrics_json": metrics_str,
+            "model_family": clean_family,
+            "feature_schema_version": clean_schema_ver,
+            "sha256": clean_sha,
+            "file_size_bytes": clean_size,
+            "is_default": bool(default_flag),
+            "metrics_json": parsed_out,
             "status": str(status or "ready"),
             "created_at": created,
             "updated_at": updated,
+        }
+
+    def _row_to_model_registry_dict(self, row: Any) -> dict[str, Any]:
+        raw_metrics = row[12]
+        parsed_metrics: Any = raw_metrics
+        if isinstance(raw_metrics, str):
+            with contextlib.suppress(Exception):
+                parsed_metrics = json.loads(raw_metrics)
+        return {
+            "model_id": str(row[0]),
+            "symbol": str(row[1]) if row[1] is not None else None,
+            "model_name": str(row[2]),
+            "model_version": str(row[3]),
+            "horizon": int(row[4]),
+            "timeframe": str(row[5] or "1d"),
+            "artifact_path": str(row[6]),
+            "model_family": str(row[7] or "ridge"),
+            "feature_schema_version": str(row[8] or "0.6.5.v1"),
+            "sha256": str(row[9] or ""),
+            "file_size_bytes": int(row[10] or 0),
+            "is_default": bool(int(row[11] or 0)),
+            "metrics_json": parsed_metrics,
+            "status": str(row[13] or "ready"),
+            "created_at": str(row[14]),
+            "updated_at": str(row[15]),
         }
 
     async def list_model_registry(
@@ -2443,6 +2768,8 @@ class SQLiteMetadataManager:
         *,
         symbol: str | None = None,
         model_name: str | None = None,
+        model_family: str | None = None,
+        horizon: int | None = None,
         status: str | None = None,
         limit: int = 100,
     ) -> list[dict[str, Any]]:
@@ -2455,6 +2782,12 @@ class SQLiteMetadataManager:
         if model_name is not None:
             clauses.append("model_name = ?")
             params.append(model_name.strip())
+        if model_family is not None:
+            clauses.append("model_family = ?")
+            params.append(model_family.strip().lower())
+        if horizon is not None:
+            clauses.append("horizon = ?")
+            params.append(int(horizon))
         if status is not None:
             clauses.append("status = ?")
             params.append(status.strip())
@@ -2464,41 +2797,303 @@ class SQLiteMetadataManager:
         params.append(safe_limit)
         sql = f"""
         SELECT model_id, symbol, model_name, model_version, horizon,
-               timeframe, artifact_path, metrics_json, status, created_at, updated_at
+               timeframe, artifact_path, model_family, feature_schema_version,
+               sha256, file_size_bytes, is_default, metrics_json, status,
+               created_at, updated_at
         FROM model_registry
         {where_sql}
-        ORDER BY updated_at DESC, model_id ASC
+        ORDER BY is_default DESC, updated_at DESC, model_id ASC
         LIMIT ?;
         """
         async with self.conn.execute(sql, tuple(params)) as cur:
             rows = await cur.fetchall()
+        return [self._row_to_model_registry_dict(row) for row in rows]
 
-        results: list[dict[str, Any]] = []
-        for row in rows:
-            raw_metrics = row[7]
-            parsed_metrics: Any = raw_metrics
-            if isinstance(raw_metrics, str):
-                with contextlib.suppress(Exception):
-                    parsed_metrics = json.loads(raw_metrics)
-            results.append(
-                {
-                    "model_id": str(row[0]),
-                    "symbol": str(row[1]) if row[1] is not None else None,
-                    "model_name": str(row[2]),
-                    "model_version": str(row[3]),
-                    "horizon": int(row[4]),
-                    "timeframe": str(row[5] or "1d"),
-                    "artifact_path": str(row[6]),
-                    "metrics_json": parsed_metrics,
-                    "status": str(row[8] or "ready"),
-                    "created_at": str(row[9]),
-                    "updated_at": str(row[10]),
-                }
+    async def get_model_registry_entry(self, model_id: str) -> dict[str, Any] | None:
+        """Fetch a single `model_registry` row by `model_id`."""
+        clean_id = str(model_id or "").strip()
+        if not clean_id:
+            return None
+        sql = """
+        SELECT model_id, symbol, model_name, model_version, horizon,
+               timeframe, artifact_path, model_family, feature_schema_version,
+               sha256, file_size_bytes, is_default, metrics_json, status,
+               created_at, updated_at
+        FROM model_registry
+        WHERE model_id = ?
+        LIMIT 1;
+        """
+        async with self.conn.execute(sql, (clean_id,)) as cur:
+            row = await cur.fetchone()
+        return self._row_to_model_registry_dict(row) if row else None
+
+    async def get_default_model_registry(
+        self,
+        *,
+        symbol: str,
+        horizon: int,
+        model_family: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Return the active default registered model for `(symbol, horizon)`."""
+        clean_sym = validate_symbol(symbol)
+        clauses = ["symbol = ?", "horizon = ?", "status = 'ready'", "is_default = 1"]
+        params: list[Any] = [clean_sym, int(horizon)]
+        if model_family is not None:
+            clauses.append("model_family = ?")
+            params.append(model_family.strip().lower())
+        sql = f"""
+        SELECT model_id, symbol, model_name, model_version, horizon,
+               timeframe, artifact_path, model_family, feature_schema_version,
+               sha256, file_size_bytes, is_default, metrics_json, status,
+               created_at, updated_at
+        FROM model_registry
+        WHERE {' AND '.join(clauses)}
+        ORDER BY updated_at DESC
+        LIMIT 1;
+        """
+        async with self.conn.execute(sql, tuple(params)) as cur:
+            row = await cur.fetchone()
+        return self._row_to_model_registry_dict(row) if row else None
+
+    async def set_default_model_registry(self, model_id: str) -> dict[str, Any] | None:
+        """Promote `model_id` as default for its `(symbol, horizon)` scope."""
+        entry = await self.get_model_registry_entry(model_id)
+        if entry is None:
+            return None
+        now_str = datetime.now(UTC).isoformat()
+        async with self._get_write_lock():
+            await self.conn.execute(
+                """
+                UPDATE model_registry
+                SET is_default = 0
+                WHERE COALESCE(symbol, '') = COALESCE(?, '')
+                  AND horizon = ?;
+                """,
+                (entry["symbol"], int(entry["horizon"])),
             )
-        return results
+            await self.conn.execute(
+                """
+                UPDATE model_registry
+                SET is_default = 1, updated_at = ?
+                WHERE model_id = ?;
+                """,
+                (now_str, entry["model_id"]),
+            )
+            await self._maybe_commit()
+        return await self.get_model_registry_entry(entry["model_id"])
+
+    async def delete_model_registry(self, model_id: str) -> bool:
+        """Delete a model row from `model_registry` and return whether a row was removed."""
+        clean_id = str(model_id or "").strip()
+        if not clean_id:
+            return False
+        async with self._get_write_lock():
+            async with self.conn.execute(
+                "DELETE FROM model_registry WHERE model_id = ?;", (clean_id,)
+            ) as cur:
+                removed = int(cur.rowcount or 0) > 0
+            await self._maybe_commit()
+        return removed
 
     async def count_model_registry(self) -> int:
         """Return total count of rows in `model_registry`."""
         async with self.conn.execute("SELECT COUNT(*) FROM model_registry;") as cur:
             row = await cur.fetchone()
         return int(row[0]) if row else 0
+
+    async def upsert_ml_training_task(
+        self,
+        *,
+        task_id: str,
+        symbol: str,
+        horizons: list[int],
+        model_family: str,
+        status: str,
+        stage: str,
+        progress_pct: int,
+        stage_timings: dict[str, float] | None = None,
+        set_as_default: bool = True,
+        results: dict[str, Any] | list[Any] | None = None,
+        error: str | None = None,
+        created_at: str | None = None,
+        started_at: str | None = None,
+        finished_at: str | None = None,
+    ) -> dict[str, Any]:
+        """Persist or update durable ML training task status in SQLite."""
+        clean_id = str(task_id).strip()
+        clean_sym = validate_symbol(symbol)
+        now_str = datetime.now(UTC).isoformat()
+        created = created_at or now_str
+        sql = """
+        INSERT INTO ml_training_tasks (
+            task_id, task_type, symbol, horizons_json, model_family,
+            status, stage, progress_pct, stage_timings_json,
+            set_as_default, results_json, error,
+            created_at, started_at, finished_at, updated_at
+        ) VALUES (?, 'training', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(task_id) DO UPDATE SET
+            status = excluded.status,
+            stage = excluded.stage,
+            progress_pct = excluded.progress_pct,
+            stage_timings_json = excluded.stage_timings_json,
+            results_json = excluded.results_json,
+            error = excluded.error,
+            started_at = COALESCE(excluded.started_at, ml_training_tasks.started_at),
+            finished_at = excluded.finished_at,
+            updated_at = excluded.updated_at;
+        """
+        async with self._get_write_lock():
+            await self.conn.execute(
+                sql,
+                (
+                    clean_id,
+                    clean_sym,
+                    json.dumps([int(h) for h in horizons]),
+                    str(model_family or "lgbm").strip().lower(),
+                    str(status),
+                    str(stage),
+                    max(0, min(100, int(progress_pct))),
+                    json.dumps(stage_timings or {}),
+                    1 if set_as_default else 0,
+                    json.dumps(results, ensure_ascii=False) if results is not None else None,
+                    error,
+                    created,
+                    started_at,
+                    finished_at,
+                    now_str,
+                ),
+            )
+            await self._maybe_commit()
+        return (await self.get_ml_training_task(clean_id)) or {"task_id": clean_id}
+
+    def _row_to_ml_task_dict(self, row: Any) -> dict[str, Any]:
+        horizons: list[int] = []
+        with contextlib.suppress(Exception):
+            horizons = [int(h) for h in json.loads(str(row[3] or "[]"))]
+        timings: dict[str, float] = {}
+        with contextlib.suppress(Exception):
+            timings = {str(k): float(v) for k, v in json.loads(str(row[8] or "{}")).items()}
+        results: Any = None
+        if row[10] is not None:
+            with contextlib.suppress(Exception):
+                results = json.loads(str(row[10]))
+        return {
+            "task_id": str(row[0]),
+            "task_type": str(row[1] or "training"),
+            "symbol": str(row[2]),
+            "horizons": horizons,
+            "model_family": str(row[4] or "lgbm"),
+            "status": str(row[5]),
+            "stage": str(row[6]),
+            "progress_pct": int(row[7] or 0),
+            "stage_timings": timings,
+            "set_as_default": bool(int(row[9] or 0)),
+            "results": results,
+            "error": str(row[11]) if row[11] is not None else None,
+            "created_at": str(row[12]),
+            "started_at": str(row[13]) if row[13] is not None else None,
+            "finished_at": str(row[14]) if row[14] is not None else None,
+            "updated_at": str(row[15]),
+        }
+
+    async def get_ml_training_task(self, task_id: str) -> dict[str, Any] | None:
+        clean_id = str(task_id or "").strip()
+        if not clean_id:
+            return None
+        sql = """
+        SELECT task_id, task_type, symbol, horizons_json, model_family,
+               status, stage, progress_pct, stage_timings_json,
+               set_as_default, results_json, error,
+               created_at, started_at, finished_at, updated_at
+        FROM ml_training_tasks
+        WHERE task_id = ?
+        LIMIT 1;
+        """
+        async with self.conn.execute(sql, (clean_id,)) as cur:
+            row = await cur.fetchone()
+        return self._row_to_ml_task_dict(row) if row else None
+
+    async def list_ml_training_tasks(self, limit: int = 20) -> list[dict[str, Any]]:
+        safe_limit = max(1, min(200, int(limit)))
+        sql = """
+        SELECT task_id, task_type, symbol, horizons_json, model_family,
+               status, stage, progress_pct, stage_timings_json,
+               set_as_default, results_json, error,
+               created_at, started_at, finished_at, updated_at
+        FROM ml_training_tasks
+        ORDER BY created_at DESC, task_id DESC
+        LIMIT ?;
+        """
+        async with self.conn.execute(sql, (safe_limit,)) as cur:
+            rows = await cur.fetchall()
+        return [self._row_to_ml_task_dict(row) for row in rows]
+
+    # ------------------------------------------------------------------ #
+    # 0.6.6 Walk-Forward Arena Runs Persistence (Schema V7)
+    # ------------------------------------------------------------------ #
+
+    async def upsert_ml_arena_run(self, arena_run: dict[str, Any]) -> dict[str, Any]:
+        """Persist a completed Walk-Forward Arena leaderboard run into `ml_arena_runs`."""
+        arena_id = str(arena_run["arena_id"]).strip()
+        clean_sym = validate_symbol(str(arena_run["symbol"]))
+        horizon = int(arena_run["horizon"])
+        created = str(arena_run.get("created_at") or datetime.now(UTC).isoformat())
+        payload_str = json.dumps(arena_run, ensure_ascii=False)
+        sql = """
+        INSERT INTO ml_arena_runs (
+            arena_id, symbol, horizon, window_start, window_end,
+            oos_sample_count, fold_count, oos_dates_hash,
+            champion_model_id, champion_family, payload_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(arena_id) DO UPDATE SET
+            champion_model_id = excluded.champion_model_id,
+            champion_family = excluded.champion_family,
+            payload_json = excluded.payload_json;
+        """
+        async with self._get_write_lock():
+            await self.conn.execute(
+                sql,
+                (
+                    arena_id,
+                    clean_sym,
+                    horizon,
+                    str(arena_run["window_start"]),
+                    str(arena_run["window_end"]),
+                    int(arena_run["oos_sample_count"]),
+                    int(arena_run["fold_count"]),
+                    str(arena_run["oos_dates_hash"]),
+                    arena_run.get("champion_model_id"),
+                    arena_run.get("champion_family"),
+                    payload_str,
+                    created,
+                ),
+            )
+            await self._maybe_commit()
+        return arena_run
+
+    async def get_latest_ml_arena_run(
+        self,
+        *,
+        symbol: str,
+        horizon: int | None = None,
+    ) -> dict[str, Any] | None:
+        """Fetch latest Walk-Forward Arena run for `(symbol, horizon?)`."""
+        clean_sym = validate_symbol(symbol)
+        clauses = ["symbol = ?"]
+        params: list[Any] = [clean_sym]
+        if horizon is not None:
+            clauses.append("horizon = ?")
+            params.append(int(horizon))
+        sql = f"""
+        SELECT payload_json
+        FROM ml_arena_runs
+        WHERE {' AND '.join(clauses)}
+        ORDER BY created_at DESC, arena_id DESC
+        LIMIT 1;
+        """
+        async with self.conn.execute(sql, tuple(params)) as cur:
+            row = await cur.fetchone()
+        if not row or not row[0]:
+            return None
+        parsed: dict[str, Any] = json.loads(str(row[0]))
+        return parsed

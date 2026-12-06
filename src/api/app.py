@@ -114,6 +114,13 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         logger.warning("Acquisition task manager shutdown error: %s", exc)
 
     try:
+        from models.training_manager import reset_training_manager  # noqa: PLC0415
+
+        reset_training_manager()
+    except Exception as exc:
+        logger.warning("Training task manager shutdown error: %s", exc)
+
+    try:
         if prediction_api._execution_manager is not None:
             prediction_api._execution_manager.shutdown()
             prediction_api._execution_manager = None
@@ -393,8 +400,10 @@ def create_app() -> FastAPI:
     from api.v1.ml import router as ml_router  # noqa: PLC0415
     from api.v1.prediction import router as prediction_router  # noqa: PLC0415
     from api.v1.system import router as system_router  # noqa: PLC0415
+    from api.v1.system import storage_router as storage_router  # noqa: PLC0415
 
     app.include_router(system_router, prefix="/api/v1")
+    app.include_router(storage_router, prefix="/api/v1")
     app.include_router(market_router, prefix="/api/v1")
     app.include_router(analysis_router, prefix="/api/v1")
     app.include_router(prediction_router, prefix="/api/v1")

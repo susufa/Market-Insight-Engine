@@ -12,6 +12,7 @@ import {
   ModelEvaluationSummary,
   EvaluationRunRecord,
   ModelCatalogItem,
+  AcquisitionPoolsResponse,
   AcquisitionPreflightRequest,
   AcquisitionPreflightResponse,
   AcquisitionTaskEventSnapshot,
@@ -29,6 +30,17 @@ import {
   SystemLogsResponse,
   WatchlistItem,
   WatchlistResponse,
+  ListingRegion,
+  FxRatesResponse,
+  OnlineSecurityResolveResponse,
+  SecurityRegisterResponse,
+  RegionCatalogSyncResponse,
+  MlModelFamily,
+  MlModelRecord,
+  MlStatusResponse,
+  MlTrainRequest,
+  MlTrainingTaskRecord,
+  ArenaRunRecord,
 } from './types';
 import { ApiClientError, buildApiClientError } from './lib/errorMessages';
 
@@ -39,6 +51,7 @@ const ANALYSIS_BASE = '/api/v1/analysis';
 const PREDICTION_BASE = '/api/v1/prediction';
 const ACQUISITION_BASE = '/api/v1/acquisition';
 const SYSTEM_BASE = '/api/v1/system';
+const ML_BASE = '/api/v1/ml';
 
 async function throwApiError(res: Response): Promise<never> {
   let rawText = '';
@@ -85,13 +98,38 @@ export async function fetchHealth(): Promise<{ status: string; version: string }
   }
 }
 
+export async function fetchMarketProfiles(): Promise<import('./types').MarketProfilesResponse | null> {
+  try {
+    const res = await apiFetch(`${MARKET_BASE}/profiles`);
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchSecurityRegionCounts(): Promise<import('./types').RegionCountsResponse | null> {
+  try {
+    const res = await apiFetch(`${MARKET_BASE}/securities/counts`);
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
 export async function fetchSecurities(
   market?: string,
   search?: string,
-  limit: number = 20
+  limit: number = 20,
+  region?: import('./types').ListingRegion | import('./types').ListingRegion[]
 ): Promise<SecuritiesResponse> {
   const params = new URLSearchParams();
   if (market) params.append('market', market);
+  if (region) {
+    const regionVal = Array.isArray(region) ? region.join(',') : region;
+    if (regionVal) params.append('region', regionVal);
+  }
   if (search) params.append('search', search);
   params.append('limit', limit.toString());
 
@@ -140,6 +178,45 @@ export async function fetchBars(
       bars: [],
     };
   }
+}
+
+export async function fetchIndicesSummary(
+  symbols?: string[]
+): Promise<import('./types').GlobalIndicesSummaryResponse | null> {
+  const qs =
+    symbols && symbols.length > 0
+      ? `?symbols=${encodeURIComponent(symbols.join(','))}`
+      : '';
+  try {
+    const res = await apiFetch(`${MARKET_BASE}/indices/summary${qs}`);
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchTopbarIndicesConfig(): Promise<import('./types').TopbarIndicesConfigResponse | null> {
+  try {
+    const res = await apiFetch(`${MARKET_BASE}/indices/config`);
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
+export async function updateTopbarIndicesConfig(payload: {
+  symbols?: string[];
+  reset_default?: boolean;
+}): Promise<import('./types').TopbarIndicesConfigResponse> {
+  const res = await apiFetch(`${MARKET_BASE}/indices/config`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) await throwApiError(res);
+  return await res.json();
 }
 
 export async function fetchQuote(symbol: string): Promise<QuoteResponse | null> {
@@ -327,6 +404,8 @@ export interface PredictionFetchOptions {
   timeframe?: Timeframe;
   scope?: 'per_symbol' | 'global';
   thresholdMode?: 'horizon_scaled' | 'quantile_calibrated' | 'fixed_pct';
+  modelId?: string | null;
+  modelFamily?: string | null;
 }
 
 export async function fetchForecast(
@@ -339,11 +418,16 @@ export async function fetchForecast(
   const timeframe: Timeframe = options.timeframe ?? '1d';
   const scope = options.scope ?? 'per_symbol';
   const thresholdMode = options.thresholdMode ?? 'horizon_scaled';
+  const cacheModelTag = options.modelId
+    ? `${modelName}@${options.modelId}`
+    : options.modelFamily
+      ? `${modelName}:${options.modelFamily}`
+      : modelName;
   const cacheKey = buildPredictionCacheKey(
     'forecast',
     symbol,
     horizon,
-    modelName,
+    cacheModelTag,
     allowSynthetic,
     timeframe,
     scope,
@@ -356,6 +440,12 @@ export async function fetchForecast(
       params.append('symbol', symbol);
       params.append('horizon', horizon.toString());
       params.append('model_name', modelName);
+      if (options.modelId) {
+        params.append('model_id', options.modelId);
+      }
+      if (options.modelFamily) {
+        params.append('model_family', options.modelFamily);
+      }
       params.append('timeframe', timeframe);
       params.append('scope', scope);
       params.append('threshold_mode', thresholdMode);
@@ -529,6 +619,16 @@ export async function cancelAcquisitionTask(
   const res = await apiFetch(`${ACQUISITION_BASE}/tasks/${task_id}/cancel`, {
     method: 'POST',
   });
+  if (!res.ok) await throwApiError(res);
+  return await res.json();
+}
+
+export async function fetchAcquisitionPools(): Promise<AcquisitionPoolsResponse> {
+  const res = await apiFetch(
+    `${ACQUISITION_BASE}/pools`,
+    undefined,
+    { suppressAuthEvent: true },
+  );
   if (!res.ok) await throwApiError(res);
   return await res.json();
 }
@@ -792,6 +892,42 @@ export async function fetchSystemOverview(): Promise<SystemOverview> {
   return await res.json();
 }
 
+export async function fetchStorageStats(): Promise<import('./types').StorageStatsResponse | null> {
+  try {
+    const res = await apiFetch(`${SYSTEM_BASE}/storage/stats`);
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
+export async function pruneIntradayStorage(
+  dryRun = false,
+): Promise<import('./types').IntradayPruneResponse> {
+  const qs = dryRun ? '?dry_run=true' : '';
+  const res = await apiFetch(`/api/v1/storage/intraday/prune${qs}`, {
+    method: 'POST',
+  });
+  if (!res.ok) await throwApiError(res);
+  return await res.json();
+}
+
+export async function fetchIntradayBars(payload: {
+  symbol: string;
+  timeframe: Timeframe;
+  days?: number;
+  force_refresh?: boolean;
+}): Promise<import('./types').IntradayFetchResponse> {
+  const res = await apiFetch(`${MARKET_BASE}/intraday/fetch`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) await throwApiError(res);
+  return await res.json();
+}
+
 export async function fetchSystemLogs(params: {
   level?: string;
   module?: string;
@@ -982,6 +1118,58 @@ export async function syncSecurityCatalog(
   return await res.json();
 }
 
+export async function syncRegionCatalog(
+  region: ListingRegion = 'US',
+): Promise<RegionCatalogSyncResponse> {
+  const res = await apiFetch(`${MARKET_BASE}/securities/sync-catalog`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ region }),
+  });
+  if (!res.ok) await throwApiError(res);
+  return await res.json();
+}
+
+export async function resolveOnlineSecurities(
+  query: string,
+  limit = 12,
+): Promise<OnlineSecurityResolveResponse> {
+  const params = new URLSearchParams({ q: query, limit: String(limit) });
+  const res = await apiFetch(`${MARKET_BASE}/securities/resolve?${params.toString()}`);
+  if (!res.ok) await throwApiError(res);
+  return await res.json();
+}
+
+export async function registerOnlineSecurity(payload: {
+  symbol: string;
+  name?: string;
+  en_name?: string;
+  industry?: string;
+  region?: ListingRegion;
+  exchange?: string;
+  currency?: string;
+  asset_type?: string;
+}): Promise<SecurityRegisterResponse> {
+  const res = await apiFetch(`${MARKET_BASE}/securities/register`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) await throwApiError(res);
+  return await res.json();
+}
+
+export async function fetchFxRates(refresh = false): Promise<FxRatesResponse | null> {
+  try {
+    const q = refresh ? '?refresh=true' : '';
+    const res = await apiFetch(`${MARKET_BASE}/fx/rates${q}`);
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
 export async function runPrediction(req: PredictionRunRequest): Promise<PredictionRunResponse> {
   const res = await apiFetch(`${PREDICTION_BASE}/run`, {
     method: 'POST',
@@ -1000,6 +1188,152 @@ export async function fetchPredictionTask(taskId: string): Promise<PredictionTas
 
 export async function cancelPredictionTask(taskId: string): Promise<PredictionTaskInfo> {
   const res = await apiFetch(`${PREDICTION_BASE}/tasks/${encodeURIComponent(taskId)}/cancel`, {
+    method: 'POST',
+  });
+  if (!res.ok) await throwApiError(res);
+  return await res.json();
+}
+
+// --------------------------------------------------------------------------- //
+// 0.6.5 Local ML Training & Model Registry APIs
+// --------------------------------------------------------------------------- //
+
+export async function fetchMlStatus(): Promise<MlStatusResponse | null> {
+  try {
+    const res = await apiFetch(`${ML_BASE}/status`);
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
+export async function trainMlModels(req: MlTrainRequest): Promise<MlTrainingTaskRecord> {
+  const res = await apiFetch(`${ML_BASE}/train`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(req),
+  });
+  if (!res.ok) await throwApiError(res);
+  return await res.json();
+}
+
+export async function fetchMlTasks(limit = 20): Promise<MlTrainingTaskRecord[]> {
+  const res = await apiFetch(`${ML_BASE}/tasks?limit=${limit}`);
+  if (!res.ok) await throwApiError(res);
+  return await res.json();
+}
+
+export async function fetchMlTask(taskId: string): Promise<MlTrainingTaskRecord> {
+  const res = await apiFetch(`${ML_BASE}/tasks/${encodeURIComponent(taskId)}`);
+  if (!res.ok) await throwApiError(res);
+  return await res.json();
+}
+
+export async function cancelMlTask(taskId: string): Promise<MlTrainingTaskRecord> {
+  const res = await apiFetch(`${ML_BASE}/tasks/${encodeURIComponent(taskId)}/cancel`, {
+    method: 'POST',
+  });
+  if (!res.ok) await throwApiError(res);
+  return await res.json();
+}
+
+export async function fetchMlModels(params?: {
+  symbol?: string;
+  model_family?: MlModelFamily;
+  horizon?: number;
+}): Promise<MlModelRecord[]> {
+  const qs = new URLSearchParams();
+  if (params?.symbol) qs.set('symbol', params.symbol);
+  if (params?.model_family) qs.set('model_family', params.model_family);
+  if (params?.horizon) qs.set('horizon', String(params.horizon));
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  const res = await apiFetch(`${ML_BASE}/models${suffix}`);
+  if (!res.ok) await throwApiError(res);
+  return await res.json();
+}
+
+export async function setDefaultMlModel(modelId: string): Promise<MlModelRecord> {
+  const res = await apiFetch(`${ML_BASE}/models/${encodeURIComponent(modelId)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ is_default: true }),
+  });
+  if (!res.ok) await throwApiError(res);
+  return await res.json();
+}
+
+export async function deleteMlModel(
+  modelId: string,
+): Promise<{ deleted: boolean; model_id: string }> {
+  const res = await apiFetch(`${ML_BASE}/models/${encodeURIComponent(modelId)}`, {
+    method: 'DELETE',
+  });
+  if (!res.ok) await throwApiError(res);
+  return await res.json();
+}
+
+export async function runMlArena(req: {
+  symbol: string;
+  horizon?: number;
+  families?: Array<MlModelFamily | string>;
+  set_champion_default?: boolean;
+}): Promise<MlTrainingTaskRecord> {
+  const res = await apiFetch(`${ML_BASE}/arena/run`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(req),
+  });
+  if (!res.ok) await throwApiError(res);
+  return await res.json();
+}
+
+export async function fetchArenaLeaderboard(
+  symbol: string,
+  horizon?: number,
+): Promise<ArenaRunRecord | null> {
+  const qs = new URLSearchParams({ symbol });
+  if (horizon !== undefined) qs.set('horizon', String(horizon));
+  const res = await apiFetch(`${ML_BASE}/arena/leaderboard?${qs.toString()}`);
+  if (res.status === 404) return null;
+  if (!res.ok) await throwApiError(res);
+  return (await res.json()) as ArenaRunRecord | null;
+}
+
+export async function exportArenaReport(
+  symbol: string,
+  horizon: number,
+  format: 'json' | 'markdown',
+): Promise<boolean> {
+  const qs = new URLSearchParams({ symbol, horizon: String(horizon), format });
+  const res = await apiFetch(`${ML_BASE}/arena/export?${qs.toString()}`);
+  if (!res.ok) await throwApiError(res);
+  const text = await res.text();
+  const safeSym = symbol.toLowerCase().replace(/[^a-z0-9._-]+/g, '_');
+  const ext = format === 'markdown' ? 'md' : 'json';
+  const mime =
+    format === 'markdown' ? 'text/markdown;charset=utf-8' : 'application/json;charset=utf-8';
+  const blob = new Blob([text], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `arena_${safeSym}_h${horizon}.${ext}`;
+  a.style.display = 'none';
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  return true;
+}
+
+export async function fetchCustomPlugins(): Promise<import('./types').CustomPluginScanResponse> {
+  const res = await apiFetch(`${ML_BASE}/plugins`);
+  if (!res.ok) await throwApiError(res);
+  return await res.json();
+}
+
+export async function scanCustomPlugins(): Promise<import('./types').CustomPluginScanResponse> {
+  const res = await apiFetch(`${ML_BASE}/plugins/scan`, {
     method: 'POST',
   });
   if (!res.ok) await throwApiError(res);

@@ -29,6 +29,8 @@ _MDT_EFFECTIVE_DPI = 0
 _GWL_STYLE = -16
 _WS_THICKFRAME = 0x00040000
 _WS_MAXIMIZEBOX = 0x00010000
+_WS_MINIMIZEBOX = 0x00020000
+_WS_SYSMENU = 0x00080000
 _SWP_NOSIZE = 0x0001
 _SWP_NOMOVE = 0x0002
 _SWP_NOZORDER = 0x0004
@@ -361,10 +363,18 @@ def apply_window_icon(window: Any, icon_path: Path | None = None) -> bool:
     return applied
 
 
+def compute_frameless_window_style(style: int) -> int:
+    """
+    Strip resize borders and maximize box while explicitly preserving
+    `WS_MINIMIZEBOX | WS_SYSMENU` so Windows taskbar click-to-minimize/restore works.
+    """
+    return (style & ~(_WS_THICKFRAME | _WS_MAXIMIZEBOX)) | _WS_MINIMIZEBOX | _WS_SYSMENU
+
+
 def strip_resizable_frame(window: Any) -> bool:
     """
-    Verify and clear `WS_THICKFRAME` from the underlying Win32 HWND so edges/corners
-    cannot be dragged to resize the frameless window.
+    Verify and clear `WS_THICKFRAME | WS_MAXIMIZEBOX` while keeping `WS_MINIMIZEBOX | WS_SYSMENU`
+    on the underlying Win32 HWND so edges cannot be dragged to resize while taskbar minimize works.
     """
     if sys.platform != "win32" or window is None:
         return False
@@ -375,7 +385,7 @@ def strip_resizable_frame(window: Any) -> bool:
 
     user32 = ctypes.windll.user32
     style = int(user32.GetWindowLongW(hwnd, _GWL_STYLE))
-    new_style = style & ~(_WS_THICKFRAME | _WS_MAXIMIZEBOX)
+    new_style = compute_frameless_window_style(style)
     if new_style != style:
         user32.SetWindowLongW(hwnd, _GWL_STYLE, new_style)
         user32.SetWindowPos(

@@ -46,6 +46,10 @@ class ProviderRegistry:
         self._market_routing: dict[Market, list[str]] = {
             Market.CN_A: [],
             Market.CN_HK: [],
+            Market.US: [],
+            Market.TW: [],
+            Market.JP: [],
+            Market.KR: [],
             Market.INDEX: [],
         }
 

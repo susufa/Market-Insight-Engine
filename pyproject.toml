@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "market-insight-engine"
-version = "0.4.7"
+version = "0.6.8"
 description = "Local-first, modular stock market data analysis and prediction platform"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -28,16 +28,20 @@ dependencies = [
     "aiosqlite>=0.20",
     # Data Source Provider
     "akshare>=1.14",
+    "baostock>=0.8.9",
+    "yfinance>=0.2.50",
     # HTTP Client
     "httpx>=0.27",
     # ML & Statistical Prediction Engine
     "scikit-learn>=1.4",
     "lightgbm>=4.3",
+    "xgboost>=2.1",
     "scipy>=1.12",
     # Utilities
     "cachetools>=5.5",        # LRU in-memory cache
     "rich>=13.9",             # Pretty console output / logging
     "python-dotenv>=1.0",
+    "tzdata>=2024.1",         # ZoneInfo IANA timezone database on Windows
 ]
 
 [project.optional-dependencies]
@@ -53,6 +57,9 @@ ml = [
     "scikit-learn>=1.5",
     "lightgbm>=4.5",
     "xgboost>=2.1",
+]
+onnx = [
+    "onnxruntime>=1.19",
 ]
 gpu = [
     "torch>=2.5",
@@ -82,7 +89,9 @@ packages = [
     "core.interfaces",
     "models",
     "models.baselines",
+    "models.calibration",
     "models.ml",
+    "models.predictors",
     "models.validation",
     "quality",
     "storage",
@@ -127,6 +136,9 @@ asyncio_mode = "auto"
 cache_dir = ".cache/pytest"
 markers = [
     "live: tests requiring live external network access or third-party market APIs",
+]
+filterwarnings = [
+    "ignore:Using `httpx` with `starlette\\.testclient` is deprecated.*:DeprecationWarning",
 ]
 addopts = "--cov=acquisition --cov=analysis --cov=api --cov=config --cov=core --cov=models --cov=quality --cov=storage --cov-report=term-missing --cov-report=html:.cache/coverage/html"
 

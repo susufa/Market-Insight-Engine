@@ -8,8 +8,9 @@ Raises DataLeakageDetectedError upon any violation.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import datetime
+from typing import Any
 
 import numpy as np
 import polars as pl
@@ -154,3 +155,111 @@ class DataLeakageGuard:
                     f"Feature '{col}' exhibits suspicious correlation ({corr:.4f} >= {threshold}) "
                     f"with the future target label. Possible future information leakage."
                 )
+
+    @staticmethod
+    def assert_prefix_invariance(
+        feature_fn: Callable[[Sequence[Any]], pl.DataFrame | np.ndarray],
+        bars: Sequence[Any],
+        *,
+        cutoff_indices: Sequence[int] | None = None,
+        feature_cols: Sequence[str] | None = None,
+        tol: float = 1e-12,
+    ) -> float:
+        """
+        Verify strict causal prefix invariance:
+        evaluating `feature_fn(bars[:T+1])` yields identical features at row `T`
+        as evaluating `feature_fn(bars[:N])`, within `tol` (`< 1e-12`).
+        Returns observed maximum absolute drift.
+        """
+        n = len(bars)
+        if n < 5:
+            raise ValueError("Need at least 5 bars to test prefix invariance.")
+
+        full_out = feature_fn(bars)
+        ohlcv_cols = ("symbol", "ts", "open", "high", "low", "close", "volume", "amount")
+        if isinstance(full_out, pl.DataFrame):
+            cols = (
+                list(feature_cols)
+                if feature_cols is not None
+                else [c for c in full_out.columns if c not in ohlcv_cols]
+            )
+            full_arr = full_out.select(cols).to_numpy().astype(np.float64)
+            full_len = full_out.height
+        else:
+            full_arr = np.asarray(full_out, dtype=np.float64)
+            full_len = full_arr.shape[0]
+
+        if cutoff_indices is None:
+            cand = [max(2, full_len - 20), max(2, full_len - 10), max(2, full_len - 2)]
+            cutoffs = sorted({c for c in cand if 0 < c < n})
+        else:
+            cutoffs = [c for c in cutoff_indices if 0 <= c < min(n, full_len)]
+
+        if not cutoffs:
+            raise ValueError("No valid cutoff indices provided for prefix invariance check.")
+
+        max_drift = 0.0
+        for idx in cutoffs:
+            pref_out = feature_fn(bars[: idx + 1])
+            if isinstance(pref_out, pl.DataFrame):
+                cols = (
+                    list(feature_cols)
+                    if feature_cols is not None
+                    else [c for c in pref_out.columns if c not in ohlcv_cols]
+                )
+                pref_arr = pref_out.select(cols).to_numpy().astype(np.float64)
+            else:
+                pref_arr = np.asarray(pref_out, dtype=np.float64)
+
+            if pref_arr.shape[0] <= idx:
+                raise DataLeakageDetectedError(
+                    f"Prefix feature output truncated unexpectedly at cutoff index {idx}."
+                )
+            v_pref = pref_arr[idx]
+            v_full = full_arr[idx]
+            finite_mask = np.isfinite(v_pref) & np.isfinite(v_full)
+            nan_mismatch = np.isnan(v_pref) != np.isnan(v_full)
+            if bool(np.any(nan_mismatch)):
+                raise DataLeakageDetectedError(
+                    f"Null/NaN warmup mismatch at index {idx} between prefix and full bars."
+                )
+            if bool(np.any(finite_mask)):
+                drift = float(np.max(np.abs(v_pref[finite_mask] - v_full[finite_mask])))
+                max_drift = max(max_drift, drift)
+                if drift > tol:
+                    raise DataLeakageDetectedError(
+                        f"Prefix invariance violated at index {idx}: "
+                        f"max_abs_diff={drift:.3e} > {tol:.1e}."
+                    )
+        return max_drift
+
+    @staticmethod
+    def assert_purged_walk_forward_split(
+        train_indices: Sequence[int],
+        test_indices: Sequence[int],
+        dates: Sequence[datetime | str],
+        horizon: int,
+    ) -> None:
+        """
+        Verify strict unshuffled chronological walk-forward split with `gap >= horizon`.
+        """
+        if not train_indices or not test_indices:
+            raise DataLeakageDetectedError("Train or test fold indices are empty.")
+        if max(train_indices) >= min(test_indices):
+            raise DataLeakageDetectedError("Chronological overlap between train and test indices.")
+        gap = min(test_indices) - max(train_indices) - 1
+        if gap < max(1, int(horizon)):
+            raise DataLeakageDetectedError(
+                f"Purged walk-forward gap ({gap}) < prediction horizon ({horizon})."
+            )
+        train_dates = [dates[i] for i in train_indices]
+        test_dates = [dates[i] for i in test_indices]
+        DataLeakageGuard.assert_strict_chronology(
+            train_dates=train_dates,
+            test_dates=test_dates,
+            label_horizon_bars=horizon,
+            calendar_dates=dates,
+        )
+
+
+LeakageGuard = DataLeakageGuard

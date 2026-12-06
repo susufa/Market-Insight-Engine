@@ -11,7 +11,7 @@ High-performance analytics endpoints:
 from __future__ import annotations
 
 import logging
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel
@@ -32,6 +32,7 @@ from core.entities import (
     MarketBar,
     Timeframe,
 )
+from core.market_profile import get_market_profile, infer_listing_region
 from core.security import validate_symbol
 from storage.composite_engine import CompositeStorageEngine
 
@@ -86,6 +87,8 @@ class IndicatorRow(BaseModel):
     boll_lower: float | None = None
     # ATR
     atr_14: float | None = None
+    # Session-reset VWAP
+    vwap: float | None = None
 
 
 class IndicatorsResponse(BaseModel):
@@ -177,12 +180,15 @@ async def _load_bars(
     limit: int = 1500,
 ) -> list[MarketBar]:
     clean_sym = validate_symbol(symbol)
-    range_start = start or datetime(2015, 1, 1, tzinfo=UTC)
+    is_intraday = timeframe.is_intraday()
+    range_start = start or (
+        datetime.now(UTC) - timedelta(days=90) if is_intraday else datetime(2015, 1, 1, tzinfo=UTC)
+    )
     range_end = end or datetime.now(UTC)
 
     raw_df = await storage.read_bars(
         symbol=clean_sym,
-        timeframe=Timeframe.D1,
+        timeframe=timeframe if is_intraday else Timeframe.D1,
         start=range_start,
         end=range_end,
     )
@@ -193,7 +199,7 @@ async def _load_bars(
     raw_bars = [
         MarketBar(
             symbol=clean_sym,
-            timeframe=Timeframe.D1,
+            timeframe=timeframe if is_intraday else Timeframe.D1,
             adj_type=AdjustType.NONE,
             ts=r["ts"],
             open=r["open"],
@@ -206,6 +212,9 @@ async def _load_bars(
         )
         for r in raw_df.to_dicts()
     ]
+
+    if is_intraday:
+        return raw_bars[-limit:] if len(raw_bars) > limit else raw_bars
 
     # Adjust
     if adj_type != AdjustType.NONE:
@@ -256,12 +265,17 @@ async def get_indicators(
             rows=[],
         )
 
+    sec = await storage.get_security(clean_sym)
+    region = infer_listing_region(clean_sym, sec.market.value if sec else None)
+    exchange_tz = get_market_profile(region).timezone
+
     # Compute with cache manager asynchronously
     df, is_cached = await _analytics_cache.get_or_compute_async(
         symbol=clean_sym,
         timeframe=timeframe,
         adj_type=adj_type,
         bars=bars,
+        exchange_tz=exchange_tz,
     )
 
     # Convert DataFrame rows to IndicatorRow schema
@@ -295,6 +309,7 @@ async def get_indicators(
                 boll_mid=r.get("boll_mid"),
                 boll_lower=r.get("boll_lower"),
                 atr_14=r.get("atr_14"),
+                vwap=r.get("vwap"),
             )
         )
 
@@ -334,9 +349,21 @@ async def get_market_breadth(
         sec_rows = await cur.fetchall()
         symbols = [r[0] for r in sec_rows]
 
+    covered = await storage.sqlite.get_coverage_map(Timeframe.D1.value)
+    has_parquet = bool(covered) or any(
+        storage.parquet.hot_dir.glob("*.parquet")
+    ) or any(
+        storage.parquet.cold_dir.rglob("*.parquet")
+    )
+
     snapshots: list[StockSnapshot] = []
 
     for sym in symbols:
+        if (covered and sym not in covered) or not has_parquet:
+            snapshots.append(
+                StockSnapshot(symbol=sym, close=0.0, prev_close=0.0, volume=0.0, is_missing=True)
+            )
+            continue
         df = await storage.read_bars(
             symbol=sym,
             timeframe=Timeframe.D1,
@@ -436,9 +463,17 @@ async def get_sectors(
             )
 
     quotes: list[SectorConstituentQuote] = []
+    covered_sec = await storage.sqlite.get_coverage_map(Timeframe.D1.value)
+    has_parquet_sec = bool(covered_sec) or any(
+        storage.parquet.hot_dir.glob("*.parquet")
+    ) or any(
+        storage.parquet.cold_dir.rglob("*.parquet")
+    )
 
     for sec_name, stocks in sector_mapping.items():
         for sym, name in stocks:
+            if (covered_sec and sym not in covered_sec) or not has_parquet_sec:
+                continue
             df = await storage.read_bars(
                 symbol=sym,
                 timeframe=Timeframe.D1,

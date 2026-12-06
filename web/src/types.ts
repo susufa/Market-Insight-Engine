@@ -1,5 +1,6 @@
-export type Market = 'CN_A' | 'CN_HK' | 'US' | 'INDEX';
-export type Timeframe = '1d' | '1w' | '1M' | '1Q' | '1Y';
+export type Market = 'CN_A' | 'CN_HK' | 'US' | 'TW' | 'JP' | 'KR' | 'INDEX';
+export type ListingRegion = 'CN' | 'HK' | 'TW' | 'JP' | 'KR' | 'US';
+export type Timeframe = '1m' | '5m' | '15m' | '30m' | '60m' | '1d' | '1w' | '1M' | '1Q' | '1Y';
 export type AdjustType = 'none' | 'qfq' | 'hfq';
 export type ColorScheme = 'CN' | 'INTL';
 export type SubChartIndicator = 'VOL' | 'MACD' | 'RSI' | 'KDJ' | 'ATR';
@@ -11,10 +12,33 @@ export interface Security {
   pinyin_initials?: string;
   industry?: string;
   market: Market;
+  region?: ListingRegion;
+  exchange?: string;
   asset_type: string;
   listing_status: string;
   listed_date?: string | null;
   currency: string;
+}
+
+export interface MarketProfileSummary {
+  region: ListingRegion;
+  name_zh_cn: string;
+  name_zh_tw: string;
+  name_en: string;
+  currency: string;
+  currency_symbol: string;
+  timezone: string;
+  default_color_scheme: ColorScheme;
+  exchanges: string[];
+  suffixes: string[];
+  trading_sessions: string;
+  price_limit_rule: string;
+  live_supported: boolean;
+}
+
+export interface MarketProfilesResponse {
+  total: number;
+  profiles: MarketProfileSummary[];
 }
 
 export interface BarItem {
@@ -25,6 +49,7 @@ export interface BarItem {
   close: number;
   volume: number;
   amount: number;
+  vwap?: number | null;
 }
 
 export interface IndicatorRow extends BarItem {
@@ -72,6 +97,13 @@ export interface BarsResponse {
   data_origin?: string;
   source_interface?: string;
   data_fingerprint?: string;
+  region?: ListingRegion;
+  exchange?: string;
+  currency?: string;
+  exchange_tz?: string;
+  last_trade_date?: string | null;
+  has_intraday_data?: boolean;
+  intraday_retention_days?: number;
 }
 
 export interface QuoteResponse {
@@ -89,6 +121,13 @@ export interface QuoteResponse {
   timeframe: string;
   data_origin?: string;
   source_interface?: string;
+  region?: ListingRegion;
+  exchange?: string;
+  currency?: string;
+  exchange_tz?: string;
+  last_trade_date?: string | null;
+  has_intraday_data?: boolean;
+  intraday_retention_days?: number;
 }
 
 export interface AcquisitionTaskItem {
@@ -105,7 +144,17 @@ export interface AcquisitionTaskItem {
 }
 
 export type AcquisitionScope = 'symbols' | 'watchlist' | 'pool' | 'all';
-export type AcquisitionPoolName = 'hs300' | 'zz500' | 'cyb50' | 'watchlist';
+export type AcquisitionPoolName =
+  | 'hs300'
+  | 'zz500'
+  | 'cyb50'
+  | 'hk_core'
+  | 'us_tech'
+  | 'tw_core'
+  | 'jp_core'
+  | 'kr_core'
+  | 'global_indices'
+  | 'watchlist';
 export type AcquisitionDateMode = 'smart_incremental' | 'all_history' | 'preset' | 'custom';
 export type AcquisitionPresetRange = '3m' | '1y' | '3y' | '5y';
 
@@ -198,6 +247,12 @@ export interface AcquisitionPreflightResponse {
   start_date: string;
   end_date: string;
   sample_symbols: string[];
+  resolved_symbols?: string[];
+}
+
+export interface AcquisitionPoolsResponse {
+  pools: Record<string, string[]>;
+  counts: Record<string, number>;
 }
 
 export interface CreateAcquisitionTaskRequest {
@@ -218,6 +273,76 @@ export interface CreateAcquisitionTaskRequest {
 export interface SecuritiesResponse {
   total: number;
   items: Security[];
+  region_counts?: Record<string, number>;
+}
+
+export interface RegionCountsResponse {
+  total: number;
+  region_counts: Record<string, number>;
+}
+
+export interface IntradayFetchResponse {
+  symbol: string;
+  timeframe: string;
+  count: number;
+  bars: BarItem[];
+  source_id: string;
+  source_interface: string;
+  region: ListingRegion;
+  exchange: string;
+  currency: string;
+  exchange_tz: string;
+  has_intraday_data: boolean;
+  intraday_retention_days: number;
+  retention_days: number;
+}
+
+export interface IntradayStorageSummary {
+  file_count: number;
+  symbol_count: number;
+  symbols: string[];
+  size_mb: number;
+  retention_days: number;
+  retention_1m_days: number;
+  max_symbols: number;
+  max_total_mb: number;
+  on_demand_only: boolean;
+}
+
+export interface IntradayPruneResponse {
+  status: string;
+  deleted_files: number;
+  trimmed_files: number;
+  reclaimed_bytes: number;
+  cutoff_day: string;
+  remaining_files: number;
+  symbol_count: number;
+  size_mb: number;
+}
+
+export interface StorageStatsResponse {
+  io_profile: string;
+  effective_io_profile: string;
+  hot_files: number;
+  hot_size_mb: number;
+  cold_files: number;
+  cold_size_mb: number;
+  legacy_files: number;
+  legacy_size_mb: number;
+  sqlite_size_mb: number;
+  total_parquet_files: number;
+  total_size_mb: number;
+  total_size_gb: number;
+  disk_quota_gb: number;
+  quota_usage_pct: number;
+  quota_exceeded: boolean;
+  hot_retention_days: number;
+  cold_bucket_count: number;
+  compression: string;
+  queue_depth: number;
+  write_queue_running: boolean;
+  last_compacted_at?: string | null;
+  intraday?: IntradayStorageSummary;
 }
 
 export interface IndexTicker {
@@ -315,6 +440,40 @@ export interface PredictionResult {
   threshold_policy?: Record<string, unknown>;
   uncertainty_source?: string;
   loaded_from_artifact?: boolean;
+  active_model_id?: string | null;
+  model_family?: string | null;
+  effective_family?: string | null;
+  fallback_used?: boolean;
+  fallback_reason?: string | null;
+  trained_at?: string | null;
+  conformal_calibration?: Record<string, unknown> | null;
+  band_80_lower?: number[];
+  band_80_upper?: number[];
+  band_95_lower?: number[];
+  band_95_upper?: number[];
+  point_curve?: number[];
+  ensemble_weights?: EnsembleMemberWeight[];
+  ensemble_meta?: EnsembleMetadata | null;
+  plugin_id?: string | null;
+}
+
+export interface EnsembleMemberWeight {
+  model_family: string;
+  model_id?: string | null;
+  weight: number;
+  oos_mae?: number;
+  interval_score?: number;
+  picp_80?: number;
+  sample_count?: number;
+}
+
+export interface EnsembleMetadata {
+  naive_fallback?: boolean;
+  naive_mae?: number | null;
+  excluded_models?: Array<{ model_family: string; reason: string }>;
+  member_count?: number;
+  dispersion_std?: number;
+  vol_reduction_pct?: number;
 }
 
 export interface FoldEvaluationRecord {
@@ -462,6 +621,88 @@ export interface IndexQuote {
   price: number | null;
   pct: number | null;
   asOf?: string | null;
+  currency?: string;
+  lastTradeDate?: string | null;
+  qualityStatus?: string;
+}
+
+export interface GlobalIndexSummaryItem {
+  symbol: string;
+  has_data: boolean;
+  last_price?: number | null;
+  prev_close?: number | null;
+  change?: number | null;
+  pct_change?: number | null;
+  last_trade_date?: string | null;
+  ts?: string | null;
+  region: ListingRegion;
+  exchange: string;
+  currency: string;
+  exchange_tz: string;
+  price_format: string;
+  data_quality_status: string;
+}
+
+export interface GlobalIndicesSummaryResponse {
+  total: number;
+  items: GlobalIndexSummaryItem[];
+}
+
+export interface TopbarIndexCandidate {
+  symbol: string;
+  name_zh_cn: string;
+  name_zh_tw: string;
+  name_en: string;
+  region: ListingRegion;
+}
+
+export interface TopbarIndicesConfigResponse {
+  symbols: string[];
+  default_symbols: string[];
+  candidates: TopbarIndexCandidate[];
+}
+
+export interface FxRatesResponse {
+  base: 'USD';
+  rates_per_usd: Record<string, number>;
+  rates_to_cny: Record<string, number>;
+  as_of: string;
+  source: string;
+  is_fallback: boolean;
+}
+
+export interface OnlineSecurityCandidate {
+  symbol: string;
+  name: string;
+  en_name?: string;
+  region: ListingRegion;
+  exchange: string;
+  currency: string;
+  market: Market;
+  asset_type: string;
+  quote_type?: string;
+  in_local_catalog: boolean;
+}
+
+export interface OnlineSecurityResolveResponse {
+  query: string;
+  total: number;
+  items: OnlineSecurityCandidate[];
+  source: string;
+}
+
+export interface SecurityRegisterResponse {
+  created: boolean;
+  already_existed: boolean;
+  security: Security;
+}
+
+export interface RegionCatalogSyncResponse {
+  region: ListingRegion;
+  synced_count: number;
+  total_in_region: number;
+  source: string;
+  synced_at: string;
 }
 
 export type ThemeMode = 'dark' | 'light';
@@ -491,6 +732,8 @@ export interface ProviderNetworkConfig {
 
 export interface ProviderConfigPublicView {
   akshare: { enabled: boolean };
+  baostock?: { enabled: boolean };
+  yahoo?: { enabled: boolean; proxy_url?: string | null };
   tushare: SecretProviderPublicView;
   custom: CustomProviderPublicView;
   network: ProviderNetworkConfig;
@@ -499,6 +742,8 @@ export interface ProviderConfigPublicView {
 
 export interface ProviderConfigUpdatePayload {
   akshare?: { enabled?: boolean };
+  baostock?: { enabled?: boolean };
+  yahoo?: { enabled?: boolean; proxy_url?: string | null };
   tushare?: { enabled?: boolean; token?: string | null };
   custom?: { enabled?: boolean; base_url?: string | null; token?: string | null };
   network?: {
@@ -509,7 +754,7 @@ export interface ProviderConfigUpdatePayload {
 }
 
 export interface ProviderTestRequest {
-  provider_id: 'akshare' | 'tushare' | 'custom';
+  provider_id: 'akshare' | 'baostock' | 'yahoo' | 'tushare' | 'custom';
   base_url?: string | null;
   timeout_seconds?: number;
 }
@@ -555,6 +800,8 @@ export interface PredictionRunRequest {
   horizon?: number;
   mode?: PredictionExecutionMode;
   model_name?: string;
+  model_id?: string | null;
+  model_family?: string | null;
   force_retrain?: boolean;
   device_preference?: PredictionDevicePreference;
   allow_synthetic?: boolean;
@@ -661,6 +908,162 @@ export interface DesktopContextPayload {
     physical_height?: number;
   };
   logs_dir?: string;
+}
+
+export type MlModelFamily =
+  | 'lightgbm'
+  | 'xgboost'
+  | 'hist_gbm'
+  | 'catboost'
+  | 'ridge'
+  | 'elasticnet_vol'
+  | 'ets_arima'
+  | 'ensemble_quant_model'
+  | 'lgbm'
+  | `custom:${string}`;
+export type MlTrainingTaskStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
+
+export interface CustomPluginRecord {
+  plugin_id: string;
+  display_name: string;
+  version: string;
+  author: string;
+  plugin_type: 'python_sdk' | 'onnx_runtime';
+  audit_status: 'verified' | 'rejected' | 'runtime_unavailable';
+  rejection_reason?: string | null;
+  line_number?: number | null;
+  supported_horizons: number[];
+  description: string;
+  onnx_runtime_available: boolean;
+  file_path: string;
+  sha256?: string | null;
+}
+
+export interface CustomPluginScanResponse {
+  custom_dir: string;
+  template_file: string;
+  onnx_runtime_available: boolean;
+  total_count: number;
+  verified_count: number;
+  rejected_count: number;
+  plugins: CustomPluginRecord[];
+}
+
+export interface BuiltinModelSpec {
+  family: MlModelFamily | string;
+  category: string;
+  native_available: boolean;
+  fallback_family?: string | null;
+  serialization: string;
+  statistical_baseline: boolean;
+}
+
+export interface MlStatusResponse {
+  status: string;
+  version: string;
+  models_dir: string;
+  registered_models: number;
+  feature_schema_version: string;
+  feature_count: number;
+  max_concurrent_training: number;
+  active_tasks: number;
+  builtin_models?: BuiltinModelSpec[];
+  note?: string;
+}
+
+export interface ArenaLeaderboardRow {
+  rank: number;
+  model_id: string;
+  model_family: string;
+  effective_family: string;
+  model_name: string;
+  fallback_used?: boolean;
+  fallback_reason?: string | null;
+  sha256: string;
+  statistical_baseline?: boolean;
+  mae: number;
+  rmse: number;
+  ic: number;
+  dir_acc: number;
+  three_class_accuracy?: number;
+  macro_f1: number;
+  picp_80: number;
+  picp_95: number;
+  interval_score: number;
+  interval_score_80: number;
+  interval_score_95?: number;
+  composite_score: number;
+  beats_stat_baseline?: boolean;
+  mae_improvement_pct: number;
+  interval_score_improvement_pct?: number;
+  vol_reduction_pct?: number;
+  naive_fallback?: boolean;
+  member_weights?: EnsembleMemberWeight[];
+  duration_ms?: number;
+}
+
+export interface ArenaRunRecord {
+  arena_id: string;
+  symbol: string;
+  horizon: number;
+  window_start: string;
+  window_end: string;
+  fold_count: number;
+  gap_size: number;
+  oos_sample_count: number;
+  oos_dates_hash: string;
+  identical_oos_verified: boolean;
+  benchmark_symbol?: string | null;
+  champion_model_id: string;
+  champion_family: string;
+  leaderboard: ArenaLeaderboardRow[];
+  duration_ms: number;
+  created_at: string;
+}
+
+export interface MlTrainRequest {
+  symbol: string;
+  horizons: number[];
+  model_family: MlModelFamily;
+  set_as_default?: boolean;
+}
+
+export interface MlTrainingTaskRecord {
+  task_id: string;
+  task_type: string;
+  symbol: string;
+  horizons: number[];
+  model_family: MlModelFamily | string;
+  status: MlTrainingTaskStatus;
+  stage: string;
+  progress_pct: number;
+  stage_timings: Record<string, number>;
+  set_as_default: boolean;
+  results?: Array<Record<string, unknown>> | null;
+  error?: string | null;
+  created_at: string;
+  started_at?: string | null;
+  finished_at?: string | null;
+  updated_at: string;
+}
+
+export interface MlModelRecord {
+  model_id: string;
+  symbol?: string | null;
+  model_name: string;
+  model_version: string;
+  horizon: number;
+  timeframe: string;
+  artifact_path: string;
+  model_family: string;
+  feature_schema_version: string;
+  sha256: string;
+  file_size_bytes: number;
+  is_default: boolean;
+  metrics_json?: Record<string, unknown> | string | null;
+  status: string;
+  created_at: string;
+  updated_at: string;
 }
 
 declare global {

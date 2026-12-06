@@ -1,7 +1,7 @@
 """
 desktop/__init__.py
 ~~~~~~~~~~~~~~~~~~~
-Native Windows WebView2 desktop shell package for Market Insight Engine (0.4.7).
+Native Windows WebView2 desktop shell package for Market Insight Engine (0.6.8).
 """
 
 from __future__ import annotations

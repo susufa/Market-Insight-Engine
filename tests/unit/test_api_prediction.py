@@ -159,3 +159,32 @@ def test_api_train_trigger(client: TestClient) -> None:
     assert data["status"] == "success"
     assert "summary" in data
     assert data["summary"]["model_name"] == "lightgbm_quant_model"
+
+
+def test_insufficient_bars_logs_single_line_warning_without_traceback(
+    client: TestClient,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    storage = market_api._storage_engine
+    assert storage is not None
+    asyncio.run(storage.write_bars(_build_seed_bars(symbol="688836.SH", count=60)))
+
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        resp = client.get(
+            "/api/v1/prediction/forecast?symbol=688836.SH&horizon=5&model_name=lightgbm_quant_model"
+        )
+
+    assert resp.status_code == 422
+    pred_warnings = [
+        r for r in caplog.records
+        if r.name.endswith("api.v1.prediction") and r.levelname == "WARNING"
+    ]
+    pred_errors = [
+        r for r in caplog.records
+        if r.name.endswith("api.v1.prediction") and r.levelname == "ERROR"
+    ]
+    assert len(pred_warnings) == 1
+    assert "Forecast skipped for 688836.SH" in pred_warnings[0].getMessage()
+    assert len(pred_errors) == 0
+    assert "Traceback" not in caplog.text

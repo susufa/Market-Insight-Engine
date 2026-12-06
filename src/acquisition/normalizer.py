@@ -135,22 +135,34 @@ class BarNormalizer:
             else DataOrigin.REAL_PROVIDER
         )
 
+        start_utc = start.replace(tzinfo=UTC) if start.tzinfo is None else start.astimezone(UTC)
+        end_utc = end.replace(tzinfo=UTC) if end.tzinfo is None else end.astimezone(UTC)
+
         for _, row in work_df.iterrows():
-            # Parse timestamp
+            # Parse timestamp (preserving sub-daily HH:MM:SS when present)
             raw_ts = row["ts"]
             if isinstance(raw_ts, str):
-                date_str = raw_ts.split()[0]
-                dt = datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=UTC)
+                text_ts = raw_ts.strip()
+                if ":" in text_ts or "T" in text_ts or raw_response.timeframe.is_intraday():
+                    parsed_pd = pd.to_datetime(text_ts, utc=True)
+                    dt = parsed_pd.to_pydatetime()
+                else:
+                    date_str = text_ts.split()[0]
+                    dt = datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=UTC)
             elif isinstance(raw_ts, datetime):
-                dt = raw_ts if raw_ts.tzinfo is not None else raw_ts.replace(tzinfo=UTC)
+                dt = (
+                    raw_ts.astimezone(UTC)
+                    if raw_ts.tzinfo is not None
+                    else raw_ts.replace(tzinfo=UTC)
+                )
             elif hasattr(raw_ts, "to_pydatetime"):
                 pydt = raw_ts.to_pydatetime()
-                dt = pydt if pydt.tzinfo is not None else pydt.replace(tzinfo=UTC)
+                dt = pydt.astimezone(UTC) if pydt.tzinfo is not None else pydt.replace(tzinfo=UTC)
             else:
-                dt = pd.to_datetime(raw_ts).to_pydatetime().replace(tzinfo=UTC)
+                dt = pd.to_datetime(raw_ts, utc=True).to_pydatetime()
 
-            # Date filtering
-            if dt < start or dt > end:
+            # Date/timestamp filtering
+            if dt < start_utc or dt > end_utc:
                 continue
 
             open_p = float(row["open"])

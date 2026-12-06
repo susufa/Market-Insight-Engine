@@ -156,12 +156,17 @@ class BaostockConfig(BaseModel):
     enabled: bool = True
 
 
+class YahooConfig(BaseModel):
+    enabled: bool = True
+    proxy_url: str | None = None
+
+
 class AcquisitionGovernanceConfig(BaseModel):
     provider_priority: list[str] = Field(
-        default_factory=lambda: ["akshare", "baostock", "tushare", "custom"]
+        default_factory=lambda: ["baostock", "akshare", "yahoo", "tushare", "custom"]
     )
     history_provider_priority: list[str] = Field(
-        default_factory=lambda: ["baostock", "akshare", "tushare", "custom"]
+        default_factory=lambda: ["baostock", "akshare", "yahoo", "tushare", "custom"]
     )
     fetch_concurrency: int = Field(default=4, ge=1, le=32)
     provider_qps: float = Field(default=2.0, gt=0.1, le=50.0)
@@ -192,6 +197,7 @@ class NetworkConfig(BaseModel):
 class ProviderSecretsStore(BaseModel):
     akshare: AkshareConfig = Field(default_factory=AkshareConfig)
     baostock: BaostockConfig = Field(default_factory=BaostockConfig)
+    yahoo: YahooConfig = Field(default_factory=YahooConfig)
     tushare: TushareStoredConfig = Field(default_factory=TushareStoredConfig)
     custom: CustomStoredConfig = Field(default_factory=CustomStoredConfig)
     network: NetworkConfig = Field(default_factory=NetworkConfig)
@@ -212,6 +218,7 @@ class CustomProviderPublicView(SecretProviderPublicView):
 class ProviderConfigPublicView(BaseModel):
     akshare: AkshareConfig
     baostock: BaostockConfig = Field(default_factory=BaostockConfig)
+    yahoo: YahooConfig = Field(default_factory=YahooConfig)
     tushare: SecretProviderPublicView
     custom: CustomProviderPublicView
     network: NetworkConfig
@@ -230,6 +237,11 @@ class AkshareConfigUpdate(BaseModel):
 
 class BaostockConfigUpdate(BaseModel):
     enabled: bool | None = None
+
+
+class YahooConfigUpdate(BaseModel):
+    enabled: bool | None = None
+    proxy_url: str | None = None
 
 
 class AcquisitionGovernanceUpdate(BaseModel):
@@ -264,6 +276,7 @@ class NetworkConfigUpdate(BaseModel):
 class ProviderConfigUpdateRequest(BaseModel):
     akshare: AkshareConfigUpdate | None = None
     baostock: BaostockConfigUpdate | None = None
+    yahoo: YahooConfigUpdate | None = None
     tushare: TushareConfigUpdate | None = None
     custom: CustomConfigUpdate | None = None
     network: NetworkConfigUpdate | None = None
@@ -317,6 +330,7 @@ def to_public_view(store: ProviderSecretsStore) -> ProviderConfigPublicView:
     return ProviderConfigPublicView(
         akshare=store.akshare,
         baostock=store.baostock,
+        yahoo=store.yahoo,
         tushare=SecretProviderPublicView(
             enabled=store.tushare.enabled,
             token_configured=bool(store.tushare.token),
@@ -367,6 +381,17 @@ def save_provider_config(
         if update.baostock is not None and update.baostock.enabled is not None
         else current.baostock.enabled
     )
+    yf_enabled = (
+        update.yahoo.enabled
+        if update.yahoo is not None and update.yahoo.enabled is not None
+        else current.yahoo.enabled
+    )
+    yf_proxy = current.yahoo.proxy_url
+    if update.yahoo is not None and update.yahoo.proxy_url is not None:
+        stripped_yp = update.yahoo.proxy_url.strip()
+        yf_proxy = (
+            validate_proxy_url(stripped_yp, field_name="yahoo_proxy") if stripped_yp else None
+        )
 
     gov = current.governance
     if update.governance is not None:
@@ -420,6 +445,7 @@ def save_provider_config(
     updated = ProviderSecretsStore(
         akshare=AkshareConfig(enabled=akshare_enabled),
         baostock=BaostockConfig(enabled=bs_enabled),
+        yahoo=YahooConfig(enabled=yf_enabled, proxy_url=yf_proxy),
         tushare=TushareStoredConfig(enabled=ts_enabled, token=ts_token),
         custom=CustomStoredConfig(enabled=cu_enabled, base_url=cu_base_url, token=cu_token),
         network=NetworkConfig(http_proxy=net_http, https_proxy=net_https, ca_bundle_path=net_ca),
@@ -461,6 +487,7 @@ def summarize_configured_providers(settings: Settings | None = None) -> dict[str
     return {
         "akshare": {"enabled": pub.akshare.enabled, "configured": True},
         "baostock": {"enabled": pub.baostock.enabled, "configured": True},
+        "yahoo": {"enabled": pub.yahoo.enabled, "configured": True},
         "tushare": {"enabled": pub.tushare.enabled, "configured": pub.tushare.token_configured},
         "custom": {
             "enabled": pub.custom.enabled,

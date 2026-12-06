@@ -324,7 +324,7 @@ async def test_hotfix1_akshare_cn_a_catalog_fast_code_name_and_fallback(
     assert spot_em_called is False
 
 
-def test_hotfix3_prediction_unified_3s_cooldown_and_read_isolation(
+def test_hotfix3_prediction_unified_1s_cooldown_and_read_isolation(
     isolated_env: tuple[CompositeStorageEngine, Path],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -332,8 +332,9 @@ def test_hotfix3_prediction_unified_3s_cooldown_and_read_isolation(
     asyncio.run(engine.write_bars(_make_bars("600519.SH", count=420)))
 
     monkeypatch.setenv("MIE_RATE_LIMIT_ENABLED", "true")
-    monkeypatch.setenv("MIE_RATE_LIMIT_PREDICTION_COOLDOWN_SECONDS", "3")
+    monkeypatch.delenv("MIE_RATE_LIMIT_PREDICTION_COOLDOWN_SECONDS", raising=False)
     get_settings.cache_clear()
+    assert get_settings().rate_limit_prediction_cooldown_seconds == 1
 
     now_clock = [100.0]
     app = create_app()
@@ -363,20 +364,20 @@ def test_hotfix3_prediction_unified_3s_cooldown_and_read_isolation(
         )
         assert r_run.status_code in (200, 202)
 
-        # t = 101.0 (+1.0s) -> cross-endpoint `/forecast` blocked by shared 3s prediction cooldown
-        now_clock[0] = 101.0
+        # t = 100.4 (+0.4s) -> cross-endpoint `/forecast` blocked by shared 1s prediction cooldown
+        now_clock[0] = 100.4
         r_fc = client.get(
             "/api/v1/prediction/forecast?symbol=600519.SH&horizon=5&model_name=naive_drift_baseline",
             headers=headers,
         )
         assert r_fc.status_code == 429
-        assert r_fc.headers["Retry-After"] == "2"
+        assert r_fc.headers["Retry-After"] == "1"
         fc_body = r_fc.json()
         assert fc_body["code"] == "RATE_LIMIT_EXCEEDED"
-        assert fc_body["meta"]["retry_after"] == "2"
+        assert fc_body["meta"]["retry_after"] == "1"
 
-        # t = 102.5 (+2.5s) -> train, compare, walk-forward-report blocked; models/tasks stay 200
-        now_clock[0] = 102.5
+        # t = 100.8 (+0.8s) -> train, compare, walk-forward-report blocked; models/tasks stay 200
+        now_clock[0] = 100.8
         for call in (
             lambda: client.post(
                 "/api/v1/prediction/train",
@@ -399,13 +400,13 @@ def test_hotfix3_prediction_unified_3s_cooldown_and_read_isolation(
         ):
             r_blocked = call()
             assert r_blocked.status_code == 429
-            assert 1 <= int(r_blocked.headers["Retry-After"]) <= 3
+            assert int(r_blocked.headers["Retry-After"]) == 1
 
         assert client.get("/api/v1/prediction/models", headers=headers).status_code == 200
         assert client.get("/api/v1/prediction/tasks", headers=headers).status_code == 200
 
-        # t = 103.1 (+3.1s) -> cooldown expired, forecast succeeds cleanly
-        now_clock[0] = 103.1
+        # t = 101.1 (+1.1s) -> 1s cooldown expired, forecast succeeds cleanly
+        now_clock[0] = 101.1
         r_after = client.get(
             "/api/v1/prediction/forecast?symbol=600519.SH&horizon=5&model_name=naive_drift_baseline",
             headers=headers,

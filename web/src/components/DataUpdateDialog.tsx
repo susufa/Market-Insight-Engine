@@ -11,22 +11,44 @@ import {
   ChevronRight,
   Sparkles,
   Layers,
+  Activity,
+  SlidersHorizontal,
 } from 'lucide-react';
 import {
   createAcquisitionTask,
+  fetchAcquisitionPools,
   fetchSecurities,
+  fetchSecurityRegionCounts,
   preflightAcquisition,
-  syncSecurityCatalog,
+  registerOnlineSecurity,
+  resolveOnlineSecurities,
+  syncRegionCatalog,
 } from '../api';
 import { useModalBehavior } from '../hooks/useDisplay';
+import { useDelayedLoading } from '../hooks/useDelayedLoading';
 import { parseApiError, type FriendlyError } from '../lib/errorMessages';
 import { formatSecurityDisplayName } from '../lib/format';
+import {
+  LISTING_REGIONS,
+  classifyListingRegion,
+} from '../lib/listingRegion';
+import {
+  DEFAULT_POOL_MEMBERS,
+  applyPresetSelection,
+  dedupeUpperSymbols,
+  reconcilePoolPreflightSymbols,
+  toggleAllSelection,
+  toggleManualSymbolSelection,
+  type SelectionState,
+} from '../lib/selectionState';
+import { SmartProgressBar } from './SmartProgressBar';
+import { useI18n } from '../i18n/I18nContext';
 import type {
   AcquisitionDateMode,
   AcquisitionPoolName,
   AcquisitionPreflightResponse,
   AcquisitionPresetRange,
-  AcquisitionScope,
+  ListingRegion,
   Security,
   WatchlistItem,
 } from '../types';
@@ -41,6 +63,8 @@ interface DataUpdateDialogProps {
   onTaskCreated: (taskId: string) => void;
   onCatalogUpdated?: (items: Security[]) => void;
   onOpenProviders?: () => void;
+  onOpenMonitor?: () => void;
+  activeTaskCount?: number;
 }
 
 const FALLBACK_SECURITIES: Security[] = [
@@ -54,28 +78,60 @@ const FALLBACK_SECURITIES: Security[] = [
   { symbol: '002594.SZ', name: '比亚迪', en_name: 'BYD', pinyin_initials: 'byd', industry: '新能源汽车', market: 'CN_A', asset_type: 'stock', listing_status: 'listed', currency: 'CNY' },
 ];
 
-const POOL_OPTIONS: Array<{ id: AcquisitionPoolName; label: string }> = [
-  { id: 'watchlist', label: '全部自选' },
-  { id: 'hs300', label: '沪深300' },
-  { id: 'zz500', label: '中证500' },
-  { id: 'cyb50', label: '创业板50' },
+function poolLabelKey(
+  id: AcquisitionPoolName,
+):
+  | 'update.poolWatchlist'
+  | 'update.poolHs300'
+  | 'update.poolZz500'
+  | 'update.poolCyb50'
+  | 'update.poolHkCore'
+  | 'update.poolUsTech'
+  | 'update.poolTwCore'
+  | 'update.poolJpCore'
+  | 'update.poolKrCore'
+  | 'update.poolGlobalIndices' {
+  if (id === 'watchlist') return 'update.poolWatchlist';
+  if (id === 'hs300') return 'update.poolHs300';
+  if (id === 'zz500') return 'update.poolZz500';
+  if (id === 'cyb50') return 'update.poolCyb50';
+  if (id === 'hk_core') return 'update.poolHkCore';
+  if (id === 'us_tech') return 'update.poolUsTech';
+  if (id === 'tw_core') return 'update.poolTwCore';
+  if (id === 'jp_core') return 'update.poolJpCore';
+  if (id === 'kr_core') return 'update.poolKrCore';
+  return 'update.poolGlobalIndices';
+}
+
+function presetLabelKey(id: AcquisitionPresetRange): 'update.preset3m' | 'update.preset1y' | 'update.preset3y' | 'update.preset5y' {
+  if (id === '3m') return 'update.preset3m';
+  if (id === '1y') return 'update.preset1y';
+  if (id === '3y') return 'update.preset3y';
+  return 'update.preset5y';
+}
+
+const POOL_OPTIONS: AcquisitionPoolName[] = [
+  'watchlist',
+  'global_indices',
+  'hs300',
+  'zz500',
+  'cyb50',
+  'hk_core',
+  'us_tech',
+  'tw_core',
+  'jp_core',
+  'kr_core',
 ];
 
-const PRESET_OPTIONS: Array<{ id: AcquisitionPresetRange; label: string; days: number }> = [
-  { id: '3m', label: '近 3 个月', days: 92 },
-  { id: '1y', label: '近 1 年', days: 365 },
-  { id: '3y', label: '近 3 年', days: 1095 },
-  { id: '5y', label: '近 5 年', days: 1825 },
+const PRESET_OPTIONS: Array<{ id: AcquisitionPresetRange; days: number }> = [
+  { id: '3m', days: 92 },
+  { id: '1y', days: 365 },
+  { id: '3y', days: 1095 },
+  { id: '5y', days: 1825 },
 ];
 
 function isoDate(d: Date): string {
   return d.toISOString().slice(0, 10);
-}
-
-function laneLabel(lane?: AcquisitionPreflightResponse['recommended_lane']): string {
-  if (lane === 'fast_snapshot') return '极速快照通道';
-  if (lane === 'slow_history_lane') return '多源历史慢通道';
-  return '标准增量通道';
 }
 
 export const DataUpdateDialog: React.FC<DataUpdateDialogProps> = ({
@@ -88,7 +144,10 @@ export const DataUpdateDialog: React.FC<DataUpdateDialogProps> = ({
   onTaskCreated,
   onCatalogUpdated,
   onOpenProviders,
+  onOpenMonitor,
+  activeTaskCount = 0,
 }) => {
+  const { locale, t } = useI18n();
   const [dateMode, setDateMode] = useState<AcquisitionDateMode>('smart_incremental');
   const [presetRange, setPresetRange] = useState<AcquisitionPresetRange>('1y');
   const [customStart, setCustomStart] = useState<string>(() => {
@@ -99,22 +158,41 @@ export const DataUpdateDialog: React.FC<DataUpdateDialogProps> = ({
   const [customEnd, setCustomEnd] = useState<string>(() => isoDate(new Date()));
   const [showCustomDates, setShowCustomDates] = useState(false);
 
-  const [scope, setScope] = useState<AcquisitionScope>('symbols');
-  const [poolName, setPoolName] = useState<AcquisitionPoolName | undefined>(undefined);
-  const [selectedSymbols, setSelectedSymbols] = useState<string[]>([currentSymbol]);
-  const [allSecuritiesFlag, setAllSecuritiesFlag] = useState(false);
+  const [selection, setSelection] = useState<SelectionState>(() => ({
+    scope: 'symbols',
+    poolName: undefined,
+    allSecuritiesFlag: false,
+    selectedSymbols: dedupeUpperSymbols([currentSymbol]),
+  }));
+  const [selectedRegion, setSelectedRegion] = useState<ListingRegion>('CN');
+  const [poolMembersMap, setPoolMembersMap] = useState<Record<string, string[]>>({
+    ...DEFAULT_POOL_MEMBERS,
+  });
+
+  const { scope, poolName, selectedSymbols, allSecuritiesFlag } = selection;
 
   const [searchQuery, setSearchQuery] = useState('');
   const [remoteSecurities, setRemoteSecurities] = useState<Security[]>([]);
+  const [serverRegionCounts, setServerRegionCounts] = useState<Record<ListingRegion, number> | null>(
+    null,
+  );
+  const loadedRegionsRef = useRef<Set<ListingRegion>>(new Set());
   const [catalogSyncing, setCatalogSyncing] = useState(false);
   const [catalogNotice, setCatalogNotice] = useState<string | null>(null);
-  const [provider, setProvider] = useState<'auto' | 'akshare' | 'baostock'>('auto');
+  const [onlineLoading, setOnlineLoading] = useState(false);
+  const [onlineResults, setOnlineResults] = useState<
+    import('../types').OnlineSecurityCandidate[] | null
+  >(null);
+  const [onlineBusySymbol, setOnlineBusySymbol] = useState<string | null>(null);
+  const [provider, setProvider] = useState<'auto' | 'akshare' | 'baostock' | 'yahoo'>('auto');
   const [force, setForce] = useState(false);
 
   const [preflight, setPreflight] = useState<AcquisitionPreflightResponse | null>(null);
   const [preflightLoading, setPreflightLoading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<FriendlyError | null>(null);
+  const showPreflightSlowProgress = useDelayedLoading(isOpen && preflightLoading, 250, 280);
+  const showCatalogSlowProgress = useDelayedLoading(isOpen && catalogSyncing, 250, 280);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const listViewportRef = useRef<HTMLDivElement | null>(null);
   const [scrollTop, setScrollTop] = useState(0);
@@ -181,14 +259,17 @@ export const DataUpdateDialog: React.FC<DataUpdateDialogProps> = ({
     setScrollTop(0);
     setDateMode('smart_incremental');
     setShowCustomDates(false);
-    setPoolName(undefined);
-    setAllSecuritiesFlag(false);
-    setScope('symbols');
-    if (initialSymbols && initialSymbols.length > 0) {
-      setSelectedSymbols(Array.from(new Set(initialSymbols.map((s) => s.toUpperCase().trim()))));
-    } else {
-      setSelectedSymbols([currentSymbol.toUpperCase()]);
-    }
+    setSelectedRegion('CN');
+    const nextSymbols =
+      initialSymbols && initialSymbols.length > 0
+        ? dedupeUpperSymbols(initialSymbols)
+        : dedupeUpperSymbols([currentSymbol]);
+    setSelection({
+      scope: 'symbols',
+      poolName: undefined,
+      allSecuritiesFlag: false,
+      selectedSymbols: nextSymbols,
+    });
     const timer = window.setTimeout(() => searchInputRef.current?.focus(), 40);
     return () => window.clearTimeout(timer);
   }, [isOpen, initialSymbols, currentSymbol]);
@@ -211,23 +292,92 @@ export const DataUpdateDialog: React.FC<DataUpdateDialogProps> = ({
     return () => ro.disconnect();
   }, [isOpen]);
 
-  // Load full market catalog on open so 5,500+ symbols search & scroll smoothly client-side
+  const mergeRemoteItems = (prev: Security[], incoming: Security[]): Security[] => {
+    if (incoming.length === 0) return prev;
+    const bySym = new Map<string, Security>();
+    for (const s of prev) bySym.set(s.symbol.toUpperCase().trim(), s);
+    for (const s of incoming) {
+      const key = s.symbol.toUpperCase().trim();
+      if (!key) continue;
+      bySym.set(key, { ...s, symbol: key });
+    }
+    return Array.from(bySym.values());
+  };
+
+  // Load authoritative region counts & preset pools on dialog open
   useEffect(() => {
     if (!isOpen) return;
     let alive = true;
-    fetchSecurities(undefined, undefined, 10000)
+    loadedRegionsRef.current.clear();
+    fetchSecurityRegionCounts()
       .then((res) => {
-        if (!alive || !res?.items) return;
-        setRemoteSecurities(res.items);
-        if (res.items.length > 0) onCatalogUpdated?.(res.items);
+        if (!alive || !res?.region_counts) return;
+        setServerRegionCounts({
+          CN: Number(res.region_counts.CN ?? 0),
+          HK: Number(res.region_counts.HK ?? 0),
+          TW: Number(res.region_counts.TW ?? 0),
+          JP: Number(res.region_counts.JP ?? 0),
+          KR: Number(res.region_counts.KR ?? 0),
+          US: Number(res.region_counts.US ?? 0),
+        });
       })
       .catch(() => {
-        /* ignore background catalog fetch failure */
+        /* retain local fallback counts */
+      });
+    fetchAcquisitionPools()
+      .then((res) => {
+        if (!alive || !res?.pools) return;
+        setPoolMembersMap((prev) => ({
+          ...prev,
+          ...res.pools,
+        }));
+      })
+      .catch(() => {
+        /* retain default fallback pool definitions */
       });
     return () => {
       alive = false;
     };
-  }, [isOpen, onCatalogUpdated]);
+  }, [isOpen]);
+
+  // Fetch full non-truncated region catalog lazily per active region tab (supports >12,900 US stocks)
+  useEffect(() => {
+    if (!isOpen) return;
+    if (loadedRegionsRef.current.has(selectedRegion)) return;
+    let alive = true;
+    fetchSecurities(undefined, undefined, 25000, selectedRegion)
+      .then((res) => {
+        if (!alive) return;
+        loadedRegionsRef.current.add(selectedRegion);
+        if (res?.region_counts) {
+          setServerRegionCounts({
+            CN: Number(res.region_counts.CN ?? 0),
+            HK: Number(res.region_counts.HK ?? 0),
+            TW: Number(res.region_counts.TW ?? 0),
+            JP: Number(res.region_counts.JP ?? 0),
+            KR: Number(res.region_counts.KR ?? 0),
+            US: Number(res.region_counts.US ?? 0),
+          });
+        }
+        if (res?.items && res.items.length > 0) {
+          setRemoteSecurities((prev) => {
+            const next = mergeRemoteItems(prev, res.items);
+            onCatalogUpdated?.(next);
+            return next;
+          });
+        }
+      })
+      .catch(() => {
+        /* ignore background region catalog fetch failure */
+      });
+    return () => {
+      alive = false;
+    };
+  }, [isOpen, selectedRegion, onCatalogUpdated]);
+
+  useEffect(() => {
+    setOnlineResults(null);
+  }, [searchQuery]);
 
   const handleRefreshCatalog = async () => {
     if (catalogSyncing) return;
@@ -235,24 +385,150 @@ export const DataUpdateDialog: React.FC<DataUpdateDialogProps> = ({
     setCatalogNotice(null);
     setError(null);
     try {
-      const syncRes = await syncSecurityCatalog('CN_A');
-      const listRes = await fetchSecurities(undefined, undefined, 10000);
-      if (listRes?.items) {
-        setRemoteSecurities(listRes.items);
-        onCatalogUpdated?.(listRes.items);
+      const syncRes = await syncRegionCatalog(selectedRegion);
+      const [listRes, countsRes] = await Promise.all([
+        fetchSecurities(undefined, undefined, 25000, selectedRegion),
+        fetchSecurityRegionCounts(),
+      ]);
+      if (countsRes?.region_counts) {
+        setServerRegionCounts({
+          CN: Number(countsRes.region_counts.CN ?? 0),
+          HK: Number(countsRes.region_counts.HK ?? 0),
+          TW: Number(countsRes.region_counts.TW ?? 0),
+          JP: Number(countsRes.region_counts.JP ?? 0),
+          KR: Number(countsRes.region_counts.KR ?? 0),
+          US: Number(countsRes.region_counts.US ?? 0),
+        });
       }
-      setCatalogNotice(`已从 ${syncRes.source} 同步 ${syncRes.synced_count} 只名录`);
+      if (listRes?.items) {
+        loadedRegionsRef.current.add(selectedRegion);
+        setRemoteSecurities((prev) => {
+          const next = mergeRemoteItems(prev, listRes.items);
+          onCatalogUpdated?.(next);
+          return next;
+        });
+      }
+      setCatalogNotice(
+        t('update.catalogSyncNotice', {
+          source: syncRes.source,
+          count: syncRes.synced_count,
+        }),
+      );
     } catch (err) {
-      setError(parseApiError(err));
+      setError(parseApiError(err, locale));
     } finally {
       setCatalogSyncing(false);
     }
   };
 
+  const handleResolveOnline = async () => {
+    const q = searchQuery.trim();
+    if (!q || onlineLoading) return;
+    setOnlineLoading(true);
+    setError(null);
+    try {
+      const res = await resolveOnlineSecurities(q, 10);
+      setOnlineResults(res.items ?? []);
+    } catch (err) {
+      setError(parseApiError(err, locale));
+      setOnlineResults([]);
+    } finally {
+      setOnlineLoading(false);
+    }
+  };
+
+  const handleRegisterAndSelectOnline = async (
+    cand: import('../types').OnlineSecurityCandidate,
+  ) => {
+    if (onlineBusySymbol) return;
+    setOnlineBusySymbol(cand.symbol);
+    setError(null);
+    try {
+      let registeredSec: Security | undefined;
+      if (!cand.in_local_catalog) {
+        const res = await registerOnlineSecurity({
+          symbol: cand.symbol,
+          name: cand.name,
+          en_name: cand.en_name,
+          region: cand.region,
+          exchange: cand.exchange,
+          currency: cand.currency,
+          asset_type: cand.asset_type,
+        });
+        registeredSec = res.security;
+      }
+      const nextSec: Security = registeredSec ?? {
+        symbol: cand.symbol,
+        name: cand.name,
+        en_name: cand.en_name,
+        market: cand.market,
+        region: cand.region,
+        exchange: cand.exchange,
+        asset_type: cand.asset_type,
+        listing_status: 'listed',
+        currency: cand.currency,
+      };
+      setRemoteSecurities((prev) => {
+        const next = mergeRemoteItems(prev, [nextSec]);
+        onCatalogUpdated?.(next);
+        return next;
+      });
+      if (!cand.in_local_catalog) {
+        setServerRegionCounts((prev) =>
+          prev ? { ...prev, [cand.region]: (prev[cand.region] ?? 0) + 1 } : prev,
+        );
+      }
+      setSelectedRegion(cand.region);
+      setSelection((prev) =>
+        prev.selectedSymbols.includes(nextSec.symbol)
+          ? prev
+          : toggleManualSymbolSelection(prev, nextSec.symbol),
+      );
+      setCatalogNotice(
+        t('update.onlineRegisteredNotice', {
+          symbol: nextSec.symbol,
+          name: nextSec.name,
+        }),
+      );
+    } catch (err) {
+      setError(parseApiError(err, locale));
+    } finally {
+      setOnlineBusySymbol(null);
+    }
+  };
+
+  const regionCounts = useMemo(() => {
+    const counts: Record<ListingRegion, number> = {
+      CN: 0,
+      HK: 0,
+      TW: 0,
+      JP: 0,
+      KR: 0,
+      US: 0,
+    };
+    for (const sec of catalogList) {
+      counts[classifyListingRegion(sec.symbol, sec.market, sec.region)] += 1;
+    }
+    if (serverRegionCounts) {
+      for (const reg of ['CN', 'HK', 'TW', 'JP', 'KR', 'US'] as ListingRegion[]) {
+        counts[reg] = Math.max(counts[reg], serverRegionCounts[reg] ?? 0);
+      }
+    }
+    return counts;
+  }, [catalogList, serverRegionCounts]);
+
+  const regionCatalog = useMemo(
+    () =>
+      catalogList.filter(
+        (sec) => classifyListingRegion(sec.symbol, sec.market, sec.region) === selectedRegion,
+      ),
+    [catalogList, selectedRegion],
+  );
+
   const filteredCatalog = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    if (!q) return catalogList;
-    return catalogList.filter((sec) => {
+    if (!q) return regionCatalog;
+    return regionCatalog.filter((sec) => {
       return (
         sec.symbol.toLowerCase().includes(q) ||
         sec.name.toLowerCase().includes(q) ||
@@ -261,7 +537,7 @@ export const DataUpdateDialog: React.FC<DataUpdateDialogProps> = ({
         (sec.industry ?? '').toLowerCase().includes(q)
       );
     });
-  }, [catalogList, searchQuery]);
+  }, [regionCatalog, searchQuery]);
 
   const computedDates = useMemo(() => {
     if (dateMode === 'custom') {
@@ -283,17 +559,19 @@ export const DataUpdateDialog: React.FC<DataUpdateDialogProps> = ({
   // Live preflight estimation
   useEffect(() => {
     if (!isOpen) return;
-    if (scope === 'symbols' && selectedSymbols.length === 0) {
+    if ((scope === 'symbols' || scope === 'watchlist') && selectedSymbols.length === 0) {
       setPreflight(null);
       return;
     }
     let alive = true;
+    const reqScope = scope;
+    const reqPool = poolName;
     const timer = window.setTimeout(() => {
       setPreflightLoading(true);
       preflightAcquisition({
-        scope,
-        pool_name: scope === 'pool' ? poolName : undefined,
-        symbols: scope === 'symbols' ? selectedSymbols : [],
+        scope: reqScope,
+        pool_name: reqScope === 'pool' ? reqPool : undefined,
+        symbols: reqScope === 'symbols' ? selectedSymbols : [],
         timeframe: '1d',
         date_mode: dateMode,
         preset_range: dateMode === 'preset' ? presetRange : undefined,
@@ -301,7 +579,18 @@ export const DataUpdateDialog: React.FC<DataUpdateDialogProps> = ({
         end_date: dateMode === 'custom' ? computedDates.end : undefined,
       })
         .then((res) => {
-          if (alive) setPreflight(res);
+          if (!alive) return;
+          setPreflight(res);
+          if (
+            (reqScope === 'pool' || reqScope === 'watchlist') &&
+            res.resolved_symbols &&
+            res.resolved_symbols.length > 0
+          ) {
+            setSelection((prev) => {
+              if (prev.scope !== reqScope || prev.poolName !== reqPool) return prev;
+              return reconcilePoolPreflightSymbols(prev, res.resolved_symbols);
+            });
+          }
         })
         .catch(() => {
           if (alive) setPreflight(null);
@@ -321,58 +610,55 @@ export const DataUpdateDialog: React.FC<DataUpdateDialogProps> = ({
 
   const selectedSet = new Set(selectedSymbols.map((s) => s.toUpperCase()));
   const visibleSymbols = filteredCatalog.map((s) => s.symbol);
-  const allVisibleChecked =
-    allSecuritiesFlag ||
-    (visibleSymbols.length > 0 && visibleSymbols.every((sym) => selectedSet.has(sym)));
+  const isFullUnfilteredCatalog =
+    selectedRegion === 'CN' &&
+    searchQuery.trim().length === 0 &&
+    regionCatalog.length === catalogList.length;
+  const allVisibleChecked = isFullUnfilteredCatalog
+    ? allSecuritiesFlag ||
+      (catalogList.length > 0 && catalogList.every((s) => selectedSet.has(s.symbol)))
+    : visibleSymbols.length > 0 && visibleSymbols.every((sym) => selectedSet.has(sym));
 
-  const handleToggleAllRight = () => {
-    if (searchQuery.trim().length > 0) {
-      setScope('symbols');
-      setPoolName(undefined);
-      setAllSecuritiesFlag(false);
-      if (allVisibleChecked) {
-        const drop = new Set(visibleSymbols);
-        setSelectedSymbols((prev) => prev.filter((s) => !drop.has(s)));
-      } else {
-        setSelectedSymbols((prev) => Array.from(new Set([...prev, ...visibleSymbols])));
-      }
-      return;
-    }
-
-    if (allSecuritiesFlag) {
-      setAllSecuritiesFlag(false);
-      setScope('symbols');
-      setPoolName(undefined);
-      setSelectedSymbols([currentSymbol.toUpperCase()]);
-    } else {
-      setAllSecuritiesFlag(true);
-      setScope('all');
-      setPoolName(undefined);
-      setSelectedSymbols(catalogList.map((s) => s.symbol));
+  const resetCatalogScroll = () => {
+    setScrollTop(0);
+    if (listViewportRef.current) {
+      listViewportRef.current.scrollTop = 0;
     }
   };
 
-  const handleToggleSymbol = (sym: string) => {
-    const clean = sym.toUpperCase();
-    setScope('symbols');
-    setPoolName(undefined);
-    setAllSecuritiesFlag(false);
-    setSelectedSymbols((prev) =>
-      prev.includes(clean) ? prev.filter((item) => item !== clean) : [...prev, clean],
+  const handleToggleAllRight = () => {
+    setSelection((prev) =>
+      toggleAllSelection(prev, {
+        visibleSymbols,
+        catalogSymbols: catalogList.map((s) => s.symbol),
+        isFullUnfilteredCatalog,
+      }),
     );
   };
 
-  const handleSelectPool = (pid: AcquisitionPoolName) => {
-    setAllSecuritiesFlag(false);
-    if (pid === 'watchlist') {
-      const wlSyms = watchlist.map((w) => w.symbol.toUpperCase());
-      setScope('watchlist');
-      setPoolName('watchlist');
-      if (wlSyms.length > 0) setSelectedSymbols(wlSyms);
-    } else {
-      setScope('pool');
-      setPoolName(pid);
+  const handleToggleSymbol = (sym: string) => {
+    setSelection((prev) => toggleManualSymbolSelection(prev, sym));
+  };
+
+  const handleSelectPool = (pid: 'current' | AcquisitionPoolName) => {
+    const wlSyms = watchlist.map((w) => w.symbol.toUpperCase());
+    setSelection(applyPresetSelection(pid, currentSymbol, poolMembersMap, wlSyms));
+    if (pid === 'current') {
+      setSelectedRegion(classifyListingRegion(currentSymbol));
+    } else if (pid === 'hs300' || pid === 'zz500' || pid === 'cyb50' || pid === 'global_indices') {
+      setSelectedRegion('CN');
+    } else if (pid === 'hk_core') {
+      setSelectedRegion('HK');
+    } else if (pid === 'us_tech') {
+      setSelectedRegion('US');
+    } else if (pid === 'tw_core') {
+      setSelectedRegion('TW');
+    } else if (pid === 'jp_core') {
+      setSelectedRegion('JP');
+    } else if (pid === 'kr_core') {
+      setSelectedRegion('KR');
     }
+    resetCatalogScroll();
   };
 
   const handleSelectAllHistoryMode = () => {
@@ -385,8 +671,8 @@ export const DataUpdateDialog: React.FC<DataUpdateDialogProps> = ({
     if (scope === 'symbols' && selectedSymbols.length === 0) {
       setError({
         code: 'INVALID_REQUEST',
-        title: '未选择任何标的',
-        message: '请在右侧清单勾选至少 1 只证券代码，或点击顶部 ALL。',
+        title: t('update.noSymbolTitle'),
+        message: t('update.noSymbolMsg'),
         actionKind: 'none',
       });
       return;
@@ -412,7 +698,7 @@ export const DataUpdateDialog: React.FC<DataUpdateDialogProps> = ({
       onTaskCreated(res.task_id);
       onClose();
     } catch (err) {
-      const friendly = parseApiError(err);
+      const friendly = parseApiError(err, locale);
       setError(friendly);
     } finally {
       setSubmitting(false);
@@ -422,28 +708,65 @@ export const DataUpdateDialog: React.FC<DataUpdateDialogProps> = ({
   const effectiveCount =
     scope === 'all'
       ? preflight?.resolved_symbol_count ?? catalogList.length
-      : scope === 'pool' || scope === 'watchlist'
-        ? preflight?.resolved_symbol_count ?? selectedSymbols.length
-        : selectedSymbols.length;
+      : selectedSymbols.length;
+
+  const activeRegionLabel = t(`update.region.${selectedRegion}`);
 
   return (
-    <div className="scrim" onClick={onClose} role="dialog" aria-modal="true" aria-label="更新行情数据">
+    <div className="scrim" onClick={onClose} role="dialog" aria-modal="true" aria-label={t('update.dialogAria')}>
       <form className="dialog dialog--dual" onClick={(e) => e.stopPropagation()} onSubmit={handleSubmit}>
         <div className="dialog__head">
           <div className="flex items-center gap-2">
             <Download size={14} style={{ color: 'var(--accent)' }} />
             <div className="flex flex-col">
-              <span className="eyebrow">ACQUISITION · 双轨智能补齐引擎</span>
-              <h2 className="text-[0.88rem] font-semibold text-warm-900">同步与补齐本地行情数据库</h2>
+              <span className="eyebrow">{t('update.eyebrow')}</span>
+              <h2 className="text-[0.88rem] font-semibold text-warm-900">{t('update.title')}</h2>
             </div>
           </div>
-          <button type="button" className="icon-btn" onClick={onClose} aria-label="关闭">
-            <X size={14} />
-          </button>
+          <div className="flex items-center gap-2">
+            {onOpenMonitor && (
+              <button
+                type="button"
+                className="dialog-top-entry relative"
+                data-testid="dialog-open-monitor"
+                onClick={() => {
+                  onClose();
+                  onOpenMonitor();
+                }}
+                title={t('update.monitorTitle')}
+              >
+                <Activity size={12} style={activeTaskCount > 0 ? { color: 'var(--accent)' } : undefined} />
+                <span>{t('update.monitorBtn')}</span>
+                {activeTaskCount > 0 && (
+                  <span
+                    className="inline-block h-1.5 w-1.5 rounded-full"
+                    style={{ background: 'var(--accent)' }}
+                  />
+                )}
+              </button>
+            )}
+            {onOpenProviders && (
+              <button
+                type="button"
+                className="dialog-top-entry"
+                data-testid="dialog-open-providers"
+                onClick={() => {
+                  onClose();
+                  onOpenProviders();
+                }}
+                title={t('update.providersTitle')}
+              >
+                <SlidersHorizontal size={12} />
+                <span>{t('update.providersBtn')}</span>
+              </button>
+            )}
+            <button type="button" className="icon-btn" onClick={onClose} aria-label={t('update.closeAria')}>
+              <X size={14} />
+            </button>
+          </div>
         </div>
 
         <div className="dual-pane">
-          {/* 左栏：固定高度、无滚动条的时间与策略配置区 */}
           <div className="dual-pane__left">
             <button
               type="button"
@@ -453,7 +776,7 @@ export const DataUpdateDialog: React.FC<DataUpdateDialogProps> = ({
             >
               <span className="flex items-center gap-2">
                 <Sparkles size={13} style={{ color: 'var(--accent)' }} />
-                <span>ALL 全历史冷启动回填（自上市日起）</span>
+                <span>{t('update.allHistoryBtn')}</span>
               </span>
               <span className="chk-box" data-checked={dateMode === 'all_history'}>
                 {dateMode === 'all_history' && <Check size={11} strokeWidth={3} />}
@@ -461,7 +784,7 @@ export const DataUpdateDialog: React.FC<DataUpdateDialogProps> = ({
             </button>
 
             <div className="field">
-              <span className="eyebrow">回溯范围与增量策略</span>
+              <span className="eyebrow">{t('update.strategyLabel')}</span>
               <div className="grid grid-cols-3 gap-1.5">
                 <button
                   type="button"
@@ -473,9 +796,9 @@ export const DataUpdateDialog: React.FC<DataUpdateDialogProps> = ({
                   }}
                 >
                   <span className="flex items-center gap-1 font-medium">
-                    <CalendarClock size={11} /> 智能增量补齐
+                    <CalendarClock size={11} /> {t('update.smartIncTitle')}
                   </span>
-                  <span className="range-chip__hint">仅拉取缺口 · 已覆盖自动跳过</span>
+                  <span className="range-chip__hint">{t('update.smartIncHint')}</span>
                 </button>
                 {PRESET_OPTIONS.map((p) => (
                   <button
@@ -489,7 +812,7 @@ export const DataUpdateDialog: React.FC<DataUpdateDialogProps> = ({
                       setShowCustomDates(false);
                     }}
                   >
-                    <span className="font-medium">{p.label}</span>
+                    <span className="font-medium">{t(presetLabelKey(p.id))}</span>
                     <span className="range-chip__hint">{p.id.toUpperCase()}</span>
                   </button>
                 ))}
@@ -508,7 +831,7 @@ export const DataUpdateDialog: React.FC<DataUpdateDialogProps> = ({
               >
                 <span className="flex items-center gap-1">
                   {showCustomDates ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-                  高级自定义日期与源通道
+                  {t('update.customDatesToggle')}
                 </span>
                 <span className="num text-[0.62rem]">
                   {computedDates.start} → {computedDates.end}
@@ -518,7 +841,7 @@ export const DataUpdateDialog: React.FC<DataUpdateDialogProps> = ({
               {showCustomDates && (
                 <div className="mt-1.5 grid grid-cols-2 gap-1.5 rounded-[0.45rem] border border-warm-200 bg-warm-100 p-2">
                   <label className="field">
-                    <span className="text-[0.62rem] text-warm-500">起始日期</span>
+                    <span className="text-[0.62rem] text-warm-500">{t('update.startDate')}</span>
                     <input
                       type="date"
                       className="input num py-1 text-[0.68rem]"
@@ -530,7 +853,7 @@ export const DataUpdateDialog: React.FC<DataUpdateDialogProps> = ({
                     />
                   </label>
                   <label className="field">
-                    <span className="text-[0.62rem] text-warm-500">结束日期</span>
+                    <span className="text-[0.62rem] text-warm-500">{t('update.endDate')}</span>
                     <input
                       type="date"
                       className="input num py-1 text-[0.68rem]"
@@ -542,15 +865,16 @@ export const DataUpdateDialog: React.FC<DataUpdateDialogProps> = ({
                     />
                   </label>
                   <label className="field">
-                    <span className="text-[0.62rem] text-warm-500">优先源通道</span>
+                    <span className="text-[0.62rem] text-warm-500">{t('update.prefProvider')}</span>
                     <select
                       className="select py-1 text-[0.68rem]"
                       value={provider}
-                      onChange={(e) => setProvider(e.target.value as 'auto' | 'akshare' | 'baostock')}
+                      onChange={(e) => setProvider(e.target.value as 'auto' | 'akshare' | 'baostock' | 'yahoo')}
                     >
-                      <option value="auto">智能双源路由</option>
-                      <option value="akshare">AKShare 主通道</option>
-                      <option value="baostock">BaoStock 历史通道</option>
+                      <option value="auto">{t('update.providerAuto')}</option>
+                      <option value="akshare">{t('update.providerAkshare')}</option>
+                      <option value="baostock">{t('update.providerBaostock')}</option>
+                      <option value="yahoo">{t('update.providerYahoo')}</option>
                     </select>
                   </label>
                   <label className="flex items-end gap-1.5 pb-1 text-[0.66rem] text-warm-600 cursor-pointer">
@@ -560,73 +884,86 @@ export const DataUpdateDialog: React.FC<DataUpdateDialogProps> = ({
                       checked={force}
                       onChange={(e) => setForce(e.target.checked)}
                     />
-                    强制覆写已有 Parquet
+                    {t('update.forceOverwrite')}
                   </label>
                 </div>
               )}
             </div>
 
             <div className="field">
-              <span className="eyebrow">常用标的池一键选中</span>
+              <span className="eyebrow">{t('update.poolSection')}</span>
               <div className="flex flex-wrap gap-1.5">
                 <button
                   type="button"
                   className="pool-chip"
-                  data-active={scope === 'symbols' && selectedSymbols.length === 1 && selectedSymbols[0] === currentSymbol.toUpperCase()}
-                  onClick={() => {
-                    setScope('symbols');
-                    setPoolName(undefined);
-                    setAllSecuritiesFlag(false);
-                    setSelectedSymbols([currentSymbol.toUpperCase()]);
-                  }}
+                  data-testid="pool-chip-current"
+                  data-active={
+                    scope === 'symbols' &&
+                    selectedSymbols.length === 1 &&
+                    selectedSymbols[0] === currentSymbol.toUpperCase()
+                  }
+                  onClick={() => handleSelectPool('current')}
                 >
-                  当前 · {currentSymbol}
+                  {t('update.poolCurrent', { symbol: currentSymbol })}
                 </button>
                 {POOL_OPTIONS.map((pool) => (
                   <button
                     type="button"
-                    key={pool.id}
+                    key={pool}
                     className="pool-chip"
-                    data-active={(scope === 'pool' && poolName === pool.id) || (scope === 'watchlist' && pool.id === 'watchlist')}
-                    onClick={() => handleSelectPool(pool.id)}
+                    data-testid={`pool-chip-${pool}`}
+                    data-active={
+                      (scope === 'pool' && poolName === pool) ||
+                      (scope === 'watchlist' && pool === 'watchlist')
+                    }
+                    onClick={() => handleSelectPool(pool)}
                   >
                     <Layers size={10} />
-                    {pool.label}
+                    {t(poolLabelKey(pool))}
                   </button>
                 ))}
               </div>
             </div>
 
-            {/* 预检摘要卡片 */}
             <div className="rounded-[0.52rem] border border-warm-200 bg-warm-100 px-2.5 py-2 text-[0.68rem]">
               <div className="flex items-center justify-between">
-                <span className="eyebrow">PREFLIGHT · 实时预检估计</span>
+                <span className="eyebrow">{t('update.preflightEyebrow')}</span>
                 {preflightLoading && <RefreshCw size={10} className="spin text-warm-400" />}
               </div>
+              <SmartProgressBar
+                active={showPreflightSlowProgress}
+                variant="inline"
+                className="mt-1.5"
+                label={t('update.preflightProgress')}
+                testId="preflight-slow-progress"
+              />
               <div className="mt-1 grid grid-cols-3 gap-2 num">
                 <div>
-                  <div className="text-[0.6rem] text-warm-400">待更新 / 已齐</div>
+                  <div className="text-[0.6rem] text-warm-400">{t('update.preflightNeedUpToDate')}</div>
                   <div className="font-semibold text-warm-900">
                     {preflight ? `${preflight.symbols_needing_update} / ${preflight.already_up_to_date_count}` : `${effectiveCount} / 0`}
                   </div>
                 </div>
                 <div>
-                  <div className="text-[0.6rem] text-warm-400">执行轨道</div>
+                  <div className="text-[0.6rem] text-warm-400">{t('update.preflightLaneLabel')}</div>
                   <div className="font-semibold" style={{ color: 'var(--accent)' }}>
-                    {laneLabel(preflight?.recommended_lane)}
+                    {preflight?.recommended_lane === 'fast_snapshot'
+                      ? t('update.laneFast')
+                      : preflight?.recommended_lane === 'slow_history_lane'
+                        ? t('update.laneSlow')
+                        : t('update.laneStandard')}
                   </div>
                 </div>
                 <div>
-                  <div className="text-[0.6rem] text-warm-400">预估耗时</div>
+                  <div className="text-[0.6rem] text-warm-400">{t('update.preflightEtaLabel')}</div>
                   <div className="font-semibold text-warm-900">
-                    {preflight ? `~${preflight.estimated_minutes} min` : '估算中'}
+                    {preflight ? `~${preflight.estimated_minutes} min` : t('update.preflightEstimating')}
                   </div>
                 </div>
               </div>
             </div>
           </div>
 
-          {/* 右栏：可搜索、60fps 虚拟滚动的多选全市场股票清单 */}
           <div className="dual-pane__right">
             <div className="flex items-center gap-1.5">
               <button
@@ -641,12 +978,19 @@ export const DataUpdateDialog: React.FC<DataUpdateDialogProps> = ({
                   </span>
                   <span>
                     {searchQuery.trim()
-                      ? `ALL 全选当前过滤 (${filteredCatalog.length})`
-                      : `ALL 全市场目录 (${catalogList.length})`}
+                      ? t('update.allFiltered', { count: filteredCatalog.length })
+                      : selectedRegion !== 'CN' || regionCatalog.length !== catalogList.length
+                        ? t('update.allRegionCatalog', {
+                            region: activeRegionLabel,
+                            count: regionCatalog.length,
+                          })
+                        : t('update.allCatalog', { count: catalogList.length })}
                   </span>
                 </span>
-                <span className="num text-[0.66rem] text-warm-500">
-                  {scope === 'all' ? `ALL (${effectiveCount})` : `已选 ${selectedSymbols.length}`}
+                <span className="num text-[0.66rem] text-warm-500" data-testid="right-selected-count">
+                  {scope === 'all'
+                    ? t('update.selectedAllCount', { count: effectiveCount })
+                    : t('update.selectedCount', { count: selectedSymbols.length })}
                 </span>
               </button>
               <button
@@ -654,11 +998,40 @@ export const DataUpdateDialog: React.FC<DataUpdateDialogProps> = ({
                 className="btn btn--ghost h-[2.15rem] shrink-0 px-2.5 text-[0.68rem]"
                 disabled={catalogSyncing}
                 onClick={() => void handleRefreshCatalog()}
-                title="从 AKShare / BaoStock 轻量接口实时同步最新全市场名录"
+                title={t('update.refreshCatalogTitle')}
               >
                 <RefreshCw size={11} className={catalogSyncing ? 'spin' : undefined} />
-                <span>{catalogSyncing ? '同步中…' : '刷新名录'}</span>
+                <span>{catalogSyncing ? t('update.refreshingCatalogBtn') : t('update.refreshCatalogBtn')}</span>
               </button>
+            </div>
+
+            <div
+              className="region-bar"
+              role="group"
+              aria-label={t('update.regionGroupLabel')}
+              data-testid="region-filter-bar"
+            >
+              {LISTING_REGIONS.map((reg) => {
+                const active = selectedRegion === reg.id;
+                return (
+                  <button
+                    key={reg.id}
+                    type="button"
+                    className="region-chip"
+                    data-active={active}
+                    data-region={reg.id}
+                    data-testid={`region-btn-${reg.id}`}
+                    onClick={() => {
+                      setSelectedRegion(reg.id);
+                      resetCatalogScroll();
+                    }}
+                    title={reg.exchangeTag}
+                  >
+                    <span>{t(`update.region.${reg.id}`)}</span>
+                    <span className="region-chip__count">{regionCounts[reg.id]}</span>
+                  </button>
+                );
+              })}
             </div>
 
             {catalogNotice && (
@@ -666,6 +1039,12 @@ export const DataUpdateDialog: React.FC<DataUpdateDialogProps> = ({
                 {catalogNotice}
               </div>
             )}
+            <SmartProgressBar
+              active={showCatalogSlowProgress}
+              variant="inline"
+              label={t('update.catalogSyncProgress')}
+              testId="catalog-sync-slow-progress"
+            />
 
             <div className="relative">
               <Search
@@ -676,7 +1055,7 @@ export const DataUpdateDialog: React.FC<DataUpdateDialogProps> = ({
                 ref={searchInputRef}
                 type="text"
                 className="input pl-7 text-[0.72rem]"
-                placeholder="搜索代码 / 中文名 / 英文名 / 拼音首字母 / 行业…"
+                placeholder={t('update.searchPlaceholder')}
                 value={searchQuery}
                 onChange={(e) => {
                   setSearchQuery(e.target.value);
@@ -695,9 +1074,9 @@ export const DataUpdateDialog: React.FC<DataUpdateDialogProps> = ({
               aria-multiselectable="true"
               onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
             >
-              {filteredCatalog.length === 0 ? (
-                <div className="grid h-full place-items-center px-3 text-center text-[0.7rem] text-warm-400">
-                  未匹配到本地证券条目，可尝试输入代码、简称或拼音首字母（如 gzmt / 600519）
+              {filteredCatalog.length === 0 && !onlineResults ? (
+                <div className="grid h-full place-items-center px-4 text-center text-[0.72rem] text-warm-500">
+                  {t('update.emptyCatalogMatch')}
                 </div>
               ) : (() => {
                 const overscan = 8;
@@ -731,27 +1110,28 @@ export const DataUpdateDialog: React.FC<DataUpdateDialogProps> = ({
                             key={sec.symbol}
                             className="catalog-row"
                             style={{ height: rowHeightPx }}
+                            data-symbol={sec.symbol}
                             data-selected={checked}
                             onClick={() => handleToggleSymbol(sec.symbol)}
                           >
                             <span className="chk-box" data-checked={checked}>
                               {checked && <Check size={11} strokeWidth={3} />}
                             </span>
-                            <span className="num w-[4.8rem] shrink-0 text-[0.7rem] font-semibold text-warm-900">
+                            <span className="num w-[5.5rem] shrink-0 text-[0.72rem] font-semibold text-warm-900">
                               {sec.symbol}
                             </span>
-                            <span className="min-w-0 flex-1 truncate text-[0.72rem] text-warm-800">
+                            <span className="min-w-0 flex-1 truncate text-[0.74rem] text-warm-800">
                               {displayName}
                               {sec.en_name &&
                               sec.en_name !== bare &&
                               sec.en_name !== displayName ? (
-                                <span className="ml-1.5 text-[0.62rem] text-warm-400">
+                                <span className="ml-2 text-[0.65rem] text-warm-400">
                                   {sec.en_name}
                                 </span>
                               ) : null}
                             </span>
-                            <span className="shrink-0 text-[0.6rem] text-warm-400">
-                              {sec.market}
+                            <span className="shrink-0 text-[0.64rem] text-warm-400">
+                              {activeRegionLabel} · {sec.market}
                               {sec.industry ? ` · ${sec.industry}` : ''}
                             </span>
                           </button>
@@ -762,6 +1142,52 @@ export const DataUpdateDialog: React.FC<DataUpdateDialogProps> = ({
                 );
               })()}
             </div>
+
+            {searchQuery.trim().length >= 2 && (
+              <div className="rounded-[0.45rem] border border-warm-200 bg-warm-100 px-2.5 py-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    className="text-left text-[0.68rem] font-medium"
+                    style={{ color: 'var(--accent)' }}
+                    disabled={onlineLoading}
+                    data-testid="dialog-online-resolve-btn"
+                    onClick={() => void handleResolveOnline()}
+                  >
+                    {onlineLoading
+                      ? t('update.onlineResolving')
+                      : t('update.onlineResolveBtn', { query: searchQuery.trim() })}
+                  </button>
+                </div>
+                {onlineResults && onlineResults.length === 0 && (
+                  <div className="mt-1 text-[0.63rem] text-warm-400">
+                    {t('update.onlineResolveEmpty')}
+                  </div>
+                )}
+                {onlineResults && onlineResults.length > 0 && (
+                  <div className="mt-1.5 flex max-h-[7.2rem] flex-col gap-1 overflow-y-auto">
+                    {onlineResults.map((cand) => (
+                      <button
+                        type="button"
+                        key={`dlg-online-${cand.symbol}`}
+                        className="flex items-center justify-between rounded-[0.35rem] border border-warm-200 px-2 py-1 text-left text-[0.66rem] hover:bg-warm-200"
+                        disabled={onlineBusySymbol === cand.symbol}
+                        onClick={() => void handleRegisterAndSelectOnline(cand)}
+                      >
+                        <span className="truncate font-medium text-warm-900">
+                          <span className="num mr-1.5">{cand.symbol}</span>
+                          {cand.name}
+                        </span>
+                        <span className="ml-2 shrink-0 num text-[0.61rem]" style={{ color: 'var(--accent)' }}>
+                          {cand.region}/{cand.currency} ·{' '}
+                          {cand.in_local_catalog ? t('top.searchOnlineInCatalog') : t('update.onlineAddBtn')}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
 
             {error && (
               <div className="note note--danger">
@@ -778,7 +1204,7 @@ export const DataUpdateDialog: React.FC<DataUpdateDialogProps> = ({
                         onOpenProviders();
                       }}
                     >
-                      打开数据源通道配置 →
+                      {t('update.openProvidersArrow')}
                     </button>
                   )}
                 </div>
@@ -788,29 +1214,33 @@ export const DataUpdateDialog: React.FC<DataUpdateDialogProps> = ({
         </div>
 
         <div className="dialog__foot">
-          <span className="mr-auto text-[0.68rem] text-warm-500">
-            目标：<strong className="num text-warm-900">{effectiveCount} 只</strong> · 模式{' '}
+          <span className="mr-auto text-[0.68rem] text-warm-500" data-testid="dialog-footer-summary">
+            {t('update.footerTarget')}{' '}
+            <strong className="num text-warm-900" data-testid="footer-target-count">
+              {t('update.footerUnitCount', { count: effectiveCount })}
+            </strong>{' '}
+            · {t('update.footerMode')}{' '}
             <strong className="text-warm-900">
               {dateMode === 'all_history'
-                ? 'ALL 全历史'
+                ? t('update.modeAllHistory')
                 : dateMode === 'smart_incremental'
-                  ? '智能增量'
+                  ? t('update.modeSmartInc')
                   : dateMode === 'preset'
                     ? presetRange.toUpperCase()
-                    : '自定义区间'}
+                    : t('update.modeCustom')}
             </strong>
           </span>
           <button type="button" className="btn btn--ghost" onClick={onClose}>
-            取消
+            {t('update.cancelBtn')}
           </button>
           <button type="submit" className="btn btn--primary" disabled={submitting}>
             {submitting ? (
               <>
-                <RefreshCw size={12} className="spin" /> 创建任务中…
+                <RefreshCw size={12} className="spin" /> {t('update.submitCreating')}
               </>
             ) : (
               <>
-                <Download size={12} /> 开始异步采集
+                <Download size={12} /> {t('update.submitStart')}
               </>
             )}
           </button>

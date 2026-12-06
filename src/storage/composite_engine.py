@@ -33,7 +33,9 @@ from core.exceptions import StorageError
 from core.interfaces.storage import BaseStorageEngine, MarketDatasetReader
 from core.security import validate_symbol
 from storage.duckdb_engine import DuckDBEngine
+from storage.intraday_store import IntradayHotStore
 from storage.parquet_manager import BAR_SCHEMA, CompactionReport, ParquetStorageManager
+from storage.read_cache import CACHE_PREFIX_OVERVIEW, CACHE_PREFIX_STORAGE, ShortTTLCache
 from storage.sqlite_meta import SQLiteMetadataManager
 from storage.write_queue import SequentialWriteQueue
 
@@ -101,6 +103,8 @@ class CompositeStorageEngine(BaseStorageEngine, MarketDatasetReader):
             quarantine_dir=self.quarantine_dir,
             parquet_dir=self.parquet_dir,
             hot_retention_days=settings.storage_hot_retention_days,
+            intraday_retention_days=settings.storage_intraday_retention_days,
+            intraday_on_demand_only=settings.storage_intraday_on_demand_only,
             cold_bucket_count=settings.storage_cold_bucket_count,
             compression=settings.storage_compaction_compression,
         )
@@ -109,10 +113,20 @@ class CompositeStorageEngine(BaseStorageEngine, MarketDatasetReader):
             cache_mb=settings.storage_sqlite_cache_mb,
         )
         self.duckdb = DuckDBEngine(production_dir=self.production_dir)
+        self.intraday_store = IntradayHotStore(
+            intraday_dir=self.parquet.intraday_dir,
+            retention_days=settings.storage_intraday_retention_days,
+            retention_1m_days=settings.storage_intraday_1m_retention_days,
+            max_symbols=settings.storage_intraday_max_symbols,
+            max_total_mb=settings.storage_intraday_max_total_mb,
+            on_demand_only=settings.storage_intraday_on_demand_only,
+            compression=settings.storage_compaction_compression,
+        )
         self._post_write_callbacks: list[Callable[[str, Timeframe], None]] = []
         self.write_queue = SequentialWriteQueue(
             parquet=self.parquet,
             sqlite=self.sqlite,
+            intraday=self.intraday_store,
             max_size=settings.storage_write_queue_max_size,
             batch_commit_size=settings.storage_batch_commit_size,
             batch_flush_seconds=settings.storage_batch_flush_seconds,
@@ -122,7 +136,14 @@ class CompositeStorageEngine(BaseStorageEngine, MarketDatasetReader):
         self._last_compacted_at: str | None = None
         self._compact_lock = asyncio.Lock()
 
+    @property
+    def read_cache(self) -> ShortTTLCache:
+        """Return shared thread-safe 30s short TTL metadata read cache."""
+        return self.sqlite.read_cache
+
     def _notify_post_write(self, symbol: str, timeframe: Timeframe) -> None:
+        self.sqlite.read_cache.invalidate_prefix(CACHE_PREFIX_OVERVIEW)
+        self.sqlite.read_cache.invalidate_prefix(CACHE_PREFIX_STORAGE)
         for cb in self._post_write_callbacks:
             try:
                 cb(symbol, timeframe)
@@ -221,6 +242,15 @@ class CompositeStorageEngine(BaseStorageEngine, MarketDatasetReader):
                     f"got {b.symbol} vs {symbol} and {b.timeframe} vs {timeframe}"
                 )
 
+        if timeframe.is_intraday():
+            written = await self.write_queue.enqueue_async(
+                bars,
+                overwrite_existing=overwrite_existing,
+                immediate=True,
+            )
+            self._warn_if_quota_exceeded()
+            return written
+
         if self.effective_io_profile == "hdd":
             written = await self.write_queue.enqueue_async(
                 bars,
@@ -295,6 +325,14 @@ class CompositeStorageEngine(BaseStorageEngine, MarketDatasetReader):
     ) -> pl.DataFrame:
         """Read raw bars transparently merged across Cold + Hot + Legacy tiers."""
         clean_symbol = validate_symbol(symbol)
+        if timeframe.is_intraday():
+            return await asyncio.to_thread(
+                self.intraday_store.read_bars,
+                clean_symbol,
+                timeframe,
+                start,
+                end,
+            )
         return self.parquet.read_bars(
             symbol=clean_symbol,
             timeframe=timeframe,
@@ -432,7 +470,29 @@ class CompositeStorageEngine(BaseStorageEngine, MarketDatasetReader):
                 await self.sqlite.reconcile_with_disk(self.parquet)
             await self.sqlite.checkpoint_wal("PASSIVE")
             self._last_compacted_at = datetime.now(UTC).isoformat()
+            self.sqlite.read_cache.invalidate_prefix(CACHE_PREFIX_OVERVIEW)
+            self.sqlite.read_cache.invalidate_prefix(CACHE_PREFIX_STORAGE)
             return report
+
+    def get_intraday_storage_summary(self) -> dict[str, Any]:
+        """Return rolling intraday hot-zone storage metrics."""
+        return self.intraday_store.get_stats()
+
+    async def prune_expired_intraday(
+        self,
+        *,
+        reference_day: date | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Prune expired intraday Parquet partitions outside retention/LRU quotas."""
+        report = await asyncio.to_thread(
+            self.intraday_store.prune_expired,
+            reference_day=reference_day,
+            dry_run=dry_run,
+        )
+        if (report["deleted_files"] > 0 or report["trimmed_files"] > 0) and not dry_run:
+            self.sqlite.read_cache.invalidate_prefix(CACHE_PREFIX_STORAGE)
+        return report
 
     async def get_storage_stats(self) -> dict[str, Any]:
         """Return tiered storage file counts, disk usage (MB), quota metrics, and queue state."""
@@ -455,6 +515,7 @@ class CompositeStorageEngine(BaseStorageEngine, MarketDatasetReader):
                 "queue_depth": self.write_queue.pending_count,
                 "write_queue_running": self.write_queue.is_running,
                 "last_compacted_at": self._last_compacted_at,
+                "intraday": self.intraday_store.get_stats(),
             }
         )
         return stats

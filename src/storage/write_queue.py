@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from core.entities import DataRevisionRecord, MarketBar, Timeframe
+from storage.intraday_store import IntradayHotStore
 from storage.parquet_manager import ParquetStorageManager
 from storage.sqlite_meta import SQLiteMetadataManager
 
@@ -49,6 +50,7 @@ class SequentialWriteQueue:
         parquet: ParquetStorageManager,
         sqlite: SQLiteMetadataManager,
         *,
+        intraday: IntradayHotStore | None = None,
         max_size: int = 512,
         batch_commit_size: int = 50,
         batch_flush_seconds: float = 2.0,
@@ -56,6 +58,7 @@ class SequentialWriteQueue:
     ) -> None:
         self.parquet = parquet
         self.sqlite = sqlite
+        self.intraday = intraday or IntradayHotStore(intraday_dir=parquet.intraday_dir)
         self.max_size = max(1, int(max_size))
         self.batch_commit_size = max(1, int(batch_commit_size))
         self.batch_flush_seconds = max(0.05, float(batch_flush_seconds))
@@ -249,15 +252,38 @@ class SequentialWriteQueue:
                     break
 
     def _flush_batch(self, batch: list[_WriteRequest]) -> None:
-        """Write accumulated symbol batches into Hot Parquet + 1 SQLite batch transaction."""
+        """Write accumulated daily + intraday batches sequentially on one consumer thread."""
+        intraday_reqs = [
+            req for req in batch if req.bars and req.bars[0].timeframe.is_intraday()
+        ]
+        daily_batch = [
+            req for req in batch if not (req.bars and req.bars[0].timeframe.is_intraday())
+        ]
+
+        notified_pairs: list[tuple[str, Timeframe]] = []
+        pending_resolutions: list[tuple[_WriteRequest, int]] = []
+
+        for req in intraday_reqs:
+            if not req.bars:
+                continue
+            try:
+                written = self.intraday.write_bars(
+                    req.bars, overwrite_existing=req.overwrite_existing
+                )
+                sym = req.bars[0].symbol.upper().strip()
+                tf = req.bars[0].timeframe
+                notified_pairs.append((sym, tf))
+                pending_resolutions.append((req, written))
+            except Exception as exc:
+                if req.future is not None and not req.future.done():
+                    req.future.set_exception(exc)
+
         overwrite_groups: dict[bool, list[_WriteRequest]] = {False: [], True: []}
-        for req in batch:
+        for req in daily_batch:
             overwrite_groups[req.overwrite_existing].append(req)
 
         coverage_entries: list[dict[str, Any]] = []
         revisions: list[DataRevisionRecord] = []
-        notified_pairs: list[tuple[str, Timeframe]] = []
-        pending_resolutions: list[tuple[_WriteRequest, int]] = []
 
         for overwrite_flag, reqs in overwrite_groups.items():
             if not reqs:

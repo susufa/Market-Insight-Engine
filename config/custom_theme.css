@@ -4,35 +4,39 @@
    使用说明：
    1. 本文件由后端同源路由 `GET /ui/custom-theme.css` 动态下发（Cache-Control: no-cache），
       位于前端主样式表之后加载，完全符合 CSP `style-src 'self'` 安全策略。
-   2. 默认全部注释，保持原版 Mossbeam Dark / Warm Light 视觉 100% 不变。
+   2. 默认全部注释，保持原版 `0.5.1` 高对比纯哑光双主题视觉 100% 不变。
    3. 用任意文本编辑器（如记事本）取消下方对应变量注释并保存后，
       刷新页面或重启 `MIE_Launcher.exe` 即可即时生效——无需安装 Node.js 或重编 exe。
    ========================================================================== */
 
 /*
 :root[data-theme="dark"] {
-  --paper: #0A0C09;          /* 全局画布底色 */
-  --surface: #121511;        /* 主 Bento 卡片背景色 */
-  --surface-sunk: #0D100C;   /* 沉降内嵌面板 / 表格区背景 */
-  --line: #1F241D;           /* 细分割线 / 边框颜色 */
-  --accent: #C8F135;         /* 品牌高亮强调色 (Moss-Lime) */
+  --paper: #000000;          /* 全局纯黑画布底色 */
+  --surface: #0A0A0A;        /* 主 Bento 卡片背景色 */
+  --surface-sunk: #050505;   /* 沉降内嵌面板 / 表格区背景 */
+  --surface-elevated: #141414; /* 悬停与浮层卡片背景 */
+  --line: #222222;           /* 清晰 1px 细分割线 / 边框颜色 */
+  --line-strong: #363636;    /* 强调边框颜色 */
+  --accent: #C8F135;         /* 品牌高亮强调色 (荧光绿) */
   --accent-hover: #D7F956;   /* 按钮悬停高亮色 */
-  --ink: #F2F4EF;            /* 主文字前景颜色 */
-  --up: #F25C54;             /* A股默认涨色（红） */
-  --down: #34D399;           /* A股默认跌色（绿） */
+  --ink: #FFFFFF;            /* 高对比纯白主文字 */
+  --up: #FF5252;             /* A股默认涨色（红） */
+  --down: #2EE59D;           /* A股默认跌色（绿） */
   --radius: 1rem;            /* 卡片统一圆角大小 */
 }
 
 :root[data-theme="light"] {
-  --paper: #FAF9F5;
-  --surface: #F5F3EC;
-  --surface-sunk: #EAE6DF;
-  --line: #D6D1C6;
-  --accent: #4D7C0F;
-  --accent-hover: #3F6212;
-  --ink: #121110;
-  --up: #DC2626;
-  --down: #16A34A;
+  --paper: #F7F5F0;          /* 自然道林纸白画布 */
+  --surface: #FCFBF8;
+  --surface-sunk: #EEEAE2;
+  --surface-elevated: #F3EFE7;
+  --line: #DDD7CC;
+  --line-strong: #C7BFB0;
+  --accent: #E86A24;         /* 爱马仕橙强调色 */
+  --accent-hover: #D45B18;
+  --ink: #000000;            /* 高对比纯黑主文字 */
+  --up: #C93B3B;
+  --down: #1B8A4B;
   --radius: 1rem;
 }
 */

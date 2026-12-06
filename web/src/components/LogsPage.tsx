@@ -16,6 +16,7 @@ import {
 import { exportSystemLogs, fetchSystemLogs, subscribeSystemLogs } from '../api';
 import { parseApiError } from '../lib/errorMessages';
 import type { SystemLogEntry, SystemLogLevel, SystemLogModule } from '../types';
+import { useI18n } from '../i18n/I18nContext';
 
 interface LogsPageProps {
   onBackToMarket: () => void;
@@ -33,20 +34,17 @@ const LEVEL_OPTIONS: Array<{ id: LevelFilter; label: string }> = [
   { id: 'ERROR', label: 'ERROR' },
 ];
 
-const MODULE_OPTIONS: Array<{ id: ModuleFilter; label: string }> = [
-  { id: 'all', label: '全部模块' },
-  { id: 'acquisition', label: '采集' },
-  { id: 'storage', label: '存储' },
-  { id: 'api', label: '接口' },
-  { id: 'system', label: '系统' },
-];
+const MODULE_OPTION_IDS: ModuleFilter[] = ['all', 'acquisition', 'storage', 'api', 'system'];
 
-const MODULE_LABELS: Record<SystemLogModule, string> = {
-  acquisition: '采集',
-  storage: '存储',
-  api: '接口',
-  system: '系统',
-};
+function moduleLabelKey(
+  id: ModuleFilter,
+): 'logs.modAll' | 'logs.modAcq' | 'logs.modStorage' | 'logs.modApi' | 'logs.modSystem' {
+  if (id === 'acquisition') return 'logs.modAcq';
+  if (id === 'storage') return 'logs.modStorage';
+  if (id === 'api') return 'logs.modApi';
+  if (id === 'system') return 'logs.modSystem';
+  return 'logs.modAll';
+}
 
 function fmtLogClock(iso: string): string {
   try {
@@ -81,6 +79,7 @@ function renderHighlighted(text: string, needle: string): React.ReactNode {
 export const LogsPage: React.FC<LogsPageProps> = ({
   onBackToMarket,
 }) => {
+  const { locale, t } = useI18n();
   const [entries, setEntries] = useState<SystemLogEntry[]>([]);
   const [counts, setCounts] = useState<Record<string, number>>({
     ALL: 0,
@@ -195,7 +194,7 @@ export const LogsPage: React.FC<LogsPageProps> = ({
   const handleClearView = () => {
     const maxId = entries.reduce((acc, cur) => Math.max(acc, cur.id), clearedAfterId);
     setClearedAfterId(maxId);
-    setNotice('已清空当前视图显示（后端环形缓冲与磁盘日志完整保留）');
+    setNotice(t('logs.clearNotice'));
   };
 
   const handleCopyAll = async () => {
@@ -206,11 +205,11 @@ export const LogsPage: React.FC<LogsPageProps> = ({
       )
       .join('\n');
     try {
-      await navigator.clipboard.writeText(text || '（当前筛选条件暂无日志）');
+      await navigator.clipboard.writeText(text || t('logs.copyEmpty'));
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1800);
     } catch {
-      setNotice('浏览器剪贴板写入受限，请改用「导出诊断包」');
+      setNotice(t('logs.copyFail'));
     }
   };
 
@@ -232,10 +231,10 @@ export const LogsPage: React.FC<LogsPageProps> = ({
       a.click();
       a.remove();
       URL.revokeObjectURL(url);
-      setNotice(`已导出脱敏诊断包：${filename}`);
+      setNotice(t('logs.exportOk', { filename }));
     } catch (err) {
-      const friendly = parseApiError(err);
-      setNotice(`导出失败：${friendly.message}`);
+      const friendly = parseApiError(err, locale);
+      setNotice(t('logs.exportFail', { message: friendly.message }));
     } finally {
       setExporting(false);
     }
@@ -246,7 +245,7 @@ export const LogsPage: React.FC<LogsPageProps> = ({
     if (typeof bridgeFn === 'function') {
       try {
         await bridgeFn();
-        setNotice('已通过桌面宿主打开本地日志目录（logs/）');
+        setNotice(t('logs.openDirDesktopOk'));
         return;
       } catch {
         /* fallback cleanly to browser copy prompt */
@@ -254,34 +253,34 @@ export const LogsPage: React.FC<LogsPageProps> = ({
     }
     try {
       await navigator.clipboard.writeText('logs/');
-      setNotice('当前处于浏览器模式：本地日志按天落盘于 logs/mie_YYYYMMDD.log（已复制相对路径 logs/）');
+      setNotice(t('logs.openDirBrowserOk'));
     } catch {
-      setNotice('当前处于浏览器模式：本地日志按天落盘于相对路径 logs/mie_YYYYMMDD.log');
+      setNotice(t('logs.openDirBrowserNoClip'));
     }
   };
 
   const levelBadgeClass = (lvl: SystemLogLevel) => `logs-lvl logs-lvl--${lvl}`;
 
   return (
-    <section className="logs-page" aria-label="实时脱敏运行日志">
+    <section className="logs-page" aria-label={t('logs.aria')}>
       <div className="logs-toolbar">
         <div className="flex flex-wrap items-center gap-2.5">
           <button
             type="button"
             className="moss-pill"
             onClick={onBackToMarket}
-            title="返回行情与量化主界面"
+            title={t('logs.backTitle')}
           >
             <ArrowLeft size={11} />
-            <span>返回行情总览</span>
+            <span>{t('logs.backBtn')}</span>
           </button>
 
           <div className="flex items-center gap-2">
             <ScrollText size={15} style={{ color: 'var(--accent)' }} />
             <div className="flex flex-col">
-              <span className="eyebrow">RUNTIME LOGS · 全栈实时脱敏日志</span>
+              <span className="eyebrow">{t('logs.eyebrow')}</span>
               <span className="text-[0.8rem] font-semibold text-[var(--ink)]">
-                系统运行日志中心
+                {t('logs.title')}
               </span>
             </div>
           </div>
@@ -299,12 +298,12 @@ export const LogsPage: React.FC<LogsPageProps> = ({
             />
             <span>
               {streamStatus === 'live'
-                ? 'SSE 实时连接'
+                ? t('logs.sseLive')
                 : streamStatus === 'reconnecting'
-                  ? '断线重连中…'
+                  ? t('logs.sseReconnecting')
                   : streamStatus === 'error'
-                    ? '流连接异常'
-                    : '连接中…'}
+                    ? t('logs.sseError')
+                    : t('logs.sseConnecting')}
             </span>
           </span>
         </div>
@@ -317,24 +316,24 @@ export const LogsPage: React.FC<LogsPageProps> = ({
             onClick={() => (autoScroll ? setAutoScroll(false) : jumpToBottom())}
           >
             {autoScroll ? <PauseCircle size={11} /> : <PlayCircle size={11} />}
-            <span>{autoScroll ? '自动滚屏: 开' : '自动滚屏: 暂停'}</span>
+            <span>{autoScroll ? t('logs.autoScrollOn') : t('logs.autoScrollOff')}</span>
           </button>
 
           {!autoScroll && (
             <button type="button" className="moss-pill" onClick={jumpToBottom}>
               <ArrowDownToLine size={11} />
-              <span>回到底部</span>
+              <span>{t('logs.jumpBottom')}</span>
             </button>
           )}
 
           <button type="button" className="moss-pill" onClick={handleClearView}>
             <Trash2 size={11} />
-            <span>清空当前视图</span>
+            <span>{t('logs.clearView')}</span>
           </button>
 
           <button type="button" className="moss-pill" onClick={() => void handleCopyAll()}>
             {copied ? <Check size={11} /> : <Copy size={11} />}
-            <span>{copied ? '已复制' : '一键复制'}</span>
+            <span>{copied ? t('logs.copied') : t('logs.copyAll')}</span>
           </button>
 
           <button
@@ -344,18 +343,18 @@ export const LogsPage: React.FC<LogsPageProps> = ({
             onClick={() => void handleExport()}
           >
             {exporting ? <RefreshCw size={11} className="spin" /> : <Download size={11} />}
-            <span>导出诊断包</span>
+            <span>{t('logs.exportBtn')}</span>
           </button>
 
           <button type="button" className="moss-pill" onClick={() => void handleOpenLogsDir()}>
             <FolderOpen size={11} />
-            <span>打开日志目录</span>
+            <span>{t('logs.openDirBtn')}</span>
           </button>
         </div>
       </div>
 
       <div className="logs-toolbar">
-        <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="日志级别过滤">
+        <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label={t('logs.levelGroup')}>
           {LEVEL_OPTIONS.map((opt) => (
             <button
               type="button"
@@ -372,16 +371,16 @@ export const LogsPage: React.FC<LogsPageProps> = ({
           ))}
         </div>
 
-        <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="模块筛选">
-          {MODULE_OPTIONS.map((mod) => (
+        <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label={t('logs.moduleGroup')}>
+          {MODULE_OPTION_IDS.map((mod) => (
             <button
               type="button"
-              key={mod.id}
+              key={mod}
               className="logs-level-pill"
-              data-active={moduleFilter === mod.id}
-              onClick={() => setModuleFilter(mod.id)}
+              data-active={moduleFilter === mod}
+              onClick={() => setModuleFilter(mod)}
             >
-              {mod.label}
+              {t(moduleLabelKey(mod))}
             </button>
           ))}
         </div>
@@ -394,7 +393,7 @@ export const LogsPage: React.FC<LogsPageProps> = ({
           <input
             type="text"
             className="input pl-7 py-1 text-[0.7rem]"
-            placeholder="关键词筛选日志消息 / Logger…"
+            placeholder={t('logs.searchPlaceholder')}
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
           />
@@ -409,7 +408,7 @@ export const LogsPage: React.FC<LogsPageProps> = ({
             className="text-[var(--ink-faint)] hover:text-[var(--ink)]"
             onClick={() => setNotice(null)}
           >
-            关闭
+            {t('logs.closeNotice')}
           </button>
         </div>
       )}
@@ -423,14 +422,14 @@ export const LogsPage: React.FC<LogsPageProps> = ({
       >
         {visibleEntries.length === 0 ? (
           <div className="grid h-full place-items-center text-center text-[0.72rem] text-[var(--ink-faint)]">
-            <span>暂无符合当前筛选条件的脱敏运行日志</span>
+            <span>{t('logs.emptyText')}</span>
           </div>
         ) : (
           visibleEntries.map((entry) => (
             <div key={entry.id} className="logs-line">
               <span className="num text-[var(--ink-faint)]">{fmtLogClock(entry.ts)}</span>
               <span className={levelBadgeClass(entry.level)}>{entry.level}</span>
-              <span className="logs-mod-tag">{MODULE_LABELS[entry.module] ?? entry.module}</span>
+              <span className="logs-mod-tag">{t(moduleLabelKey(entry.module))}</span>
               <span className="logs-line__logger truncate text-[var(--ink-muted)]" title={entry.logger}>
                 {renderHighlighted(entry.logger, searchQuery)}
               </span>

@@ -43,6 +43,7 @@ class JsApi:
         self._is_maximized = False
         self._state_lock = threading.RLock()
         self._closing = False
+        self._shutdown_thread: threading.Thread | None = None
 
     def attach_window(self, window: Any) -> None:
         """Bind active pywebview Window handle after creation."""
@@ -111,17 +112,34 @@ class JsApi:
         return {"ok": True, "path": str(logs_dir)}
 
     def close_window(self) -> dict[str, Any]:
-        """Request deterministic shutdown and destroy the desktop window (no system tray)."""
+        """
+        Hide window immediately (0ms visual exit), then run deterministic backend
+        teardown, WAL flush, port release, and window destruction asynchronously.
+        """
         with self._state_lock:
             if self._closing:
                 return {"ok": True}
             self._closing = True
             win = self._window
 
-        try:
-            self._on_shutdown()
-        finally:
-            if win is not None:
-                with contextlib.suppress(Exception):
-                    win.destroy()
+        if win is not None:
+            with contextlib.suppress(Exception):
+                win.hide()
+
+        def _teardown_and_destroy() -> None:
+            try:
+                self._on_shutdown()
+            finally:
+                if win is not None:
+                    with contextlib.suppress(Exception):
+                        win.destroy()
+
+        thread = threading.Thread(
+            target=_teardown_and_destroy,
+            name="mie-desktop-shutdown",
+            daemon=False,
+        )
+        with self._state_lock:
+            self._shutdown_thread = thread
+        thread.start()
         return {"ok": True}

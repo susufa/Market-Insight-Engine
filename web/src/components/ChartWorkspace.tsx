@@ -1,8 +1,21 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ZoomIn, ZoomOut, RotateCcw, Loader2, Download } from 'lucide-react';
+import {
+  ZoomIn,
+  ZoomOut,
+  RotateCcw,
+  Loader2,
+  Download,
+  Star,
+  ChevronDown,
+  RefreshCw,
+} from 'lucide-react';
+import { computeFxConversions, resolveTooltipCloseColor } from '../lib/tooltipUtils';
+import { classifyListingRegion, getRegionMeta } from '../lib/listingRegion';
+import { buildChartFanCoordinates } from '../lib/arenaUtils';
 import type {
   AdjustType,
   ColorScheme,
+  FxRatesResponse,
   IndicatorRow,
   PredictionResult,
   QuoteResponse,
@@ -11,10 +24,25 @@ import type {
   ThemeMode,
   Timeframe,
 } from '../types';
+import { useI18n } from '../i18n/I18nContext';
 import { useElementSize } from '../hooks/useDisplay';
-import { clamp, fmtAmount, fmtDate, fmtPct, fmtPrice, fmtSigned, fmtVolume, isNum, tone } from '../lib/format';
+import { useDelayedLoading } from '../hooks/useDelayedLoading';
+import {
+  clamp,
+  fmtAmount,
+  fmtDate,
+  fmtIntradayTimestamp,
+  fmtPct,
+  fmtPrice,
+  fmtSigned,
+  fmtVolume,
+  formatSecurityDisplayName,
+  isNum,
+  tone,
+} from '../lib/format';
 import { exportBarsIndicatorsToCsv } from '../lib/exportUtils';
 import { OnboardingEmptyState } from './OnboardingEmptyState';
+import { SmartProgressBar } from './SmartProgressBar';
 
 type Overlay = 'MA' | 'EMA' | 'BOLL' | 'NONE';
 
@@ -28,10 +56,14 @@ interface ChartWorkspaceProps {
   qualityStatus: string;
   isLoading: boolean;
   viewKey: string;
-  hasSecurities: boolean;
+  hasLocalMarketData: boolean;
+  isWatchlisted: boolean;
+  watchlistBusy?: boolean;
+  onToggleWatchlist: (symbol: string) => void;
   prediction?: PredictionResult | null;
   quote?: QuoteResponse | null;
   security?: Security;
+  fxRates?: FxRatesResponse | null;
   isCached?: boolean;
   dataOrigin?: string;
   onTimeframeChange: (tf: Timeframe) => void;
@@ -40,6 +72,11 @@ interface ChartWorkspaceProps {
   onOpenProviders: () => void;
   onQuickDemoPull: () => void;
   onCustomPull: () => void;
+  onOpenUpdate?: () => void;
+  exchangeTz?: string;
+  intradayRetentionDays?: number;
+  isFetchingIntraday?: boolean;
+  onFetchIntraday?: () => void;
 }
 
 interface ChartThemeTokens {
@@ -58,6 +95,7 @@ interface ChartThemeTokens {
   ma20: string;
   ma60: string;
   boll: string;
+  vwap: string;
   volAlpha: number;
   predLine: string;
   predBand80: string;
@@ -66,7 +104,7 @@ interface ChartThemeTokens {
   fontMono: string;
 }
 
-const DEFAULT_MONO = '"JetBrains Mono","Cascadia Mono","SF Mono",Consolas,ui-monospace,monospace';
+const DEFAULT_MONO = '"JetBrains Mono","Cascadia Mono","Consolas",ui-monospace,monospace';
 
 function cssVar(styles: CSSStyleDeclaration, name: string, fallback: string): string {
   const val = styles.getPropertyValue(name).trim();
@@ -75,17 +113,17 @@ function cssVar(styles: CSSStyleDeclaration, name: string, fallback: string): st
 
 export function readChartThemeTokens(colorScheme: ColorScheme): ChartThemeTokens {
   if (typeof window === 'undefined' || typeof document === 'undefined') {
-    const up = colorScheme === 'CN' ? '#F25C54' : '#34D399';
-    const down = colorScheme === 'CN' ? '#34D399' : '#F25C54';
+    const up = colorScheme === 'CN' ? '#FF5252' : '#2EE59D';
+    const down = colorScheme === 'CN' ? '#2EE59D' : '#FF5252';
     return {
-      bg: '#121511',
-      grid: '#1B2019',
-      gridSoft: '#161A14',
-      axis: '#687064',
-      crosshair: '#7C8577',
-      tooltipBg: '#171B15',
-      tooltipInk: '#F2F4EF',
-      lastTagInk: '#0A0C09',
+      bg: '#0A0A0A',
+      grid: '#1C1C1C',
+      gridSoft: '#141414',
+      axis: '#949494',
+      crosshair: '#B8B8B8',
+      tooltipBg: '#141414',
+      tooltipInk: '#FFFFFF',
+      lastTagInk: '#000000',
       up,
       down,
       ma5: '#C8F135',
@@ -93,65 +131,57 @@ export function readChartThemeTokens(colorScheme: ColorScheme): ChartThemeTokens
       ma20: '#E3B341',
       ma60: '#A78BFA',
       boll: '#94B823',
+      vwap: '#F59E0B',
       volAlpha: 0.52,
       predLine: '#C8F135',
       predBand80: 'rgba(200, 241, 53, 0.17)',
-      predBand95: 'rgba(200, 241, 53, 0.075)',
+      predBand95: 'rgba(200, 241, 53, 0.08)',
       predLabel: '#C8F135',
       fontMono: DEFAULT_MONO,
     };
   }
   const styles = getComputedStyle(document.documentElement);
-  const upBase = cssVar(styles, '--up', '#F85149');
-  const downBase = cssVar(styles, '--down', '#3FB950');
+  const upBase = cssVar(styles, '--up', '#FF5252');
+  const downBase = cssVar(styles, '--down', '#2EE59D');
   const volAlphaRaw = parseFloat(styles.getPropertyValue('--chart-vol-alpha'));
   return {
-    bg: cssVar(styles, '--chart-bg', '#161B22'),
-    grid: cssVar(styles, '--chart-grid', '#222832'),
-    gridSoft: cssVar(styles, '--chart-grid-soft', '#1C2129'),
-    axis: cssVar(styles, '--chart-axis', '#8B949E'),
-    crosshair: cssVar(styles, '--chart-crosshair', '#8B949E'),
-    tooltipBg: cssVar(styles, '--chart-tooltip-bg', '#2D333B'),
-    tooltipInk: cssVar(styles, '--chart-tooltip-ink', '#F0F6FC'),
-    lastTagInk: cssVar(styles, '--chart-last-tag-ink', '#FFFFFF'),
+    bg: cssVar(styles, '--chart-bg', '#0A0A0A'),
+    grid: cssVar(styles, '--chart-grid', '#1C1C1C'),
+    gridSoft: cssVar(styles, '--chart-grid-soft', '#141414'),
+    axis: cssVar(styles, '--chart-axis', '#949494'),
+    crosshair: cssVar(styles, '--chart-crosshair', '#B8B8B8'),
+    tooltipBg: cssVar(styles, '--chart-tooltip-bg', '#141414'),
+    tooltipInk: cssVar(styles, '--chart-tooltip-ink', '#FFFFFF'),
+    lastTagInk: cssVar(styles, '--chart-last-tag-ink', '#000000'),
     up: colorScheme === 'CN' ? upBase : downBase,
     down: colorScheme === 'CN' ? downBase : upBase,
-    ma5: cssVar(styles, '--chart-ma5', '#58A6FF'),
-    ma10: cssVar(styles, '--chart-ma10', '#F78166'),
+    ma5: cssVar(styles, '--chart-ma5', '#C8F135'),
+    ma10: cssVar(styles, '--chart-ma10', '#7DD3FC'),
     ma20: cssVar(styles, '--chart-ma20', '#E3B341'),
-    ma60: cssVar(styles, '--chart-ma60', '#BC8CFF'),
-    boll: cssVar(styles, '--chart-boll', '#E3B341'),
-    volAlpha: Number.isFinite(volAlphaRaw) ? clamp(volAlphaRaw, 0.2, 1) : 0.62,
-    predLine: cssVar(styles, '--chart-pred-line', '#58A6FF'),
-    predBand80: cssVar(styles, '--chart-pred-band-80', 'rgba(56, 139, 253, 0.22)'),
-    predBand95: cssVar(styles, '--chart-pred-band-95', 'rgba(56, 139, 253, 0.1)'),
-    predLabel: cssVar(styles, '--chart-pred-label', '#79C0FF'),
+    ma60: cssVar(styles, '--chart-ma60', '#A78BFA'),
+    boll: cssVar(styles, '--chart-boll', '#94B823'),
+    vwap: cssVar(styles, '--chart-vwap', '#F59E0B'),
+    volAlpha: Number.isFinite(volAlphaRaw) ? clamp(volAlphaRaw, 0.2, 1) : 0.52,
+    predLine: cssVar(styles, '--chart-pred-line', '#C8F135'),
+    predBand80: cssVar(styles, '--chart-pred-band-80', 'rgba(200, 241, 53, 0.17)'),
+    predBand95: cssVar(styles, '--chart-pred-band-95', 'rgba(200, 241, 53, 0.08)'),
+    predLabel: cssVar(styles, '--chart-pred-label', '#C8F135'),
     fontMono: cssVar(styles, '--font-mono', DEFAULT_MONO),
   };
 }
 
 const SUB_TABS: SubChartIndicator[] = ['VOL', 'MACD', 'RSI', 'KDJ', 'ATR'];
 
-const _TIMEFRAMES: Array<{ id: Timeframe; label: string }> = [
-  { id: '1d', label: '日' },
-  { id: '1w', label: '周' },
-  { id: '1M', label: '月' },
-  { id: '1Q', label: '季' },
-  { id: '1Y', label: '年' },
-];
+type MacroTimeframe = '1d' | '1w' | '1M' | '1Q' | '1Y';
+type IntradayTimeframe = '1m' | '5m' | '15m' | '30m' | '60m';
+const TIMEFRAME_IDS: MacroTimeframe[] = ['1d', '1w', '1M', '1Q', '1Y'];
+const INTRADAY_TIMEFRAMES: IntradayTimeframe[] = ['1m', '5m', '15m', '30m', '60m'];
+const ADJUST_IDS: AdjustType[] = ['none', 'qfq', 'hfq'];
+const OVERLAY_IDS: Overlay[] = ['MA', 'EMA', 'BOLL', 'NONE'];
 
-const _ADJUSTS: Array<{ id: AdjustType; label: string }> = [
-  { id: 'none', label: '不复权' },
-  { id: 'qfq', label: '前复权' },
-  { id: 'hfq', label: '后复权' },
-];
-
-const OVERLAYS: Array<{ id: Overlay; label: string }> = [
-  { id: 'MA', label: 'MA' },
-  { id: 'EMA', label: 'EMA' },
-  { id: 'BOLL', label: 'BOLL' },
-  { id: 'NONE', label: '无' },
-];
+export function isIntradayTimeframe(tf: Timeframe): tf is IntradayTimeframe {
+  return tf === '1m' || tf === '5m' || tf === '15m' || tf === '30m' || tf === '60m';
+}
 
 function overlaySeries(
   overlay: Overlay,
@@ -181,7 +211,6 @@ function overlaySeries(
   return [];
 }
 
-void _TIMEFRAMES; void _ADJUSTS;
 export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
   bars,
   timeframe,
@@ -192,25 +221,38 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
   qualityStatus,
   isLoading,
   viewKey,
-  hasSecurities,
+  hasLocalMarketData,
+  isWatchlisted,
+  watchlistBusy = false,
+  onToggleWatchlist,
   prediction,
   quote,
   security,
+  fxRates,
   isCached,
   dataOrigin,
-  onTimeframeChange: _onTimeframeChange,
-  onAdjTypeChange: _onAdjTypeChange,
+  onTimeframeChange,
+  onAdjTypeChange,
   onColorSchemeChange: _onColorSchemeChange,
   onOpenProviders,
   onQuickDemoPull,
   onCustomPull,
+  onOpenUpdate,
+  exchangeTz,
+  intradayRetentionDays,
+  isFetchingIntraday = false,
+  onFetchIntraday,
 }) => {
+  const { t } = useI18n();
   const { ref: stageRef, size } = useElementSize<HTMLDivElement>();
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const wrapRef = useRef<HTMLDivElement | null>(null);
+  const intradayMenuRef = useRef<HTMLDivElement | null>(null);
 
   const [overlay, setOverlay] = useState<Overlay>('MA');
   const [sub, setSub] = useState<SubChartIndicator>('VOL');
+  const [showVwap, setShowVwap] = useState(true);
+  const [intradayMenuOpen, setIntradayMenuOpen] = useState(false);
   const [visibleCount, setVisibleCount] = useState(90);
   const [offset, setOffset] = useState(0);
   const [hoverIndex, setHoverIndex] = useState<number | null>(null);
@@ -224,9 +266,39 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
   const zoomedRef = useRef(false);
 
   const chartTheme = useMemo(() => readChartThemeTokens(colorScheme), [colorScheme, theme]);
-  void _onTimeframeChange; void _onAdjTypeChange; void _onColorSchemeChange;
+  void _onColorSchemeChange;
   const upColor = chartTheme.up;
   const downColor = chartTheme.down;
+  const isIntraday = isIntradayTimeframe(timeframe);
+  const effExchangeTz = useMemo(
+    () =>
+      exchangeTz ||
+      getRegionMeta(classifyListingRegion(symbol, security?.market, security?.region)).timezone,
+    [exchangeTz, symbol, security?.market, security?.region],
+  );
+  const fmtBarTs = useCallback(
+    (ts: string | null | undefined, compact = false) =>
+      isIntraday ? fmtIntradayTimestamp(ts, effExchangeTz, compact) : fmtDate(ts),
+    [isIntraday, effExchangeTz],
+  );
+
+  useEffect(() => {
+    if (!intradayMenuOpen) return;
+    const onDocDown = (e: MouseEvent) => {
+      if (intradayMenuRef.current && !intradayMenuRef.current.contains(e.target as Node)) {
+        setIntradayMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setIntradayMenuOpen(false);
+    };
+    document.addEventListener('mousedown', onDocDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDocDown);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [intradayMenuOpen]);
 
   const total = bars.length;
   const count = clamp(visibleCount, 15, Math.max(15, total));
@@ -262,6 +334,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
   const series = useMemo(() => overlaySeries(overlay, chartTheme), [overlay, chartTheme]);
   const span = visibleBars.length;
   const activePrediction =
+    !isIntraday &&
     prediction &&
     prediction.symbol.toUpperCase() === symbol.toUpperCase() &&
     visibleBars.length > 0 &&
@@ -271,7 +344,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
   const projSlots = activePrediction ? clamp(activePrediction.horizon, 5, 14) : 0;
   const totalSlots = visibleBars.length + projSlots;
   const rangeLabel =
-    span > 0 ? fmtDate(visibleBars[0].ts) + ' → ' + fmtDate(visibleBars[span - 1].ts) : '—';
+    span > 0 ? fmtBarTs(visibleBars[0].ts, false) + ' → ' + fmtBarTs(visibleBars[span - 1].ts, false) : '—';
 
   /* ------------------------------------------------------------------ */
   /* Canvas rendering                                                     */
@@ -337,24 +410,22 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
           if (v > max) max = v;
         }
       }
+      if (isIntraday && showVwap && isNum(bar.vwap)) {
+        if (bar.vwap < min) min = bar.vwap;
+        if (bar.vwap > max) max = bar.vwap;
+      }
     }
     const anchorClose = visibleBars[visibleBars.length - 1].close;
-    const predProjection = activePrediction
-      ? {
-          targetClose: anchorClose * (1 + activePrediction.point_estimate),
-          up80: anchorClose * (1 + activePrediction.upper_bound),
-          lo80: anchorClose * (1 + activePrediction.lower_bound),
-          up95:
-            anchorClose *
-            (1 + (activePrediction.upper_bound_95 ?? activePrediction.upper_bound * 1.45)),
-          lo95:
-            anchorClose *
-            (1 + (activePrediction.lower_bound_95 ?? activePrediction.lower_bound * 1.45)),
-        }
-      : null;
-    if (predProjection) {
-      min = Math.min(min, predProjection.lo95, predProjection.lo80, predProjection.targetClose);
-      max = Math.max(max, predProjection.up95, predProjection.up80, predProjection.targetClose);
+    const fanSteps =
+      activePrediction && projSlots > 0
+        ? buildChartFanCoordinates(activePrediction, anchorClose, projSlots)
+        : [];
+    const lastStep = fanSteps.length > 0 ? fanSteps[fanSteps.length - 1] : null;
+    if (fanSteps.length > 0) {
+      for (const st of fanSteps) {
+        min = Math.min(min, st.lo95, st.lo80, st.pointClose);
+        max = Math.max(max, st.up95, st.up80, st.pointClose);
+      }
     }
     if (!Number.isFinite(min) || !Number.isFinite(max)) return;
     const padY = (max - min) * 0.07 || Math.max(max * 0.01, 0.01);
@@ -446,7 +517,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
     for (let i = visibleBars.length - 1; i >= 0; i -= tickStep) {
       const x = cx(i);
       if (x < x0 + fs || x > x1 - fs) continue;
-      ctx.fillText(fmtDate(visibleBars[i].ts), x, height - dateH / 2);
+      ctx.fillText(fmtBarTs(visibleBars[i].ts, isIntraday), x, height - dateH / 2);
     }
 
     // ---- candles ------------------------------------------------------
@@ -507,44 +578,59 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
         drawLine(s.key, s.color, 1.25, 'price', overlay === 'BOLL' && s.label !== 'MID' ? [3, 3] : []);
       }
     }
+    if (isIntraday && showVwap) {
+      drawLine('vwap', chartTheme.vwap, 1.55, 'price', []);
+    }
 
-    // ---- right-side prediction fan bands (80% / 95% confidence cone) --
-    if (activePrediction && predProjection && projSlots > 0) {
+    // ---- right-side prediction fan bands (80% / 95% calibrated confidence cone) --
+    if (activePrediction && fanSteps.length > 0 && lastStep && projSlots > 0) {
       const anchorX = cx(visibleBars.length - 1);
-      const targetX = Math.min(x1 - fs * 0.35, cx(visibleBars.length - 1 + projSlots));
       const yAnchor = priceY(anchorClose);
-      const yTarget = priceY(predProjection.targetClose);
-      const yUp80 = priceY(predProjection.up80);
-      const yLo80 = priceY(predProjection.lo80);
-      const yUp95 = priceY(predProjection.up95);
-      const yLo95 = priceY(predProjection.lo95);
+      const stepCount = fanSteps.length;
+      const stepX = (idx: number) =>
+        Math.min(
+          x1 - fs * 0.35,
+          cx(visibleBars.length - 1 + ((idx + 1) / stepCount) * projSlots),
+        );
+      const targetX = stepX(stepCount - 1);
+      const yTarget = priceY(lastStep.pointClose);
 
       ctx.save();
-      // 95% confidence band
+      // 95% outer calibrated confidence band
       ctx.fillStyle = chartTheme.predBand95;
       ctx.beginPath();
       ctx.moveTo(anchorX, yAnchor);
-      ctx.lineTo(targetX, yUp95);
-      ctx.lineTo(targetX, yLo95);
+      for (let i = 0; i < stepCount; i++) {
+        ctx.lineTo(stepX(i), priceY(fanSteps[i].up95));
+      }
+      for (let i = stepCount - 1; i >= 0; i--) {
+        ctx.lineTo(stepX(i), priceY(fanSteps[i].lo95));
+      }
       ctx.closePath();
       ctx.fill();
 
-      // 80% confidence band
+      // 80% inner calibrated confidence band
       ctx.fillStyle = chartTheme.predBand80;
       ctx.beginPath();
       ctx.moveTo(anchorX, yAnchor);
-      ctx.lineTo(targetX, yUp80);
-      ctx.lineTo(targetX, yLo80);
+      for (let i = 0; i < stepCount; i++) {
+        ctx.lineTo(stepX(i), priceY(fanSteps[i].up80));
+      }
+      for (let i = stepCount - 1; i >= 0; i--) {
+        ctx.lineTo(stepX(i), priceY(fanSteps[i].lo80));
+      }
       ctx.closePath();
       ctx.fill();
 
       // Central predicted trajectory
       ctx.strokeStyle = chartTheme.predLine;
-      ctx.lineWidth = 1.6;
+      ctx.lineWidth = 1.65;
       ctx.setLineDash([4, 3]);
       ctx.beginPath();
       ctx.moveTo(anchorX, yAnchor);
-      ctx.lineTo(targetX, yTarget);
+      for (let i = 0; i < stepCount; i++) {
+        ctx.lineTo(stepX(i), priceY(fanSteps[i].pointClose));
+      }
       ctx.stroke();
       ctx.setLineDash([]);
 
@@ -558,8 +644,15 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       ctx.fillStyle = chartTheme.predLabel;
       ctx.textAlign = 'right';
       const labelY = clamp(yTarget - fs * 0.65, priceTop + fs * 0.65, priceBottom - fs * 0.65);
+      const modelTag = activePrediction.model_family
+        ? `${activePrediction.model_family.toUpperCase()} · `
+        : '';
       ctx.fillText(
-        `研究参考 ${activePrediction.horizon}D · ${fmtPrice(predProjection.targetClose)}`,
+        modelTag +
+          t('chart.predCallout', {
+            horizon: activePrediction.horizon,
+            target: fmtPrice(lastStep.pointClose),
+          }),
         targetX,
         labelY,
       );
@@ -710,7 +803,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       ctx.fillText(tagText, x1 + 3 + fs * 0.28, yLine + 0.5);
 
       // date tag
-      const dtext = fmtDate(hoverBar.ts);
+      const dtext = fmtBarTs(hoverBar.ts, false);
       const dw = ctx.measureText(dtext).width + fs * 0.7;
       const dx = clamp(x - dw / 2, x0, x1 - dw);
       ctx.fillStyle = chartTheme.tooltipBg;
@@ -737,6 +830,10 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
     hoverIndex,
     cursor,
     isLoading,
+    isIntraday,
+    showVwap,
+    fmtBarTs,
+    t,
   ]);
 
   useEffect(() => {
@@ -855,11 +952,21 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
   /* Overlay markup                                                       */
   /* ------------------------------------------------------------------ */
 
-  const legendItems = series.map((s) => ({
-    label: s.label,
-    color: s.color,
-    value: legendBar && isNum(legendBar[s.key]) ? fmtPrice(legendBar[s.key] as number) : '—',
-  }));
+  const legendItems = useMemo(() => {
+    const base = series.map((s) => ({
+      label: s.label,
+      color: s.color,
+      value: legendBar && isNum(legendBar[s.key]) ? fmtPrice(legendBar[s.key] as number) : '—',
+    }));
+    if (isIntraday && showVwap) {
+      base.push({
+        label: 'VWAP',
+        color: chartTheme.vwap,
+        value: legendBar && isNum(legendBar.vwap) ? fmtPrice(legendBar.vwap) : '—',
+      });
+    }
+    return base;
+  }, [series, legendBar, isIntraday, showVwap, chartTheme.vwap]);
 
   const subLegend = (() => {
     const bar = legendBar;
@@ -918,7 +1025,18 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
     return { left, top };
   })();
 
+  const tooltipValueColor = hoverBar
+    ? resolveTooltipCloseColor({
+        close: hoverBar.close,
+        open: hoverBar.open,
+        prevClose: prevBarClose,
+        upColor,
+        downColor,
+      })
+    : 'var(--ink)';
+
   const heroPrice = quote?.last_price ?? (bars.length > 0 ? bars[bars.length - 1].close : null);
+  const showChartSlowProgress = useDelayedLoading(isLoading || isFetchingIntraday, 250, 280);
   const heroChange = quote?.change ?? null;
   const heroPct = quote?.pct_change ?? null;
   const upIsRed = colorScheme === 'CN';
@@ -926,15 +1044,49 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
   const deltaTone =
     dir === 'flat' ? 'flat' : dir === 'up' ? (upIsRed ? 'up' : 'down') : upIsRed ? 'down' : 'up';
 
+  const displaySecName = formatSecurityDisplayName(symbol, security?.name, security?.en_name);
+  const heroCurrency = quote?.currency ?? security?.currency ?? 'CNY';
+  const fxConversions = computeFxConversions(heroPrice, heroCurrency, fxRates ?? null);
+  const heroDateText =
+    isIntraday && bars.length > 0
+      ? fmtBarTs(bars[bars.length - 1].ts, false)
+      : quote?.ts || bars[bars.length - 1]?.ts
+        ? fmtDate(quote?.ts ?? bars[bars.length - 1]?.ts)
+        : t('chart.noDatesYet');
+
   return (
-    <section className="moss-card" aria-label="主行情图与价格走势">
+    <section className="moss-card" aria-label={t('chart.aria')}>
       <div className="moss-hero-head">
-        <div className="flex flex-col">
-          <div className="moss-hero-eyebrow">
+        <div className="flex min-w-0 flex-col">
+          <div className="moss-hero-eyebrow" data-testid="chart-hero-symbol-row">
             <span className="moss-hero-dot" />
-            <span className="eyebrow">
-              QUOTE · {security?.name ?? symbol} · {fmtDate(quote?.ts ?? bars[bars.length - 1]?.ts)}
-            </span>
+            <span className="num text-[0.78rem] font-semibold text-[var(--ink)]">{symbol}</span>
+            {displaySecName && (
+              <span className="truncate text-[0.76rem] font-medium text-[var(--ink-soft)]">
+                {displaySecName}
+              </span>
+            )}
+            <button
+              type="button"
+              className="star-btn"
+              data-testid="chart-watchlist-star"
+              data-starred={isWatchlisted}
+              disabled={watchlistBusy || !symbol}
+              onClick={() => onToggleWatchlist(symbol)}
+              title={isWatchlisted ? t('wl.removeStarTitle') : t('wl.addStarTitle')}
+              aria-label={isWatchlisted ? t('wl.removeStarTitle') : t('wl.addStarTitle')}
+              aria-pressed={isWatchlisted}
+            >
+              <Star
+                size={12}
+                style={
+                  isWatchlisted
+                    ? { color: 'var(--accent)', fill: 'var(--accent)' }
+                    : undefined
+                }
+              />
+            </button>
+            <span className="eyebrow">· {heroDateText}</span>
             {qualityStatus === 'PASS' && (
               <span className="moss-pill moss-pill--lime h-[1.15rem] px-1.5 text-[0.55rem]">
                 PASS
@@ -942,11 +1094,48 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
             )}
           </div>
           <div className="moss-hero-price-row">
-            <span className="hero-num hero-num--lg text-[var(--ink)]">
-              {heroPrice === null ? '—' : fmtPrice(heroPrice)}
-            </span>
-            <span className="num text-[0.72rem] text-[var(--ink-faint)]">
-              {security?.currency ?? 'CNY'}
+            <span className="fx-hover-wrap" tabIndex={0}>
+              <span className="hero-num hero-num--lg text-[var(--ink)]">
+                {heroPrice === null ? '—' : fmtPrice(heroPrice)}
+              </span>
+              <span
+                className="fx-hover-badge num text-[0.72rem] text-[var(--ink-faint)]"
+                data-testid="chart-currency-badge"
+              >
+                {heroCurrency}
+              </span>
+              {heroPrice !== null && fxConversions.length > 0 && fxRates && (
+                <div className="fx-popover" role="tooltip" data-testid="fx-conversion-popover">
+                  <div className="mb-1 flex items-center justify-between gap-2 text-[0.62rem] font-semibold text-[var(--accent)]">
+                    <span>{t('chart.fxPopoverTitle')}</span>
+                    <span className="num text-[0.58rem] text-[var(--ink-faint)]">{heroCurrency}</span>
+                  </div>
+                  {fxConversions.map((row) => (
+                    <div className="tip-row py-0.5" key={row.targetCurrency}>
+                      <span className="tip-row__k">
+                        ≈ {row.targetCurrency} ({row.symbol})
+                      </span>
+                      <span className="tip-row__v">
+                        {row.symbol}
+                        {fmtPrice(row.convertedValue)}
+                      </span>
+                    </div>
+                  ))}
+                  <div className="tip-sep my-1" />
+                  <div className="text-[0.58rem] text-[var(--ink-faint)]">
+                    {fxConversions.map((r) => r.unitRateText).join(' · ')}
+                  </div>
+                  <div className="mt-0.5 text-[0.57rem] text-[var(--ink-faint)]">
+                    {t('chart.fxUpdatedAt', {
+                      source: fxRates.source,
+                      time: fxRates.as_of.slice(0, 16).replace('T', ' '),
+                    })}
+                  </div>
+                  <div className="mt-0.5 text-[0.56rem] text-[var(--ink-faint)]">
+                    {t('chart.fxDisclaimer')}
+                  </div>
+                </div>
+              )}
             </span>
             {heroPrice !== null && heroPct !== null && (
               <span className={'delta delta--' + deltaTone}>
@@ -957,76 +1146,192 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center justify-end gap-1.5">
-          <div className="seg seg--compact" role="group" aria-label="主图叠加">
-            {OVERLAYS.map((o) => (
+        <div className="flex flex-col items-end gap-1.5">
+          <div className="flex flex-wrap items-center justify-end gap-1.5">
+            <div
+              className="seg seg--compact"
+              role="group"
+              aria-label={t('chart.tfGroup')}
+              data-testid="chart-timeframe-group"
+            >
+              {TIMEFRAME_IDS.map((tf) => (
+                <button
+                  type="button"
+                  key={tf}
+                  className="seg__item"
+                  data-active={timeframe === tf}
+                  onClick={() => {
+                    setIntradayMenuOpen(false);
+                    onTimeframeChange(tf);
+                  }}
+                >
+                  {t(`chart.tf.${tf}`)}
+                </button>
+              ))}
+              <div className="intraday-menu-wrap" ref={intradayMenuRef}>
+                <button
+                  type="button"
+                  className="seg__item intraday-trigger"
+                  data-testid="chart-intraday-btn"
+                  data-active={isIntraday}
+                  aria-haspopup="menu"
+                  aria-expanded={intradayMenuOpen}
+                  title={t('chart.intradayBtnTitle')}
+                  onClick={() => setIntradayMenuOpen((prev) => !prev)}
+                >
+                  <span>{isIntraday ? timeframe : t('chart.intradayBtnLabel')}</span>
+                  <ChevronDown size={10} />
+                </button>
+                {intradayMenuOpen && (
+                  <div
+                    className="intraday-popover"
+                    role="menu"
+                    aria-label={t('chart.intradayMenuAria')}
+                    data-testid="chart-intraday-menu"
+                  >
+                    {INTRADAY_TIMEFRAMES.map((itf) => (
+                      <button
+                        type="button"
+                        key={itf}
+                        role="menuitemradio"
+                        aria-checked={timeframe === itf}
+                        data-testid={`chart-intraday-opt-${itf}`}
+                        className="intraday-menu-item"
+                        data-active={timeframe === itf}
+                        onClick={() => {
+                          setIntradayMenuOpen(false);
+                          onTimeframeChange(itf);
+                        }}
+                      >
+                        <span>{t(`chart.tf.${itf}`)}</span>
+                        <span className="text-[0.58rem] opacity-75">{itf}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {isIntraday && (
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  className="moss-pill h-[1.48rem] px-2 text-[0.6rem]"
+                  data-testid="chart-vwap-toggle"
+                  data-active={showVwap}
+                  aria-pressed={showVwap}
+                  title={t('chart.vwapTitle')}
+                  onClick={() => setShowVwap((v) => !v)}
+                >
+                  {t('chart.vwapToggle')}
+                </button>
+                {onFetchIntraday && (
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    data-testid="chart-intraday-refresh"
+                    disabled={isFetchingIntraday}
+                    title={t('chart.refreshIntradayTitle', { tf: timeframe })}
+                    aria-label={t('chart.refreshIntradayTitle', { tf: timeframe })}
+                    onClick={onFetchIntraday}
+                  >
+                    <RefreshCw size={12} className={isFetchingIntraday ? 'spin' : undefined} />
+                  </button>
+                )}
+              </div>
+            )}
+
+            <div
+              className="seg seg--compact"
+              role="group"
+              aria-label={t('chart.adjGroup')}
+              data-testid="chart-adjust-group"
+            >
+              {ADJUST_IDS.map((adj) => (
+                <button
+                  type="button"
+                  key={adj}
+                  className="seg__item"
+                  data-active={adjType === adj}
+                  onClick={() => onAdjTypeChange(adj)}
+                >
+                  {t(`chart.adj.${adj}`)}
+                </button>
+              ))}
+            </div>
+
+            <div className="flex items-center gap-0.5">
               <button
                 type="button"
-                key={o.id}
-                className="seg__item"
-                data-active={overlay === o.id}
-                onClick={() => setOverlay(o.id)}
+                className="icon-btn"
+                onClick={() => zoom(-12)}
+                title={t('chart.zoomInTitle')}
+                aria-label={t('chart.zoomInAria')}
               >
-                {o.label}
+                <ZoomIn size={13} />
               </button>
-            ))}
-          </div>
-
-          <div className="seg seg--compact" role="group" aria-label="副图指标">
-            {SUB_TABS.map((id) => (
               <button
                 type="button"
-                key={id}
-                className="seg__item"
-                data-active={sub === id}
-                onClick={() => setSub(id)}
+                className="icon-btn"
+                onClick={() => zoom(12)}
+                title={t('chart.zoomOutTitle')}
+                aria-label={t('chart.zoomOutAria')}
               >
-                {id}
+                <ZoomOut size={13} />
               </button>
-            ))}
-          </div>
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={resetView}
+                title={t('chart.resetTitle')}
+                aria-label={t('chart.resetAria')}
+              >
+                <RotateCcw size={13} />
+              </button>
+            </div>
 
-          <div className="flex items-center gap-0.5">
             <button
               type="button"
-              className="icon-btn"
-              onClick={() => zoom(-12)}
-              title="放大（更少 K 线）"
-              aria-label="放大"
+              className="btn btn--ghost h-[1.55rem] px-2 text-[0.63rem]"
+              disabled={bars.length === 0}
+              onClick={() => exportBarsIndicatorsToCsv(symbol, timeframe, adjType, bars)}
+              title={t('chart.csvTitle')}
+              aria-label={t('chart.csvAria')}
             >
-              <ZoomIn size={13} />
-            </button>
-            <button
-              type="button"
-              className="icon-btn"
-              onClick={() => zoom(12)}
-              title="缩小（更多 K 线）"
-              aria-label="缩小"
-            >
-              <ZoomOut size={13} />
-            </button>
-            <button
-              type="button"
-              className="icon-btn"
-              onClick={resetView}
-              title="复位视图"
-              aria-label="复位视图"
-            >
-              <RotateCcw size={13} />
+              <Download size={11} />
+              <span>{t('chart.csvBtn')}</span>
             </button>
           </div>
 
-          <button
-            type="button"
-            className="btn btn--ghost h-[1.55rem] px-2 text-[0.63rem]"
-            disabled={bars.length === 0}
-            onClick={() => exportBarsIndicatorsToCsv(symbol, timeframe, adjType, bars)}
-            title="导出当前周期 OHLCV 与技术指标 CSV（UTF-8 BOM）"
-            aria-label="导出 CSV"
-          >
-            <Download size={11} />
-            <span className="hidden xl:inline">CSV</span>
-          </button>
+          <div className="flex flex-wrap items-center justify-end gap-1.5">
+            <div className="seg seg--compact" role="group" aria-label={t('chart.overlayGroup')}>
+              {OVERLAY_IDS.map((oid) => (
+                <button
+                  type="button"
+                  key={oid}
+                  className="seg__item"
+                  data-active={overlay === oid}
+                  onClick={() => setOverlay(oid)}
+                >
+                  {oid === 'NONE' ? t('chart.overlayNone') : oid}
+                </button>
+              ))}
+            </div>
+
+            <div className="seg seg--compact" role="group" aria-label={t('chart.subGroup')}>
+              {SUB_TABS.map((id) => (
+                <button
+                  type="button"
+                  key={id}
+                  className="seg__item"
+                  data-active={sub === id}
+                  onClick={() => setSub(id)}
+                >
+                  {id}
+                </button>
+              ))}
+            </div>
+          </div>
         </div>
       </div>
 
@@ -1080,70 +1385,116 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
         )}
 
         {visibleBars.length === 0 && !isLoading && (
-          <OnboardingEmptyState
-            mode={hasSecurities ? 'single_symbol' : 'cold_start'}
-            symbol={symbol}
-            qualityStatus={qualityStatus}
-            onOpenProviders={onOpenProviders}
-            onQuickDemoPull={onQuickDemoPull}
-            onCustomPull={onCustomPull}
-          />
+          isIntraday && onFetchIntraday ? (
+            <div className="empty-state" data-testid="intraday-empty-state">
+              <div className="empty-state__title">
+                {t('chart.intradayEmptyTitle', { symbol, tf: timeframe })}
+              </div>
+              <div className="empty-state__hint">
+                {t('chart.intradayEmptyHint', {
+                  days: intradayRetentionDays ?? (timeframe === '1m' ? 5 : 30),
+                })}
+              </div>
+              <div className="mt-2 flex items-center justify-center gap-2">
+                <button
+                  type="button"
+                  className="btn btn--primary"
+                  data-testid="intraday-fetch-btn"
+                  disabled={isFetchingIntraday}
+                  onClick={onFetchIntraday}
+                >
+                  {isFetchingIntraday ? <Loader2 size={12} className="spin" /> : <Download size={12} />}
+                  {isFetchingIntraday ? t('chart.intradayPullingBtn') : t('chart.intradayPullBtn')}
+                </button>
+              </div>
+            </div>
+          ) : (
+            <OnboardingEmptyState
+              mode={hasLocalMarketData ? 'single_symbol' : 'cold_start'}
+              symbol={symbol}
+              qualityStatus={qualityStatus}
+              onOpenProviders={onOpenProviders}
+              onQuickDemoPull={onQuickDemoPull}
+              onCustomPull={onCustomPull}
+              onOpenUpdate={onOpenUpdate}
+            />
+          )
         )}
 
-        {isLoading && (
-          <div className="chart-loading-bar">
-            <Loader2 size={11} className="spin text-warm-500" />
-            <span className="eyebrow">LOADING · 正在读取本地存储</span>
-          </div>
+        {showChartSlowProgress && (
+          <>
+            <SmartProgressBar
+              active
+              variant="top"
+              label={t('chart.loadingLabel')}
+              className="chart-slow-top"
+              testId="chart-slow-progress"
+            />
+            <div className="chart-loading-bar">
+              <Loader2 size={11} className="spin text-warm-500" />
+              <span className="eyebrow">{t('chart.loadingText')}</span>
+            </div>
+          </>
         )}
-        {isLoading && <div className="load-bar" />}
 
         {hoverBar && cursor && tooltipStyle && (
           <div className="chart-tooltip" style={tooltipStyle}>
             <div className="tip-row">
-              <span className="tip-row__k">日期</span>
-              <span className="tip-row__v">{fmtDate(hoverBar.ts)}</span>
+              <span className="tip-row__k">{t('chart.tipDate')}</span>
+              <span className="tip-row__v" data-testid="tooltip-ts-val">
+                {fmtBarTs(hoverBar.ts, false)}
+              </span>
             </div>
             <div className="tip-sep" />
             <div className="tip-row">
-              <span className="tip-row__k">开</span>
+              <span className="tip-row__k">{t('chart.tipOpen')}</span>
               <span className="tip-row__v">{fmtPrice(hoverBar.open)}</span>
             </div>
             <div className="tip-row">
-              <span className="tip-row__k">高</span>
+              <span className="tip-row__k">{t('chart.tipHigh')}</span>
               <span className="tip-row__v">{fmtPrice(hoverBar.high)}</span>
             </div>
             <div className="tip-row">
-              <span className="tip-row__k">低</span>
+              <span className="tip-row__k">{t('chart.tipLow')}</span>
               <span className="tip-row__v">{fmtPrice(hoverBar.low)}</span>
             </div>
             <div className="tip-row">
-              <span className="tip-row__k">收</span>
+              <span className="tip-row__k">{t('chart.tipClose')}</span>
               <span
                 className="tip-row__v"
-                style={{ color: hoverBar.close >= hoverBar.open ? upColor : downColor }}
+                data-testid="tooltip-close-val"
+                style={{ color: tooltipValueColor }}
               >
                 {fmtPrice(hoverBar.close)}
               </span>
             </div>
             <div className="tip-row">
-              <span className="tip-row__k">涨跌</span>
+              <span className="tip-row__k">{t('chart.tipChange')}</span>
               <span
                 className="tip-row__v"
-                style={{ color: hoverBar.close >= hoverBar.open ? upColor : downColor }}
+                data-testid="tooltip-change-val"
+                style={{ color: tooltipValueColor }}
               >
                 {fmtPct(tooltipChange)}
               </span>
             </div>
             <div className="tip-sep" />
             <div className="tip-row">
-              <span className="tip-row__k">成交量</span>
+              <span className="tip-row__k">{t('chart.tipVolume')}</span>
               <span className="tip-row__v">{fmtVolume(hoverBar.volume)}</span>
             </div>
             {isNum(hoverBar.amount) && (
               <div className="tip-row">
-                <span className="tip-row__k">成交额</span>
+                <span className="tip-row__k">{t('chart.tipAmount')}</span>
                 <span className="tip-row__v">{fmtAmount(hoverBar.amount)}</span>
+              </div>
+            )}
+            {isIntraday && showVwap && isNum(hoverBar.vwap) && (
+              <div className="tip-row" data-testid="tooltip-vwap-row">
+                <span className="tip-row__k">{t('chart.tipVwap')}</span>
+                <span className="tip-row__v" data-testid="tooltip-vwap-val">
+                  {fmtPrice(hoverBar.vwap)}
+                </span>
               </div>
             )}
             {legendItems.map((item) => (
@@ -1157,26 +1508,36 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       </div>
       <div className="moss-hero-footer">
         <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
-          <span>今开 <b className="text-[var(--ink)] font-medium">{fmtPrice(quote?.open)}</b></span>
-          <span>最高 <b className="text-[var(--ink)] font-medium">{fmtPrice(quote?.high)}</b></span>
-          <span>最低 <b className="text-[var(--ink)] font-medium">{fmtPrice(quote?.low)}</b></span>
-          <span>昨收 <b className="text-[var(--ink)] font-medium">{fmtPrice(quote?.prev_close)}</b></span>
-          <span>成交量 <b className="text-[var(--ink)] font-medium">{fmtVolume(quote?.volume)}</b></span>
-          <span>成交额 <b className="text-[var(--ink)] font-medium">{fmtAmount(quote?.amount)}</b></span>
+          <span>{t('chart.footerOpen')} <b className="text-[var(--ink)] font-medium">{fmtPrice(quote?.open)}</b></span>
+          <span>{t('chart.footerHigh')} <b className="text-[var(--ink)] font-medium">{fmtPrice(quote?.high)}</b></span>
+          <span>{t('chart.footerLow')} <b className="text-[var(--ink)] font-medium">{fmtPrice(quote?.low)}</b></span>
+          <span>{t('chart.footerPrevClose')} <b className="text-[var(--ink)] font-medium">{fmtPrice(quote?.prev_close)}</b></span>
+          <span>{t('chart.footerVolume')} <b className="text-[var(--ink)] font-medium">{fmtVolume(quote?.volume)}</b></span>
+          <span>{t('chart.footerAmount')} <b className="text-[var(--ink)] font-medium">{fmtAmount(quote?.amount)}</b></span>
         </div>
         <div className="flex items-center gap-3 text-[0.61rem]">
           <span className="inline-flex items-center gap-1.5 text-[var(--ink-soft)]">
             <span className="inline-block h-[2px] w-3 bg-[var(--ink-soft)]" />
-            实际行情
+            {t('chart.legendActual')}
           </span>
           {prediction && (
-            <span className="inline-flex items-center gap-1.5 text-[var(--accent)]">
+            <span
+              className="inline-flex items-center gap-1.5 text-[var(--accent)]"
+              data-testid="chart-prediction-fan-legend"
+            >
               <span className="inline-block h-[2px] w-3 border-t-2 border-dashed border-[var(--accent)]" />
-              {prediction.horizon}D 预测扇形带
+              {prediction.model_family
+                ? `${prediction.model_family.toUpperCase()} · `
+                : ''}
+              {t('chart.legendFan', { horizon: prediction.horizon })} (80%/95%)
             </span>
           )}
           <span className="text-[var(--ink-faint)]">
-            {isCached ? 'LRU 缓存' : dataOrigin === 'real_provider' ? '真实行情' : '本地引擎'}
+            {isCached
+              ? t('chart.originCached')
+              : dataOrigin === 'real_provider'
+                ? t('chart.originReal')
+                : t('chart.originLocal')}
           </span>
         </div>
       </div>

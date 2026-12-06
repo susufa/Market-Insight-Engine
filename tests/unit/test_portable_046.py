@@ -236,7 +236,7 @@ async def test_reserved_05x_models_dir_schema_v4_and_ml_status(
     await mgr.connect()
     try:
         assert await mgr.get_schema_version() == LATEST_SCHEMA_VERSION
-        assert LATEST_SCHEMA_VERSION == 4
+        assert LATEST_SCHEMA_VERSION == 7
 
         rec = await mgr.upsert_model_registry(
             model_id="mdl_600519_lgbm_h5",
@@ -264,7 +264,7 @@ async def test_reserved_05x_models_dir_schema_v4_and_ml_status(
         resp = client.get("/api/v1/ml/status")
         assert resp.status_code == 200
         payload = resp.json()
-        assert payload["status"] == "reserved_for_0.5.x"
+        assert payload["status"] == "active"
         assert payload["version"] == APP_VERSION
         assert payload["models_dir"] == str(settings.models_dir)
         assert payload["registered_models"] == 1
@@ -273,7 +273,7 @@ async def test_reserved_05x_models_dir_schema_v4_and_ml_status(
 def test_build_portable_release_dry_run_icon_and_purity(tmp_path: Path) -> None:
     """Validate verbatim SVG->ICO conversion, `--dry-run` plan, and portable purity validator."""
     svg_text, _src = resolve_favicon_svg_text(REPO_ROOT)
-    assert "#C8F135" in svg_text and "#0A0C09" in svg_text
+    assert "#C8F135" in svg_text and "#000000" in svg_text
 
     ico_out = tmp_path / "test_icon.ico"
     convert_svg_to_ico(svg_text, ico_out)
@@ -290,12 +290,19 @@ def test_build_portable_release_dry_run_icon_and_purity(tmp_path: Path) -> None:
         assert ".venv" in plan.excluded_patterns
         assert "__pycache__" in plan.excluded_patterns
 
-    # Purity validator rejects forbidden entries and passes clean tree
+    # Purity validator rejects forbidden entries (parquet / weights / cache) & passes clean tree
     clean_stage = tmp_path / "stage"
-    for rel in ("src/core", "desktop", "config", "web/dist", "data/models", "logs"):
+    for rel in ("src/core", "desktop", "config", "web/dist", "data/models/custom", "logs"):
         (clean_stage / rel).mkdir(parents=True, exist_ok=True)
     (clean_stage / "src" / "core" / "version.py").write_text("x = 1", encoding="utf-8")
+    (clean_stage / "data" / "models" / "custom" / "example_momentum_plugin.py.template").write_text(
+        "# template\n", encoding="utf-8"
+    )
     assert validate_portable_purity(clean_stage) == []
+
+    (clean_stage / "data" / "models" / "leak.pkl").write_bytes(b"bad")
+    assert any("data/models" in v.replace("\\", "/") for v in validate_portable_purity(clean_stage))
+    (clean_stage / "data" / "models" / "leak.pkl").unlink()
 
     (clean_stage / "src" / "__pycache__").mkdir(parents=True, exist_ok=True)
     (clean_stage / "src" / "__pycache__" / "mod.pyc").write_bytes(b"0")

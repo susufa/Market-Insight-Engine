@@ -228,7 +228,7 @@ def test_system_overview_and_openapi_routes(
     assert ov["covered_symbols_count"] == 1
     assert str(ov["latest_bar_date"]).startswith("2024-12-31")
     assert ov["watchlist_count"] == 1
-    assert set(ov["providers"].keys()) == {"akshare", "baostock", "tushare", "custom"}
+    assert set(ov["providers"].keys()) == {"akshare", "baostock", "yahoo", "tushare", "custom"}
     assert "token" not in r_ov.text
 
     r_spec = client.get("/openapi.json")

@@ -13,6 +13,7 @@ import logging
 import time
 from datetime import UTC, datetime
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
@@ -26,13 +27,23 @@ logger = logging.getLogger("BaoStockProvider")
 
 
 def to_baostock_code(symbol: str) -> str:
-    """Convert canonical symbol (`600519.SH`, `000001.SZ`) to BaoStock `sh.600519` format."""
+    """
+    Convert canonical symbol (`000001.SH`, `000001.SZ`, `600519.SH`) to BaoStock code.
+    Respects explicit exchange suffix first so `000001.SH` -> `sh.000001` (index)
+    and `000001.SZ` -> `sz.000001` (stock) never collide.
+    """
     code, ex = normalize_symbol_parts(symbol)
-    if ex == "SH" or code.startswith(("6", "5", "9")):
+    if ex == "SH":
         return f"sh.{code}"
-    if ex == "SZ" or code.startswith(("0", "3", "2")):
+    if ex == "SZ":
         return f"sz.{code}"
-    if ex == "BJ" or code.startswith(("4", "8")):
+    if ex == "BJ":
+        return f"bj.{code}"
+    if code.startswith(("6", "5", "9")):
+        return f"sh.{code}"
+    if code.startswith(("0", "3", "2")):
+        return f"sz.{code}"
+    if code.startswith(("4", "8")):
         return f"bj.{code}"
     return f"sh.{code}"
 
@@ -68,7 +79,14 @@ class BaoStockProvider(BaseProvider):
 
     @property
     def supported_timeframes(self) -> list[Timeframe]:
-        return [Timeframe.D1]
+        return [
+            Timeframe.D1,
+            Timeframe.M5,
+            Timeframe.M15,
+            Timeframe.M30,
+            Timeframe.M60,
+            Timeframe.H1,
+        ]
 
     def _import_bs(self) -> Any:
         try:
@@ -191,16 +209,27 @@ class BaoStockProvider(BaseProvider):
         start: datetime,
         end: datetime,
     ) -> RawProviderResponse:
-        """Fetch raw daily OHLCV bars from BaoStock (volume reported in SHARES)."""
-        if timeframe != Timeframe.D1:
+        """Fetch raw daily or intraday OHLCV bars from BaoStock (reported in SHARES)."""
+        freq_map = {
+            Timeframe.D1: "d",
+            Timeframe.M5: "5",
+            Timeframe.M15: "15",
+            Timeframe.M30: "30",
+            Timeframe.M60: "60",
+            Timeframe.H1: "60",
+        }
+        if timeframe not in freq_map:
             raise ValueError(f"Timeframe '{timeframe}' is not supported by BaoStockProvider")
 
+        freq = freq_map[timeframe]
+        is_intra = timeframe.is_intraday()
         bs = self._import_bs()
         bs_code = to_baostock_code(symbol)
         start_str = start.strftime("%Y-%m-%d")
         end_str = end.strftime("%Y-%m-%d")
         t0 = time.perf_counter()
         req_ts = datetime.now(UTC)
+        cn_tz = ZoneInfo("Asia/Shanghai")
 
         def _query_bars() -> pd.DataFrame:
             login_res = bs.login()
@@ -210,12 +239,17 @@ class BaoStockProvider(BaseProvider):
                     f"BaoStock login failed: {getattr(login_res, 'error_msg', 'unknown error')}",
                 )
             try:
+                fields = (
+                    "date,time,open,high,low,close,volume,amount"
+                    if is_intra
+                    else "date,open,high,low,close,volume,amount"
+                )
                 rs = bs.query_history_k_data_plus(
                     bs_code,
-                    "date,open,high,low,close,volume,amount",
+                    fields,
                     start_date=start_str,
                     end_date=end_str,
-                    frequency="d",
+                    frequency=freq,
                     adjustflag="3",
                 )
                 if getattr(rs, "error_code", "1") != "0":
@@ -230,6 +264,27 @@ class BaoStockProvider(BaseProvider):
                 if not records:
                     return pd.DataFrame()
                 df = pd.DataFrame(records, columns=rs.fields)
+                if is_intra and "time" in df.columns:
+                    # BaoStock minute `time` format: YYYYMMDDHHMMSSfff in Asia/Shanghai
+                    utc_stamps: list[str] = []
+                    for row_d, row_t in zip(df["date"].tolist(), df["time"].tolist(), strict=False):
+                        t_digits = "".join(ch for ch in str(row_t) if ch.isdigit())
+                        if len(t_digits) >= 14:
+                            local_dt = datetime.strptime(t_digits[:14], "%Y%m%d%H%M%S").replace(
+                                tzinfo=cn_tz
+                            )
+                        elif len(t_digits) >= 12:
+                            local_dt = datetime.strptime(t_digits[:12], "%Y%m%d%H%M").replace(
+                                tzinfo=cn_tz
+                            )
+                        else:
+                            local_dt = datetime.strptime(str(row_d)[:10], "%Y-%m-%d").replace(
+                                tzinfo=cn_tz
+                            )
+                        utc_stamps.append(
+                            local_dt.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S+00:00")
+                        )
+                    df["date"] = utc_stamps
                 for col in ("open", "high", "low", "close", "volume", "amount"):
                     if col in df.columns:
                         df[col] = pd.to_numeric(df[col], errors="coerce")
@@ -268,7 +323,11 @@ class BaoStockProvider(BaseProvider):
             raw_df=df,
             raw_payload_text=raw_payload,
             source_id=self.provider_id,
-            source_interface="baostock:query_history_k_data_plus",
+            source_interface=(
+                "baostock:query_history_k_data_plus"
+                if timeframe == Timeframe.D1
+                else f"baostock:query_history_{freq}m"
+            ),
             volume_unit=VolumeUnit.SHARE,
             request_ts=req_ts,
             response_ts=resp_ts,

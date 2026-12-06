@@ -321,9 +321,12 @@ class TradingCalendar:
                 return False
             return d not in cls.HKEX_HOLIDAYS_EXACT
 
-        if md in cls.CN_A_FIXED_ANNUAL_HOLIDAYS:
-            return False
-        return not (market in (Market.CN_A, Market.INDEX) and d in cls.CN_A_HOLIDAYS_EXACT)
+        if market in (Market.CN_A, Market.INDEX):
+            if md in cls.CN_A_FIXED_ANNUAL_HOLIDAYS:
+                return False
+            return d not in cls.CN_A_HOLIDAYS_EXACT
+
+        return True
 
     @classmethod
     def is_likely_trading_day(cls, d: date) -> bool:

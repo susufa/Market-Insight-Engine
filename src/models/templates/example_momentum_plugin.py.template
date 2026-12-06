@@ -1,0 +1,94 @@
+"""
+Example Custom Quantitative Predictor Plugin for Market Insight Engine (`0.6.7`).
+
+Usage:
+1. Rename or copy this file without `.template` -> `example_momentum_plugin.py` inside `data/models/custom/`.
+2. Click "Scan & Audit" in Model Training Modal (or `POST /api/v1/ml/plugins/scan`).
+3. Train standalone or include `custom:example_momentum_plugin` in Walk-Forward Arena benchmarks.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+import numpy as np
+
+from models.plugin_sdk import CustomPredictorPlugin, PluginMetadata, PluginPrediction
+
+
+class ExampleMomentumVolPlugin(CustomPredictorPlugin):
+    """Causal multi-horizon momentum & volatility-adjusted mean-reversion plugin."""
+
+    def metadata(self) -> PluginMetadata:
+        return PluginMetadata(
+            plugin_id="example_momentum_plugin",
+            display_name="Example Momentum-Vol Plugin",
+            version="0.6.7",
+            author="MIE Reference SDK",
+            supported_horizons=[1, 3, 5, 10, 20],
+            description="Causal 5D/20D momentum weighted by inverse realized volatility (zero leakage).",
+        )
+
+    def _score_matrix(self, panel_df: Any) -> np.ndarray:
+        cols = set(panel_df.columns) if hasattr(panel_df, "columns") else set()
+        n_rows = len(panel_df)
+        if n_rows == 0:
+            return np.zeros(0, dtype=float)
+
+        ret_5d = (
+            panel_df["ret_5d"].to_numpy()
+            if "ret_5d" in cols
+            else np.zeros(n_rows, dtype=float)
+        )
+        ret_20d = (
+            panel_df["ret_20d"].to_numpy()
+            if "ret_20d" in cols
+            else np.zeros(n_rows, dtype=float)
+        )
+        vol_20 = (
+            panel_df["realized_vol_20"].to_numpy()
+            if "realized_vol_20" in cols
+            else np.full(n_rows, 0.20, dtype=float)
+        )
+        clean_r5 = np.where(np.isfinite(ret_5d), ret_5d, 0.0)
+        clean_r20 = np.where(np.isfinite(ret_20d), ret_20d, 0.0)
+        clean_vol = np.clip(np.where(np.isfinite(vol_20), vol_20, 0.20), 0.05, 1.0)
+        return np.asarray((0.60 * clean_r5 + 0.40 * clean_r20) / (1.0 + clean_vol), dtype=float)
+
+    def fit(self, panel_df: Any, horizon: int) -> dict[str, Any] | None:
+        scores = self._score_matrix(panel_df)
+        cols = set(panel_df.columns) if hasattr(panel_df, "columns") else set()
+        if "forward_return" not in cols or len(scores) < 10:
+            state = {"beta": 0.25, "bias": 0.0, "horizon": int(horizon)}
+            self.load_state(state)
+            return state
+
+        y = np.asarray(panel_df["forward_return"].to_numpy(), dtype=float)
+        mask = np.isfinite(scores) & np.isfinite(y)
+        if int(np.sum(mask)) < 10:
+            state = {"beta": 0.25, "bias": 0.0, "horizon": int(horizon)}
+            self.load_state(state)
+            return state
+
+        xs = scores[mask]
+        ys = y[mask]
+        x_mean = float(np.mean(xs))
+        y_mean = float(np.mean(ys))
+        denom = float(np.sum((xs - x_mean) ** 2)) + 1e-6
+        beta = float(np.clip(np.sum((xs - x_mean) * (ys - y_mean)) / denom, -1.5, 1.5))
+        bias = float(np.clip(y_mean - beta * x_mean, -0.05, 0.05))
+        state = {"beta": round(beta, 6), "bias": round(bias, 6), "horizon": int(horizon)}
+        self.load_state(state)
+        return state
+
+    def predict(self, panel_df: Any, horizon: int) -> PluginPrediction:
+        del horizon
+        scores = self._score_matrix(panel_df)
+        beta = float(self.state_.get("beta", 0.25))
+        bias = float(self.state_.get("bias", 0.0))
+        preds = np.clip(bias + beta * scores, -0.35, 0.35)
+        pt = float(preds[-1]) if len(preds) > 0 else 0.0
+        return PluginPrediction(
+            point_estimate=pt,
+            predictions=[float(v) for v in preds],
+        )

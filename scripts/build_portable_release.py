@@ -1,14 +1,14 @@
 """
 scripts/build_portable_release.py
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-One-command Windows portable release builder for Market Insight Engine (`0.4.6`).
+One-command Windows portable release builder for Market Insight Engine (`0.6.8`).
 
 Produces `dist_release/Market_Insight_Engine/` with:
 - Thin PyInstaller stub `MIE_Launcher.exe` (icon converted verbatim from favicon SVG)
-- External plaintext `src/`, `desktop/`, `config/` (incl. `custom_theme.css`), `web/dist/`
-- Reserved `data/models/` & `logs/`
+- External plaintext `src/`, `desktop/`, `config/` (incl. `custom_theme.css`), `web/dist/`, `docs/`
+- Reserved empty `data/models/custom/example_momentum_plugin.py.template` & `logs/`
 - Portable `runtime/python-embed/` (configured `python311._pth` for `..\\..` & `..\\..\\src`)
-- `UPGRADE.md` in-place upgrade guide
+- `UPGRADE.md`, `README.md`, `README_CN.md`, and `docs/CUSTOM_MODEL_PLUGIN_SDK_CN.md`
 - `Market_Insight_Engine_v<version>_win64_portable.zip` + `.sha256`
 
 Supports `--skip-frontend-build`, `--skip-embed-download`, `--python-embed-zip`, and `--dry-run`.
@@ -55,7 +55,9 @@ _FORBIDDEN_DIR_NAMES = frozenset(
         ".ruff_cache",
     }
 )
-_FORBIDDEN_FILE_SUFFIXES = frozenset({".pyc", ".pyo", ".db", ".db-wal", ".db-shm", ".log"})
+_FORBIDDEN_FILE_SUFFIXES = frozenset(
+    {".pyc", ".pyo", ".db", ".db-wal", ".db-shm", ".log", ".parquet"}
+)
 _DEV_ONLY_SITE_PACKAGES_PREFIXES = (
     "pytest",
     "_pytest",
@@ -68,12 +70,21 @@ _DEV_ONLY_SITE_PACKAGES_PREFIXES = (
     "setuptools",
     "PyInstaller",
     "pyinstaller",
+    "_pyinstaller_hooks_contrib",
     "altgraph",
     "pefile",
     "pywin32_ctypes",
     "pluggy",
     "iniconfig",
     "mypy_extensions",
+    "torch",
+    "tensorflow",
+    "tensorboard",
+    "keras",
+    "nvidia",
+    "cuda",
+    "triton",
+    "playwright",
 )
 
 UPGRADE_MD_TEMPLATE = """# Market Insight Engine 原地升级指南 (v{version})
@@ -203,7 +214,7 @@ def convert_svg_to_ico(
             w = float(elem.attrib.get("width", str(vb_w))) * sx
             h = float(elem.attrib.get("height", str(vb_h))) * sy
             rx = float(elem.attrib.get("rx", "0")) * scale
-            fill = elem.attrib.get("fill", "#0A0C09")
+            fill = elem.attrib.get("fill", "#000000")
             stroke = elem.attrib.get("stroke", "#C8F135")
             sw = float(elem.attrib.get("stroke-width", "1.8")) * scale
             draw.rounded_rectangle(
@@ -219,7 +230,7 @@ def convert_svg_to_ico(
             pts: list[tuple[float, float]] = []
             for idx in range(0, len(tokens) - 1, 2):
                 pts.append((float(tokens[idx]) * sx, float(tokens[idx + 1]) * sy))
-            stroke = elem.attrib.get("stroke", "#F2F4EF")
+            stroke = elem.attrib.get("stroke", "#FFFFFF")
             sw = float(elem.attrib.get("stroke-width", "2")) * scale
             if len(pts) >= 2 and stroke != "none":
                 _draw_thick_polyline(draw, pts, sw, stroke)
@@ -252,6 +263,12 @@ def validate_portable_purity(staging_dir: Path) -> list[str]:
             continue
         if item.is_file() and item.suffix.lower() in _FORBIDDEN_FILE_SUFFIXES:
             violations.append(f"Forbidden artifact file: {rel}")
+            continue
+        models_dir = staging_dir / "data" / "models"
+        if item.is_file() and models_dir in item.parents:
+            allowed_rel = Path("data/models/custom/example_momentum_plugin.py.template")
+            if rel != allowed_rel:
+                violations.append(f"Forbidden preloaded model/data file inside data/models: {rel}")
     return violations
 
 
@@ -429,7 +446,7 @@ def _resolve_embed_zip(
     cache_build.mkdir(parents=True, exist_ok=True)
     tmp_dl = cached.with_suffix(".zip.part")
     try:
-        req = urllib.request.Request(PYTHON_EMBED_URL, headers={"User-Agent": "MIE-Builder/0.4.6"})
+        req = urllib.request.Request(PYTHON_EMBED_URL, headers={"User-Agent": "MIE-Builder/0.6.8"})
         with urllib.request.urlopen(req, timeout=45.0) as resp, tmp_dl.open("wb") as fh:
             shutil.copyfileobj(resp, fh)
         tmp_dl.replace(cached)
@@ -503,6 +520,7 @@ def run_build(
     svg_text, svg_src = resolve_favicon_svg_text(repo_root)
     convert_svg_to_ico(svg_text, ico_path)
     if ico_path != cache_build / "mie_icon.ico":
+        cache_build.mkdir(parents=True, exist_ok=True)
         shutil.copy2(ico_path, cache_build / "mie_icon.ico")
     print(f"[ICON] Converted verbatim {svg_src.relative_to(repo_root)} -> {ico_path}")
 
@@ -563,16 +581,33 @@ def run_build(
     staging_dir.mkdir(parents=True, exist_ok=True)
 
     exe_path = build_thin_launcher_exe(ico_path, staging_dir, repo_root=repo_root)
-    (staging_dir / "UPGRADE.md").write_text(
-        UPGRADE_MD_TEMPLATE.format(version=APP_VERSION),
-        encoding="utf-8",
-    )
+    root_upgrade_md = repo_root / "UPGRADE.md"
+    if root_upgrade_md.is_file():
+        shutil.copy2(root_upgrade_md, staging_dir / "UPGRADE.md")
+    else:
+        (staging_dir / "UPGRADE.md").write_text(
+            UPGRADE_MD_TEMPLATE.format(version=APP_VERSION),
+            encoding="utf-8",
+        )
+    for doc_name in ("README.md", "README_CN.md", ".env.example"):
+        doc_src = repo_root / doc_name
+        if doc_src.is_file():
+            shutil.copy2(doc_src, staging_dir / doc_name)
+
+    sdk_doc_src = repo_root / "docs" / "CUSTOM_MODEL_PLUGIN_SDK_CN.md"
+    if sdk_doc_src.is_file():
+        (staging_dir / "docs").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(sdk_doc_src, staging_dir / "docs" / sdk_doc_src.name)
 
     _copy_clean_tree(repo_root / "src", staging_dir / "src")
     _copy_clean_tree(repo_root / "desktop", staging_dir / "desktop")
     _copy_clean_tree(repo_root / "config", staging_dir / "config")
     _copy_clean_tree(web_dist, staging_dir / "web" / "dist")
-    (staging_dir / "data" / "models").mkdir(parents=True, exist_ok=True)
+    custom_models_stage = staging_dir / "data" / "models" / "custom"
+    custom_models_stage.mkdir(parents=True, exist_ok=True)
+    tpl_src = repo_root / "src" / "models" / "templates" / "example_momentum_plugin.py.template"
+    if tpl_src.is_file():
+        shutil.copy2(tpl_src, custom_models_stage / tpl_src.name)
     (staging_dir / "logs").mkdir(parents=True, exist_ok=True)
 
     embed_dir = staging_dir / "runtime" / "python-embed"

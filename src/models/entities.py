@@ -203,6 +203,33 @@ class PredictionResult(BaseModel):
         default=False,
         description="Whether weights were restored from verified persisted artifact",
     )
+    active_model_id: str | None = Field(
+        default=None,
+        description="Registered default model ID used for this prediction if any",
+    )
+    model_family: str | None = Field(
+        default=None,
+        description="Registered model family (e.g. lightgbm, ridge) in model_registry",
+    )
+    effective_family: str | None = Field(
+        default=None,
+        description="Effective executing family (equals fallback target when optional dep absent)",
+    )
+    fallback_used: bool = Field(default=False)
+    fallback_reason: str | None = Field(default=None)
+    trained_at: str | None = Field(
+        default=None,
+        description="UTC ISO8601 timestamp when the active registered model was trained",
+    )
+    conformal_calibration: dict[str, Any] | None = Field(default=None)
+    band_80_lower: list[float] = Field(default_factory=list)
+    band_80_upper: list[float] = Field(default_factory=list)
+    band_95_lower: list[float] = Field(default_factory=list)
+    band_95_upper: list[float] = Field(default_factory=list)
+    point_curve: list[float] = Field(default_factory=list)
+    ensemble_weights: list[dict[str, Any]] = Field(default_factory=list)
+    ensemble_meta: dict[str, Any] | None = Field(default=None)
+    plugin_id: str | None = Field(default=None)
 
     @model_validator(mode="after")
     def validate_bounds_and_probs(self) -> PredictionResult:

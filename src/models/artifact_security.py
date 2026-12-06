@@ -158,6 +158,12 @@ def get_serialization_param_validator(
 
 register_safe_serialization_format("json_params_v1")
 register_safe_serialization_format("lgbm_text_v1", param_validator=validate_lgbm_params)
+register_safe_serialization_format("xgb_json_v1")
+register_safe_serialization_format("cbm_binary_v1")
+register_safe_serialization_format("hist_gbm_json_v1")
+register_safe_serialization_format("ensemble_json_v1")
+register_safe_serialization_format("custom_python_v1")
+register_safe_serialization_format("onnx_runtime_v1")
 ALLOWED_SERIALIZATION_FORMATS = list_safe_serialization_formats()
 
 

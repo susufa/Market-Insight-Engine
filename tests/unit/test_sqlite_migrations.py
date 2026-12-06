@@ -58,6 +58,23 @@ V4_INDEXES = {
     "idx_model_registry_lookup",
 }
 
+V6_TABLES = {
+    "ml_training_tasks",
+}
+
+V6_INDEXES = {
+    "idx_model_registry_default",
+    "idx_ml_training_tasks_created",
+}
+
+V7_TABLES = {
+    "ml_arena_runs",
+}
+
+V7_INDEXES = {
+    "idx_ml_arena_runs_lookup",
+}
+
 
 async def _fetch_sqlite_objects(conn: aiosqlite.Connection, obj_type: str) -> set[str]:
     async with conn.execute(
@@ -74,7 +91,7 @@ async def test_cold_start_initializes_latest_schema_and_all_tables(tmp_path: Pat
     await mgr.connect()
     try:
         assert await mgr.get_schema_version() == LATEST_SCHEMA_VERSION
-        assert LATEST_SCHEMA_VERSION == 4
+        assert LATEST_SCHEMA_VERSION == 7
 
         tables = await _fetch_sqlite_objects(mgr.conn, "table")
         indexes = await _fetch_sqlite_objects(mgr.conn, "index")
@@ -86,6 +103,10 @@ async def test_cold_start_initializes_latest_schema_and_all_tables(tmp_path: Pat
         assert V3_INDEXES.issubset(indexes)
         assert V4_TABLES.issubset(tables)
         assert V4_INDEXES.issubset(indexes)
+        assert V6_TABLES.issubset(tables)
+        assert V6_INDEXES.issubset(indexes)
+        assert V7_TABLES.issubset(tables)
+        assert V7_INDEXES.issubset(indexes)
     finally:
         await mgr.close()
 
@@ -146,16 +167,18 @@ async def test_upgrade_from_v1_and_idempotent_reinit(tmp_path: Path) -> None:
     mgr = SQLiteMetadataManager(db_path=db_path)
     await mgr.connect()
     try:
-        assert await mgr.get_schema_version() == 4
+        assert await mgr.get_schema_version() == LATEST_SCHEMA_VERSION
         tables = await _fetch_sqlite_objects(mgr.conn, "table")
         assert V2_TABLES.issubset(tables)
         assert V3_TABLES.issubset(tables)
         assert V4_TABLES.issubset(tables)
+        assert V6_TABLES.issubset(tables)
+        assert V7_TABLES.issubset(tables)
 
         # Idempotent repeated calls must not fail or alter version
         await mgr._init_schema()
         await mgr._init_schema()
-        assert await mgr.get_schema_version() == 4
+        assert await mgr.get_schema_version() == LATEST_SCHEMA_VERSION
     finally:
         await mgr.close()
 

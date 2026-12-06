@@ -5,39 +5,33 @@ import {
   ArrowUpRight,
   Star,
   Plus,
-  ChevronRight,
 } from 'lucide-react';
 import type {
   AcquisitionTaskEventSnapshot,
-  AdjustType,
   ColorScheme,
   IndexQuote,
+  OnlineSecurityCandidate,
   Security,
-  Timeframe,
 } from '../types';
+import { registerOnlineSecurity, resolveOnlineSecurities } from '../api';
+import { useI18n } from '../i18n/I18nContext';
+import type { Locale } from '../i18n/types';
 import { formatSecurityDisplayName, fmtPct, fmtPrice, tone } from '../lib/format';
 
 interface TopBarProps {
   indices: IndexQuote[];
   securities: Security[];
   selectedSymbol: string;
-  selectedSecurity?: Security;
   onSelectSymbol: (symbol: string) => void;
-  timeframe: Timeframe;
-  onTimeframeChange: (tf: Timeframe) => void;
-  adjType: AdjustType;
-  onAdjTypeChange: (adj: AdjustType) => void;
   colorScheme: ColorScheme;
   onColorSchemeChange: (cs: ColorScheme) => void;
-  isWatchlisted: boolean;
-  watchlistBusy?: boolean;
-  onToggleWatchlist: (symbol: string) => void;
   isRefreshing: boolean;
   onRefresh: () => void;
   activeTask?: AcquisitionTaskEventSnapshot | null;
   onOpenMonitor: () => void;
   onOpenUpdate: () => void;
   watchlistSymbols?: string[];
+  onSecurityRegistered?: (sec: Security) => void;
   isDesktop?: boolean;
   isWindowBlurred?: boolean;
   isWindowMaximized?: boolean;
@@ -49,18 +43,10 @@ interface TopBarProps {
 const isMac =
   typeof navigator !== 'undefined' && /mac/i.test(navigator.platform || navigator.userAgent);
 
-const TIMEFRAMES: Array<{ id: Timeframe; label: string }> = [
-  { id: '1d', label: '日' },
-  { id: '1w', label: '周' },
-  { id: '1M', label: '月' },
-  { id: '1Q', label: '季' },
-  { id: '1Y', label: '年' },
-];
-
-const ADJUST_CYCLE: Array<{ id: AdjustType; label: string }> = [
-  { id: 'qfq', label: '前复权' },
-  { id: 'hfq', label: '后复权' },
-  { id: 'none', label: '不复权' },
+const LANG_OPTIONS: Array<{ id: Locale; label: string; title: string }> = [
+  { id: 'zh-CN', label: '简', title: '简体中文' },
+  { id: 'zh-TW', label: '繁', title: '繁體中文' },
+  { id: 'en-US', label: 'EN', title: 'English' },
 ];
 
 function normalizeDirectSymbol(raw: string): string | null {
@@ -68,7 +54,7 @@ function normalizeDirectSymbol(raw: string): string | null {
   if (!cleaned || /\s/.test(cleaned) || cleaned.length > 32) {
     return null;
   }
-  if (/^[A-Z0-9_-]{1,24}\.(SH|SZ|BJ|HK|INDEX)$/.test(cleaned)) {
+  if (/^[A-Z0-9._-]{1,24}\.(SH|SZ|BJ|HK|US|TW|TWO|T|KS|KQ|INDEX)$/.test(cleaned)) {
     return cleaned;
   }
   if (/^(6\d{5}|90\d{4})$/.test(cleaned)) {
@@ -90,23 +76,16 @@ export const TopBar: React.FC<TopBarProps> = ({
   indices,
   securities,
   selectedSymbol,
-  selectedSecurity,
   onSelectSymbol,
-  timeframe,
-  onTimeframeChange,
-  adjType,
-  onAdjTypeChange,
   colorScheme,
   onColorSchemeChange,
-  isWatchlisted,
-  watchlistBusy = false,
-  onToggleWatchlist,
   isRefreshing,
   onRefresh,
   activeTask,
   onOpenMonitor,
   onOpenUpdate,
   watchlistSymbols = [],
+  onSecurityRegistered,
   isDesktop = false,
   isWindowBlurred = false,
   isWindowMaximized = false,
@@ -114,9 +93,13 @@ export const TopBar: React.FC<TopBarProps> = ({
   onMinimizeWindow,
   onToggleMaximize,
 }) => {
+  const { locale, setLocale, t } = useI18n();
   const [term, setTerm] = useState('');
   const [open, setOpen] = useState(false);
   const [active, setActive] = useState(0);
+  const [onlineLoading, setOnlineLoading] = useState(false);
+  const [onlineResults, setOnlineResults] = useState<OnlineSecurityCandidate[] | null>(null);
+  const [onlineBusySymbol, setOnlineBusySymbol] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
@@ -129,14 +112,70 @@ export const TopBar: React.FC<TopBarProps> = ({
       ? securities.filter(
           (s) =>
             s.symbol.toLowerCase().includes(keyword) ||
-            s.name.toLowerCase().includes(keyword),
+            s.name.toLowerCase().includes(keyword) ||
+            (s.en_name ?? '').toLowerCase().includes(keyword) ||
+            (s.pinyin_initials ?? '').toLowerCase().includes(keyword),
         )
       : securities;
   }, [securities, term]);
 
   useEffect(() => {
     setActive(0);
+    setOnlineResults(null);
   }, [term, open]);
+
+  const handleTriggerOnlineSearch = useCallback(async () => {
+    const q = term.trim();
+    if (!q || onlineLoading) return;
+    setOnlineLoading(true);
+    try {
+      const res = await resolveOnlineSecurities(q, 10);
+      setOnlineResults(res.items ?? []);
+    } catch {
+      setOnlineResults([]);
+    } finally {
+      setOnlineLoading(false);
+    }
+  }, [term, onlineLoading]);
+
+  const handlePickOnlineCandidate = useCallback(
+    async (cand: OnlineSecurityCandidate) => {
+      if (onlineBusySymbol) return;
+      if (cand.in_local_catalog) {
+        onSelectSymbol(cand.symbol);
+        setTerm('');
+        setOpen(false);
+        inputRef.current?.blur();
+        return;
+      }
+      setOnlineBusySymbol(cand.symbol);
+      try {
+        const reg = await registerOnlineSecurity({
+          symbol: cand.symbol,
+          name: cand.name,
+          en_name: cand.en_name,
+          region: cand.region,
+          exchange: cand.exchange,
+          currency: cand.currency,
+          asset_type: cand.asset_type,
+        });
+        if (reg?.security) {
+          onSecurityRegistered?.(reg.security);
+          onSelectSymbol(reg.security.symbol);
+        } else {
+          onSelectSymbol(cand.symbol);
+        }
+        setTerm('');
+        setOpen(false);
+        inputRef.current?.blur();
+      } catch {
+        /* ignore transient registration errors */
+      } finally {
+        setOnlineBusySymbol(null);
+      }
+    },
+    [onlineBusySymbol, onSecurityRegistered, onSelectSymbol],
+  );
 
   useEffect(() => {
     if (!open || !listRef.current) return;
@@ -193,6 +232,8 @@ export const TopBar: React.FC<TopBarProps> = ({
         choose(hit.symbol);
       } else if (directSymbol) {
         choose(directSymbol);
+      } else if (term.trim().length >= 2) {
+        void handleTriggerOnlineSearch();
       }
     } else if (event.key === 'Escape') {
       setOpen(false);
@@ -200,11 +241,11 @@ export const TopBar: React.FC<TopBarProps> = ({
     }
   };
 
-  const currentAdj = ADJUST_CYCLE.find((a) => a.id === adjType) ?? ADJUST_CYCLE[0];
-  const cycleAdj = () => {
-    const idx = ADJUST_CYCLE.findIndex((a) => a.id === adjType);
-    const next = ADJUST_CYCLE[(idx + 1) % ADJUST_CYCLE.length];
-    onAdjTypeChange(next.id);
+  const upIsRed = colorScheme === 'CN';
+  const idxToneClass = (pct: number | null | undefined) => {
+    const tVal = tone(pct);
+    if (tVal === 'flat') return 'flat';
+    return (tVal === 'up') === upIsRed ? 'up' : 'down';
   };
 
   return (
@@ -215,14 +256,14 @@ export const TopBar: React.FC<TopBarProps> = ({
             className="traffic-lights"
             data-blurred={isWindowBlurred}
             role="group"
-            aria-label="桌面窗口控制"
+            aria-label={t('top.winControls')}
           >
             <button
               type="button"
               className="traffic-dot traffic-dot--close"
               onClick={onCloseWindow}
-              title="关闭并退出"
-              aria-label="关闭窗口"
+              title={t('top.winCloseTitle')}
+              aria-label={t('top.winCloseAria')}
             >
               <svg viewBox="0 0 8 8" className="traffic-dot__glyph" aria-hidden="true">
                 <path
@@ -237,8 +278,8 @@ export const TopBar: React.FC<TopBarProps> = ({
               type="button"
               className="traffic-dot traffic-dot--min"
               onClick={onMinimizeWindow}
-              title="最小化"
-              aria-label="最小化窗口"
+              title={t('top.winMinTitle')}
+              aria-label={t('top.winMinAria')}
             >
               <svg viewBox="0 0 8 8" className="traffic-dot__glyph" aria-hidden="true">
                 <path
@@ -253,8 +294,8 @@ export const TopBar: React.FC<TopBarProps> = ({
               type="button"
               className="traffic-dot traffic-dot--max"
               onClick={onToggleMaximize}
-              title={isWindowMaximized ? '还原默认比例' : '最大化到工作区'}
-              aria-label={isWindowMaximized ? '还原窗口' : '最大化窗口'}
+              title={isWindowMaximized ? t('top.winRestoreTitle') : t('top.winMaxTitle')}
+              aria-label={isWindowMaximized ? t('top.winRestoreAria') : t('top.winMaxAria')}
             >
               <svg viewBox="0 0 8 8" className="traffic-dot__glyph" aria-hidden="true">
                 <rect
@@ -271,125 +312,103 @@ export const TopBar: React.FC<TopBarProps> = ({
             </button>
           </div>
         )}
-        <span className="moss-crumb__root">Market Insight</span>
-        <ChevronRight size={13} className="text-[var(--ink-faint)] shrink-0" />
-        <span className="moss-crumb__active">
-          <span className="num">{selectedSymbol}</span>
-          {(() => {
-            const label = formatSecurityDisplayName(
-              selectedSymbol,
-              selectedSecurity?.name,
-              selectedSecurity?.en_name,
-            );
-            return label ? (
-              <span className="ml-1.5 font-normal text-[var(--ink-soft)]">{label}</span>
-            ) : null;
-          })()}
-        </span>
 
-        <button
-          type="button"
-          className="star-btn"
-          data-starred={isWatchlisted}
-          disabled={watchlistBusy || !selectedSymbol}
-          onClick={() => onToggleWatchlist(selectedSymbol)}
-          title={isWatchlisted ? '移出自选股' : '加入自选股'}
-          aria-label={isWatchlisted ? '移出自选股' : '加入自选股'}
-          aria-pressed={isWatchlisted}
-        >
-          <Star
-            size={12}
-            style={
-              isWatchlisted
-                ? { color: 'var(--accent)', fill: 'var(--accent)' }
-                : undefined
-            }
-          />
-        </button>
-
-        {indices.length > 0 && (
-          <div className="moss-index-mini hidden 2xl:flex" aria-label="主要指数">
-            {indices.slice(0, 2).map((item) => (
-              <span key={item.symbol} className="moss-index-mini__item" title={item.label}>
-                <span className="text-[var(--ink-faint)]">{item.label}</span>
-                <span className="num text-[var(--ink-soft)]">{fmtPrice(item.price)}</span>
-                <span className={'num ' + tone(item.pct)}>
-                  {item.price === null ? '—' : fmtPct(item.pct)}
-                </span>
-              </span>
-            ))}
-          </div>
-        )}
+        <div className="lang-seg" role="group" aria-label={t('top.langGroup')} data-testid="lang-switcher">
+          {LANG_OPTIONS.map((item) => (
+            <button
+              type="button"
+              key={item.id}
+              className="lang-seg__btn"
+              data-active={locale === item.id}
+              data-lang={item.id}
+              onClick={() => setLocale(item.id)}
+              title={item.title}
+              aria-pressed={locale === item.id}
+            >
+              {item.label}
+            </button>
+          ))}
+        </div>
       </div>
 
       {isDesktop && (
         <div
           className="moss-topbar__drag pywebview-drag-region"
           onDoubleClick={onToggleMaximize}
-          title="按住拖动窗口，双击切换最大化/还原"
+          title={t('top.dragHint')}
           aria-hidden="true"
         />
       )}
 
       <div className="moss-topbar__center">
-        <div className="seg seg--pill" role="group" aria-label="K线周期">
-          {TIMEFRAMES.map((tf) => (
+        <div
+          className="moss-index-grid"
+          aria-label={t('top.indicesAria')}
+          data-testid="topbar-index-grid"
+        >
+          {indices.slice(0, 6).map((item) => (
             <button
               type="button"
-              key={tf.id}
-              className="seg__item"
-              data-active={timeframe === tf.id}
-              onClick={() => onTimeframeChange(tf.id)}
+              key={item.symbol}
+              className="moss-index-cell"
+              data-testid="topbar-index-cell"
+              data-symbol={item.symbol}
+              data-active={selectedSymbol === item.symbol}
+              onClick={() => onSelectSymbol(item.symbol)}
+              title={`${item.label} (${item.symbol})${item.lastTradeDate ? ` · ${item.lastTradeDate}` : ''}`}
             >
-              {tf.label}
+              <div className="moss-index-cell__top">
+                <span className="moss-index-cell__name">{item.label}</span>
+                <span className="moss-index-cell__code">{item.symbol}</span>
+              </div>
+              <div className="moss-index-cell__bot">
+                <span className="text-[var(--ink-soft)]">
+                  {item.price === null ? '—' : fmtPrice(item.price)}
+                </span>
+                <span className={item.price === null ? 'flat' : idxToneClass(item.pct)}>
+                  {item.price === null ? '—' : fmtPct(item.pct)}
+                </span>
+              </div>
             </button>
           ))}
         </div>
-
-        <button
-          type="button"
-          className="moss-top-pill hidden md:inline-flex"
-          onClick={cycleAdj}
-          title="点击切换复权口径（前复权 / 后复权 / 不复权）"
-        >
-          {currentAdj.label}
-        </button>
-
-        <button
-          type="button"
-          className="moss-top-pill hidden lg:inline-flex"
-          onClick={() => onColorSchemeChange(colorScheme === 'CN' ? 'INTL' : 'CN')}
-          title="切换涨跌配色（红涨绿跌 / 绿涨红跌）"
-        >
-          <span
-            className="inline-block h-2 w-2 rounded-full"
-            style={{ background: colorScheme === 'CN' ? 'var(--up)' : 'var(--down)' }}
-          />
-          <span>{colorScheme === 'CN' ? '红涨' : '绿涨'}</span>
-        </button>
       </div>
 
       {isDesktop && (
         <div
           className="moss-topbar__drag pywebview-drag-region"
           onDoubleClick={onToggleMaximize}
-          title="按住拖动窗口，双击切换最大化/还原"
+          title={t('top.dragHint')}
           aria-hidden="true"
         />
       )}
 
       <div className="moss-topbar__right">
+        <button
+          type="button"
+          className="moss-top-pill shrink-0"
+          data-testid="topbar-color-toggle"
+          onClick={() => onColorSchemeChange(colorScheme === 'CN' ? 'INTL' : 'CN')}
+          title={t('top.colorSchemeTitle')}
+        >
+          <span
+            className="inline-block h-2 w-2 rounded-full"
+            style={{ background: colorScheme === 'CN' ? 'var(--up)' : 'var(--down)' }}
+          />
+          <span>{colorScheme === 'CN' ? t('top.colorUpRed') : t('top.colorUpGreen')}</span>
+        </button>
+
         <div className="search" ref={wrapRef}>
           <div className="search__box">
             <Search size={13} strokeWidth={1.8} className="shrink-0 text-[var(--ink-faint)]" />
             <input
               ref={inputRef}
               className="search__input"
-              placeholder="搜索代码 / 名称"
+              placeholder={t('top.searchPlaceholder')}
               value={term}
               spellCheck={false}
               autoComplete="off"
-              aria-label="搜索标的"
+              aria-label={t('top.searchAria')}
               onChange={(event) => {
                 setTerm(event.target.value);
                 setOpen(true);
@@ -397,17 +416,19 @@ export const TopBar: React.FC<TopBarProps> = ({
               onFocus={() => setOpen(true)}
               onKeyDown={onInputKey}
             />
-            <span className="search__kbd" title="按 Ctrl/⌘ + K 或 / 快速聚焦">
+            <span className="search__kbd" title={t('top.searchShortcutTitle')}>
               {isMac ? '⌘K' : '/'}
             </span>
           </div>
 
           {open && (
-            <div className="search__pop" role="listbox" aria-label="标的搜索结果">
+            <div className="search__pop" role="listbox" aria-label={t('top.searchResultsAria')}>
               <div className="search__meta">
-                <span className="eyebrow">{term.trim() ? 'SEARCH' : 'ALL SECURITIES'}</span>
                 <span className="eyebrow">
-                  {results.length} / {securities.length} 标的
+                  {term.trim() ? t('top.searchMetaSearch') : t('top.searchMetaAll')}
+                </span>
+                <span className="eyebrow">
+                  {t('top.searchMetaCount', { matched: results.length, total: securities.length })}
                 </span>
               </div>
               <div className="search__list" ref={listRef}>
@@ -425,17 +446,17 @@ export const TopBar: React.FC<TopBarProps> = ({
                       <span className="flex min-w-0 items-baseline gap-2">
                         <span className="search__item-symbol">{directSymbol}</span>
                         <span className="search__item-name truncate">
-                          按代码直接切换（回车直达）
+                          {t('top.searchDirectTitle')}
                         </span>
                       </span>
-                      <span className="search__item-market">直达</span>
+                      <span className="search__item-market">{t('top.searchDirectBadge')}</span>
                     </button>
                   )}
                 {results.length === 0 && !directSymbol ? (
                   <div className="px-2 py-3 text-center text-[0.7rem] text-[var(--ink-faint)]">
                     {securities.length === 0
-                      ? '本地标的名录为空 · 可直接输入代码（如 600519 或 600519.SH）回车直切，或先执行「更新行情」'
-                      : '未找到匹配标的'}
+                      ? t('top.searchEmptyCatalog')
+                      : t('top.searchNoMatch')}
                   </div>
                 ) : (
                   results.map((item, index) => (
@@ -479,6 +500,57 @@ export const TopBar: React.FC<TopBarProps> = ({
                     </button>
                   ))
                 )}
+                {term.trim().length >= 2 &&
+                  !results.some(
+                    (item) => item.symbol.toUpperCase() === term.trim().toUpperCase(),
+                  ) && (
+                    <>
+                      <button
+                        type="button"
+                        className="search__online-btn"
+                        data-testid="topbar-online-search-btn"
+                        disabled={onlineLoading}
+                        onClick={() => void handleTriggerOnlineSearch()}
+                      >
+                        <span>
+                          {onlineLoading
+                            ? t('top.searchOnlineLoading')
+                            : t('top.searchOnlineTrigger', { query: term.trim() })}
+                        </span>
+                        <ArrowUpRight size={11} />
+                      </button>
+                      {onlineResults !== null && onlineResults.length === 0 && (
+                        <div className="px-2.5 py-2 text-[0.65rem] text-[var(--ink-faint)]">
+                          {t('top.searchOnlineEmpty')}
+                        </div>
+                      )}
+                      {onlineResults &&
+                        onlineResults.map((cand) => (
+                          <button
+                            type="button"
+                            key={`online-${cand.symbol}`}
+                            className="search__item"
+                            disabled={onlineBusySymbol === cand.symbol}
+                            onClick={() => void handlePickOnlineCandidate(cand)}
+                          >
+                            <span className="flex min-w-0 items-baseline gap-2">
+                              <span className="search__item-symbol">{cand.symbol}</span>
+                              <span className="search__item-name truncate">{cand.name}</span>
+                            </span>
+                            <span className="flex shrink-0 items-center gap-1.5 text-[0.62rem]">
+                              <span className="eyebrow">
+                                {cand.region}/{cand.currency}
+                              </span>
+                              <span style={{ color: 'var(--accent)' }}>
+                                {cand.in_local_catalog
+                                  ? t('top.searchOnlineInCatalog')
+                                  : t('top.searchOnlineAdd')}
+                              </span>
+                            </span>
+                          </button>
+                        ))}
+                    </>
+                  )}
               </div>
             </div>
           )}
@@ -489,8 +561,8 @@ export const TopBar: React.FC<TopBarProps> = ({
             type="button"
             className="mini-progress"
             onClick={onOpenMonitor}
-            title="点击展开任务监控抽屉"
-            aria-label="展开运行中任务进度"
+            title={t('top.miniProgressTitle')}
+            aria-label={t('top.miniProgressAria')}
           >
             <span className="led led--live" />
             <span className="num text-[0.64rem] font-semibold">
@@ -512,15 +584,20 @@ export const TopBar: React.FC<TopBarProps> = ({
           className="btn btn--icon h-[1.95rem] w-[1.95rem] rounded-full"
           onClick={onRefresh}
           disabled={isRefreshing}
-          title="刷新全部行情、指标与预测"
-          aria-label="刷新全部数据"
+          title={t('top.refreshTitle')}
+          aria-label={t('top.refreshAria')}
         >
           <RefreshCw size={13} className={isRefreshing ? 'spin' : undefined} />
         </button>
 
-        <button type="button" className="btn btn--primary h-[1.95rem] px-3.5" onClick={onOpenUpdate}>
+        <button
+          type="button"
+          className="btn btn--primary h-[1.95rem] shrink-0 px-3"
+          data-testid="topbar-update-cta"
+          onClick={onOpenUpdate}
+        >
           <Plus size={13} strokeWidth={2.4} />
-          <span>更新行情</span>
+          <span>{t('top.updateCta')}</span>
         </button>
       </div>
     </header>

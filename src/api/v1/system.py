@@ -24,6 +24,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 
+import api.v1.market as market_api
 from api.auth import require_auth, require_read_auth_if_configured
 from api.rate_limit import rate_limit_read, rate_limit_write
 from api.v1.market import get_storage
@@ -37,8 +38,10 @@ from core.provider_config import (
     summarize_configured_providers,
 )
 from core.version import APP_VERSION, STEP_VERSION
+from storage.read_cache import CACHE_PREFIX_OVERVIEW, CACHE_PREFIX_STORAGE
 
 router = APIRouter(prefix="/system", tags=["System"])
+storage_router = APIRouter(prefix="/storage", tags=["Storage"])
 
 
 class HealthResponse(BaseModel):
@@ -136,7 +139,10 @@ async def get_provider_config() -> ProviderConfigPublicView:
 )
 async def update_provider_config(req: ProviderConfigUpdateRequest) -> ProviderConfigPublicView:
     """Persist data-source credentials and network settings without disclosing raw tokens."""
-    return save_provider_config(req, get_settings())
+    updated = save_provider_config(req, get_settings())
+    if market_api._storage_engine is not None:
+        market_api._storage_engine.sqlite.read_cache.invalidate_prefix(CACHE_PREFIX_OVERVIEW)
+    return updated
 
 
 @router.get(
@@ -147,15 +153,43 @@ async def update_provider_config(req: ProviderConfigUpdateRequest) -> ProviderCo
 async def system_overview() -> SystemOverviewResponse:
     """Return lightweight local database counts, coverage horizon, and provider summary."""
     storage = await get_storage()
+    hit, cached = storage.sqlite.read_cache.get_entry("overview:system")
+    if hit:
+        return SystemOverviewResponse(**cached)
     overview = await storage.sqlite.get_storage_overview()
     providers = summarize_configured_providers(get_settings())
-    return SystemOverviewResponse(
-        cached_securities_count=int(overview["cached_securities_count"]),
-        covered_symbols_count=int(overview["covered_symbols_count"]),
-        latest_bar_date=overview["latest_bar_date"],
-        watchlist_count=int(overview["watchlist_count"]),
-        providers=providers,
-    )
+    payload = {
+        "cached_securities_count": int(overview["cached_securities_count"]),
+        "covered_symbols_count": int(overview["covered_symbols_count"]),
+        "latest_bar_date": overview["latest_bar_date"],
+        "watchlist_count": int(overview["watchlist_count"]),
+        "providers": providers,
+    }
+    storage.sqlite.read_cache.set("overview:system", payload)
+    return SystemOverviewResponse(**payload)
+
+
+class IntradayStorageSummary(BaseModel):
+    file_count: int = 0
+    symbol_count: int = 0
+    symbols: list[str] = Field(default_factory=list)
+    size_mb: float = 0.0
+    retention_days: int = 30
+    retention_1m_days: int = 5
+    max_symbols: int = 50
+    max_total_mb: int = 256
+    on_demand_only: bool = True
+
+
+class IntradayPruneResponse(BaseModel):
+    status: str = "completed"
+    deleted_files: int
+    trimmed_files: int = 0
+    reclaimed_bytes: int
+    cutoff_day: str
+    remaining_files: int
+    symbol_count: int = 0
+    size_mb: float = 0.0
 
 
 class StorageStatsResponse(BaseModel):
@@ -180,6 +214,7 @@ class StorageStatsResponse(BaseModel):
     queue_depth: int
     write_queue_running: bool
     last_compacted_at: str | None = None
+    intraday: IntradayStorageSummary = Field(default_factory=IntradayStorageSummary)
 
 
 class StorageCompactResponse(BaseModel):
@@ -206,7 +241,11 @@ _storage_compact_api_lock = asyncio.Lock()
 async def get_storage_stats() -> StorageStatsResponse:
     """Return hot/cold/legacy Parquet tier metrics, disk quota usage, and write-queue state."""
     storage = await get_storage()
+    hit, cached = storage.sqlite.read_cache.get_entry("storage:stats")
+    if hit:
+        return StorageStatsResponse(**cached)
     stats = await storage.get_storage_stats()
+    storage.sqlite.read_cache.set("storage:stats", stats)
     return StorageStatsResponse(**stats)
 
 
@@ -230,6 +269,8 @@ async def compact_storage(
     async with _storage_compact_api_lock:
         storage = await get_storage()
         report = await storage.compact_storage(force=force)
+        storage.sqlite.read_cache.invalidate_prefix(CACHE_PREFIX_OVERVIEW)
+        storage.sqlite.read_cache.invalidate_prefix(CACHE_PREFIX_STORAGE)
         return StorageCompactResponse(
             status="completed",
             compacted_hot_files=report.compacted_hot_files,
@@ -242,6 +283,37 @@ async def compact_storage(
             duration_ms=report.duration_ms,
             compacted_at=datetime.now(UTC),
         )
+
+
+async def _run_intraday_prune(dry_run: bool = False) -> IntradayPruneResponse:
+    storage = await get_storage()
+    report = await storage.prune_expired_intraday(dry_run=dry_run)
+    storage.sqlite.read_cache.invalidate_prefix("storage:")
+    return IntradayPruneResponse(status="completed", **report)
+
+
+@storage_router.post(
+    "/intraday/prune",
+    response_model=IntradayPruneResponse,
+    dependencies=[Depends(rate_limit_write), Depends(require_auth)],
+)
+async def prune_intraday_storage(
+    dry_run: bool = Query(default=False, description="Estimate cleanup without deleting files"),
+) -> IntradayPruneResponse:
+    """Prune expired/LRU-evicted files from `data/parquet/intraday/`."""
+    return await _run_intraday_prune(dry_run=dry_run)
+
+
+@router.post(
+    "/storage/intraday/prune",
+    response_model=IntradayPruneResponse,
+    dependencies=[Depends(rate_limit_write), Depends(require_auth)],
+)
+async def prune_intraday_storage_alias(
+    dry_run: bool = Query(default=False, description="Estimate cleanup without deleting files"),
+) -> IntradayPruneResponse:
+    """System-scoped alias for pruning `data/parquet/intraday/`."""
+    return await _run_intraday_prune(dry_run=dry_run)
 
 
 # --------------------------------------------------------------------------- #

@@ -59,6 +59,7 @@ from models.execution import (
 )
 from models.registry import ModelRegistry
 from models.thresholds import ThresholdMode
+from models.training_manager import predict_with_registered_model
 from storage.composite_engine import CompositeStorageEngine
 
 logger = logging.getLogger(__name__)
@@ -423,6 +424,8 @@ async def get_forecast(
     request: Request,
     symbol: str = Query(default="600519.SH", description="Security symbol"),
     model_name: str = Query(default="lightgbm_quant_model", description="Model name"),
+    model_id: str | None = Query(default=None, description="Explicit registered model ID"),
+    model_family: str | None = Query(default=None, description="Explicit registered family"),
     horizon: int = Query(default=5, ge=1, le=60, description="Forecast horizon in days"),
     timeframe: Timeframe = Query(default=Timeframe.D1, description="Bar timeframe"),
     scope: ModelScope = Query(default=ModelScope.PER_SYMBOL, description="Model isolation scope"),
@@ -445,6 +448,25 @@ async def get_forecast(
         )
 
     reg = get_prediction_registry()
+    if timeframe == Timeframe.D1 and not allow_synthetic:
+        reg_pred_dict = await predict_with_registered_model(
+            storage=engine,
+            symbol=clean_symbol,
+            horizon=horizon,
+            bars=bars,
+            requested_model=clean_model,
+            model_id=model_id,
+            model_family=model_family,
+        )
+        if reg_pred_dict is not None:
+            return _prediction_result_from_registry_dict(
+                reg_pred_dict=reg_pred_dict,
+                symbol=clean_symbol,
+                timeframe=timeframe,
+                horizon=horizon,
+                scope=scope,
+            )
+
     executor = await get_execution_manager_with_store()
     dedupe_key = (
         f"forecast:{clean_symbol}:{clean_model}:{timeframe.value}:{horizon}:"
@@ -480,6 +502,19 @@ async def get_forecast(
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=sanitize_public_error(str(exc)),
+        ) from exc
+    except ValueError as exc:
+        msg = str(exc)
+        if "insufficient" in msg.lower():
+            logger.warning("Forecast skipped for %s: %s", clean_symbol, msg)
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=sanitize_public_error(msg),
+            ) from exc
+        logger.error("Forecast failed for %s: %s", clean_symbol, exc, exc_info=True)
+        raise HTTPException(
+            status_code=500,
+            detail="Prediction computation failed. Inspect server logs with request_id.",
         ) from exc
     except Exception as exc:
         logger.error("Forecast failed for %s: %s", clean_symbol, exc, exc_info=True)
@@ -552,6 +587,19 @@ async def get_walk_forward_report(
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Prediction worker pool is busy; retry shortly.",
+        ) from exc
+    except ValueError as exc:
+        msg = str(exc)
+        if "insufficient" in msg.lower():
+            logger.warning("Walk-forward evaluation skipped for %s: %s", clean_symbol, msg)
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=sanitize_public_error(msg),
+            ) from exc
+        logger.error("Walk-forward evaluation failed: %s", exc, exc_info=True)
+        raise HTTPException(
+            status_code=500,
+            detail="Evaluation computation failed. Inspect server logs with request_id.",
         ) from exc
     except Exception as exc:
         logger.error("Walk-forward evaluation failed: %s", exc, exc_info=True)
@@ -822,6 +870,14 @@ class PredictionRunRequest(BaseModel):
         default="lightgbm_quant_model",
         description="Primary model identifier under recommended mode",
     )
+    model_id: str | None = Field(
+        default=None,
+        description="Optional registered model ID override",
+    )
+    model_family: str | None = Field(
+        default=None,
+        description="Optional registered model family override",
+    )
     force_retrain: bool = Field(
         default=False,
         description="Force background retraining even if verified weights already exist",
@@ -889,6 +945,53 @@ def _check_weights_ready(
         return True, _format_train_date(getattr(loaded, "_train_end", None), "")
     except (FileNotFoundError, ModelIntegrityError):
         return False, None
+
+
+def _prediction_result_from_registry_dict(
+    *,
+    reg_pred_dict: dict[str, Any],
+    symbol: str,
+    timeframe: Timeframe,
+    horizon: int,
+    scope: ModelScope = ModelScope.PER_SYMBOL,
+) -> PredictionResult:
+    """Construct a `PredictionResult` cleanly from SHA-256 verified registered inference."""
+    return PredictionResult(
+        symbol=symbol,
+        model_name=str(reg_pred_dict["model_name"]),
+        model_version=str(reg_pred_dict["model_version"]),
+        timeframe=timeframe,
+        horizon=horizon,
+        as_of=reg_pred_dict["as_of"],
+        point_estimate=float(reg_pred_dict["point_estimate"]),
+        lower_bound=float(reg_pred_dict["lower_bound"]),
+        upper_bound=float(reg_pred_dict["upper_bound"]),
+        lower_bound_95=float(reg_pred_dict.get("lower_bound_95", reg_pred_dict["lower_bound"])),
+        upper_bound_95=float(reg_pred_dict.get("upper_bound_95", reg_pred_dict["upper_bound"])),
+        confidence=float(reg_pred_dict.get("confidence", 0.80)),
+        probabilities=dict(reg_pred_dict.get("probabilities", {})),
+        threshold_policy=dict(reg_pred_dict.get("threshold_policy", {})),
+        uncertainty_source=str(reg_pred_dict.get("uncertainty_source", "walk_forward_oos")),
+        feature_importance=dict(reg_pred_dict.get("feature_importance", {})),
+        model_id=reg_pred_dict.get("active_model_id"),
+        model_scope=scope.value,
+        loaded_from_artifact=True,
+        active_model_id=reg_pred_dict.get("active_model_id"),
+        model_family=reg_pred_dict.get("model_family"),
+        effective_family=reg_pred_dict.get("effective_family"),
+        fallback_used=bool(reg_pred_dict.get("fallback_used", False)),
+        fallback_reason=reg_pred_dict.get("fallback_reason"),
+        trained_at=reg_pred_dict.get("trained_at"),
+        conformal_calibration=reg_pred_dict.get("conformal_calibration"),
+        band_80_lower=list(reg_pred_dict.get("band_80_lower", [])),
+        band_80_upper=list(reg_pred_dict.get("band_80_upper", [])),
+        band_95_lower=list(reg_pred_dict.get("band_95_lower", [])),
+        band_95_upper=list(reg_pred_dict.get("band_95_upper", [])),
+        point_curve=list(reg_pred_dict.get("point_curve", [])),
+        ensemble_weights=list(reg_pred_dict.get("ensemble_weights", [])),
+        ensemble_meta=reg_pred_dict.get("ensemble_meta"),
+        plugin_id=reg_pred_dict.get("plugin_id"),
+    )
 
 
 def _build_consensus_summary(predictions: list[PredictionResult]) -> dict[str, Any]:
@@ -1081,6 +1184,46 @@ async def run_prediction_endpoint(
     reg = get_prediction_registry()
     executor = await get_execution_manager_with_store()
     fallback_date = bars[-1].ts.date().isoformat()
+
+    if not req.force_retrain and req.timeframe == Timeframe.D1 and not req.allow_synthetic:
+        reg_pred_dict = await predict_with_registered_model(
+            storage=engine,
+            symbol=clean_symbol,
+            horizon=req.horizon,
+            bars=bars,
+            requested_model=primary_model,
+            model_id=req.model_id,
+            model_family=req.model_family,
+        )
+        if reg_pred_dict is not None:
+            reg_pred = _prediction_result_from_registry_dict(
+                reg_pred_dict=reg_pred_dict,
+                symbol=clean_symbol,
+                timeframe=req.timeframe,
+                horizon=req.horizon,
+                scope=ModelScope.PER_SYMBOL,
+            )
+            preds_list: list[PredictionResult] = [reg_pred]
+            as_of_date = _format_train_date(
+                str(reg_pred.trained_at or ""),
+                fallback_date,
+            )
+            return {
+                "execution_path": "fast_inference",
+                "symbol": clean_symbol,
+                "timeframe": req.timeframe.value,
+                "horizon": req.horizon,
+                "mode": req.mode,
+                "device_used": device_used,
+                "device_notice": device_notice,
+                "weights_trained_as_of": as_of_date,
+                "primary_prediction": reg_pred.model_dump(mode="json"),
+                "model_predictions": [p.model_dump(mode="json") for p in preds_list],
+                "consensus": _build_consensus_summary(preds_list),
+                "baseline_check": _build_baseline_check(
+                    reg, primary_model, clean_symbol, req.timeframe, req.horizon, len(bars)
+                ),
+            }
 
     # Fast-path check: all target models have verified fitted weights & force_retrain is False
     weights_as_of: str | None = None

@@ -20,7 +20,7 @@ import time
 import zlib
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +36,7 @@ from core.entities import (
     Timeframe,
 )
 from core.exceptions import AtomicWriteError, StorageCorruptionError
+from core.market_profile import infer_listing_region, is_index_symbol
 from core.security import resolve_safe_path, validate_symbol
 
 logger = logging.getLogger(__name__)
@@ -63,16 +64,22 @@ _YEAR_DIR_RE = re.compile(r"^year=(\d{4})$")
 _BUCKET_FILE_RE = re.compile(r"^bucket=(\d+)\.parquet$")
 
 
+_REGION_TO_MARKET: dict[str, Market] = {
+    "CN": Market.CN_A,
+    "HK": Market.CN_HK,
+    "US": Market.US,
+    "TW": Market.TW,
+    "JP": Market.JP,
+    "KR": Market.KR,
+}
+
+
 def infer_market_from_symbol(symbol: str) -> Market:
-    """Infer market enum from canonical symbol suffix."""
-    upper = symbol.upper().strip()
-    if upper.endswith((".SH", ".SZ", ".BJ")):
-        return Market.CN_A
-    if upper.endswith(".HK"):
-        return Market.CN_HK
-    if upper.endswith(".INDEX"):
+    """Infer market enum from canonical symbol suffix & index registry."""
+    if is_index_symbol(symbol):
         return Market.INDEX
-    return Market.CN_A
+    region = infer_listing_region(symbol)
+    return _REGION_TO_MARKET.get(region, Market.CN_A)
 
 
 def calculate_file_checksums(path: Path) -> tuple[str, str]:
@@ -163,6 +170,8 @@ class ParquetStorageManager:
         *,
         parquet_dir: Path | None = None,
         hot_retention_days: int | None = None,
+        intraday_retention_days: int | None = None,
+        intraday_on_demand_only: bool | None = None,
         cold_bucket_count: int | None = None,
         compression: str | None = None,
         tiered_enabled: bool = True,
@@ -174,6 +183,7 @@ class ParquetStorageManager:
         self.parquet_dir = parquet_dir or (self.production_dir.parent / "parquet")
         self.hot_dir = self.parquet_dir / "hot"
         self.cold_dir = self.parquet_dir / "cold"
+        self.intraday_dir = self.parquet_dir / "intraday"
         self.hot_retention_days = max(
             1,
             int(
@@ -181,6 +191,19 @@ class ParquetStorageManager:
                 if hot_retention_days is not None
                 else settings.storage_hot_retention_days
             ),
+        )
+        self.intraday_retention_days = max(
+            1,
+            int(
+                intraday_retention_days
+                if intraday_retention_days is not None
+                else settings.storage_intraday_retention_days
+            ),
+        )
+        self.intraday_on_demand_only = bool(
+            intraday_on_demand_only
+            if intraday_on_demand_only is not None
+            else settings.storage_intraday_on_demand_only
         )
         raw_buckets = int(
             cold_bucket_count
@@ -1261,10 +1284,111 @@ class ParquetStorageManager:
                 return False
         return has_rows
 
+    def intraday_partition_path(
+        self,
+        symbol: str,
+        timeframe: Timeframe,
+        trading_day: date | str,
+    ) -> Path:
+        """
+        Resolve intraday rolling hot partition:
+        `parquet/intraday/{market}/{timeframe}/{symbol}/day=YYYY-MM-DD.parquet`.
+        """
+        if not timeframe.is_intraday():
+            raise ValueError(f"Expected intraday timeframe, got {timeframe.value!r}")
+        clean_symbol = validate_symbol(symbol)
+        market = infer_market_from_symbol(clean_symbol)
+        day_str = (
+            trading_day.isoformat()
+            if isinstance(trading_day, date)
+            else str(trading_day).strip()[:10]
+        )
+        datetime.strptime(day_str, "%Y-%m-%d")
+        return resolve_safe_path(
+            self.intraday_dir,
+            market.value,
+            timeframe.value,
+            clean_symbol,
+            f"day={day_str}.parquet",
+        )
+
+    def get_intraday_storage_summary(self) -> dict[str, Any]:
+        """Return rolling intraday hot-zone statistics without touching daily hot/cold scans."""
+        files, size_bytes = self._dir_size_bytes(self.intraday_dir)
+        return {
+            "file_count": files,
+            "size_mb": round(size_bytes / (1024.0 * 1024.0), 4),
+            "retention_days": self.intraday_retention_days,
+            "on_demand_only": self.intraday_on_demand_only,
+        }
+
+    def prune_expired_intraday(
+        self,
+        *,
+        reference_day: date | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """
+        Enforce HDD-friendly rolling window retention for `parquet/intraday/`.
+
+        Deletes daily intraday partitions (`day=YYYY-MM-DD.parquet`) strictly
+        older than `reference_day - retention_days`.
+        """
+        anchor = reference_day or datetime.now(UTC).date()
+        cutoff = anchor - timedelta(days=self.intraday_retention_days)
+        cutoff_str = cutoff.isoformat()
+        deleted_files = 0
+        reclaimed_bytes = 0
+        remaining_files = 0
+
+        if not self.intraday_dir.is_dir():
+            return {
+                "deleted_files": 0,
+                "reclaimed_bytes": 0,
+                "cutoff_day": cutoff_str,
+                "remaining_files": 0,
+            }
+
+        for p in sorted(self.intraday_dir.rglob("*.parquet")):
+            if not p.is_file():
+                continue
+            m = re.fullmatch(r"day=(\d{4}-\d{2}-\d{2})\.parquet", p.name)
+            if not m:
+                remaining_files += 1
+                continue
+            file_day = datetime.strptime(m.group(1), "%Y-%m-%d").date()
+            if file_day < cutoff:
+                fsize = p.stat().st_size
+                if not dry_run:
+                    p.unlink()
+                    parent = p.parent
+                    while parent != self.intraday_dir and parent.exists():
+                        if any(parent.iterdir()):
+                            break
+                        parent.rmdir()
+                        parent = parent.parent
+                deleted_files += 1
+                reclaimed_bytes += fsize
+            else:
+                remaining_files += 1
+
+        return {
+            "deleted_files": deleted_files,
+            "reclaimed_bytes": reclaimed_bytes,
+            "cutoff_day": cutoff_str,
+            "remaining_files": remaining_files,
+        }
+
     def cleanup_temp_files(self) -> int:
         """Scan and remove leftover temporary .tmp files across all storage tiers."""
         count = 0
-        for root_dir in (self.production_dir, self.staging_dir, self.hot_dir, self.cold_dir):
+        for root_dir in (
+            self.production_dir,
+            self.staging_dir,
+            self.hot_dir,
+            self.cold_dir,
+            self.intraday_dir,
+        ):
             if not root_dir.exists():
                 continue
             for p in root_dir.rglob("*.tmp"):

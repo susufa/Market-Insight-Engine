@@ -27,6 +27,7 @@ from desktop.display import (
     APP_USER_MODEL_ID,
     apply_window_icon,
     compute_window_geometry,
+    detect_primary_monitor_metrics,
     enable_per_monitor_dpi_awareness,
     resolve_desktop_icon_path,
     set_process_app_user_model_id,
@@ -34,6 +35,7 @@ from desktop.display import (
 )
 from desktop.preflight import (
     PreflightCheckError,
+    check_webview2_runtime,
     resolve_app_root,
     run_preflight,
     show_fatal_error_dialog,
@@ -159,6 +161,88 @@ def install_no_console_subprocess_patch() -> bool:
     return True
 
 
+def build_splash_html() -> str:
+    """
+    Build zero-dependency, pure-matte `#000000` Splash screen HTML rendered immediately
+    within `<200ms` while `EmbeddedBackendServer` wakes up concurrently in the background.
+    """
+    return """<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<style>
+  *, *::before, *::after { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    background: #000000; color: #FFFFFF; overflow: hidden;
+    font-family:
+      "Inter", "HarmonyOS Sans SC", "PingFang SC", "Microsoft YaHei UI",
+      system-ui, sans-serif;
+    user-select: none;
+    display: grid; place-items: center;
+  }
+  .wrap {
+    display: flex; flex-direction: column; align-items: center; gap: 18px;
+    width: min(360px, 84vw); text-align: center;
+  }
+  .logo { width: 58px; height: 58px; display: block; }
+  .title { font-size: 16px; font-weight: 600; letter-spacing: 0.02em; color: #FFFFFF; }
+  .sub {
+    font-family: "JetBrains Mono", "Cascadia Mono", Consolas, monospace;
+    font-size: 11px; letter-spacing: 0.14em; text-transform: uppercase; color: #949494;
+  }
+  .track {
+    width: 220px; height: 2px; background: #222222; border-radius: 99px;
+    overflow: hidden; position: relative;
+  }
+  .bar {
+    position: absolute; inset-block: 0; left: 0; width: 42%;
+    background: #C8F135; border-radius: 99px;
+    animation: slide 1.05s cubic-bezier(0.2, 0.7, 0.2, 1) infinite;
+  }
+  @keyframes slide {
+    0% { transform: translateX(-110%); }
+    100% { transform: translateX(260%); }
+  }
+  .err {
+    display: none; margin-top: 8px; padding: 10px 14px; border-radius: 8px;
+    border: 1px solid #FF5252; background: #140808; color: #FFFFFF;
+    font-size: 12px; line-height: 1.5; text-align: left; white-space: pre-wrap;
+  }
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <svg
+      class="logo"
+      xmlns="http://www.w3.org/2000/svg"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      aria-hidden="true"
+    >
+      <rect
+        x="1.2" y="1.2" width="21.6" height="21.6" rx="5.2"
+        fill="#000000" stroke="#C8F135" stroke-width="2"
+      />
+      <rect x="4.8" y="13.5" width="2.4" height="5.2" rx="0.8" fill="#2A3614" stroke="none" />
+      <rect x="8.8" y="10.2" width="2.4" height="8.5" rx="0.8" fill="#2A3614" stroke="none" />
+      <rect x="12.8" y="12.0" width="2.4" height="6.7" rx="0.8" fill="#2A3614" stroke="none" />
+      <rect x="16.8" y="8.8" width="2.4" height="9.9" rx="0.8" fill="#3D5218" stroke="none" />
+      <path d="M4.8 17.2 L9.4 11.4 L13.4 14.3 L18.8 6.4" stroke="#FFFFFF" stroke-width="2.6" />
+      <circle cx="18.8" cy="6.4" r="2.4" fill="#C8F135" stroke="none" />
+    </svg>
+    <div id="splash-status" class="title">正在唤醒本地引擎…</div>
+    <div class="track" id="splash-track"><div class="bar"></div></div>
+    <div class="sub">Market Insight Engine</div>
+    <div id="splash-error" class="err"></div>
+  </div>
+</body>
+</html>"""
+
+
 def main(argv: list[str] | None = None) -> int:
     _ensure_windowless_std_streams()
     args = _parse_args(argv)
@@ -171,9 +255,17 @@ def main(argv: list[str] | None = None) -> int:
     set_process_app_user_model_id(APP_USER_MODEL_ID)
     enable_per_monitor_dpi_awareness()
 
-    try:
-        report = run_preflight(require_webview2=True, notify_gui=True)
-    except PreflightCheckError:
+    app_root = resolve_app_root()
+    if check_webview2_runtime() is None:
+        msg = (
+            "未检测到 Microsoft Edge WebView2 Runtime。\n\n"
+            "桌面客户端依赖系统内建 WebView2 运行时，"
+            "请从微软官方安装 Evergreen Bootstrapper 后重试：\n"
+            "https://developer.microsoft.com/microsoft-edge/webview2/"
+        )
+        with contextlib.suppress(Exception):
+            write_boot_log(app_root, msg, level="ERROR")
+        show_fatal_error_dialog("Market Insight Engine 缺少 WebView2", msg)
         return 1
 
     guard = SingleInstanceGuard()
@@ -190,12 +282,12 @@ def main(argv: list[str] | None = None) -> int:
             f"{exc}"
         )
         with contextlib.suppress(Exception):
-            write_boot_log(report.app_root, msg, level="ERROR")
+            write_boot_log(app_root, msg, level="ERROR")
         show_fatal_error_dialog("Market Insight Engine 依赖缺失", msg)
         guard.release()
         return 1
 
-    metrics = report.monitor
+    metrics = detect_primary_monitor_metrics()
     geom = compute_window_geometry(
         metrics.screen_width,
         metrics.screen_height,
@@ -209,9 +301,12 @@ def main(argv: list[str] | None = None) -> int:
     server = EmbeddedBackendServer()
     cleanup_lock = threading.Lock()
     cleaned_up = False
+    stop_requested = threading.Event()
+    window_shown_event = threading.Event()
 
     def _cleanup_all() -> None:
         nonlocal cleaned_up
+        stop_requested.set()
         with cleanup_lock:
             if cleaned_up:
                 return
@@ -228,13 +323,14 @@ def main(argv: list[str] | None = None) -> int:
         signal.signal(signal.SIGINT, _handle_signal)
         signal.signal(signal.SIGTERM, _handle_signal)
 
+    js_api: JsApi | None = None
     try:
-        server.start(timeout_seconds=15.0)
         js_api = JsApi(server=server, default_geometry=geom, on_shutdown=_cleanup_all)
 
+        # Immediately open frameless pure-black Splash window (<200ms perceived startup)
         window = webview.create_window(
             title=WINDOW_TITLE,
-            url=server.ui_desktop_url,
+            html=build_splash_html(),
             js_api=js_api,
             width=geom.width,
             height=geom.height,
@@ -243,36 +339,94 @@ def main(argv: list[str] | None = None) -> int:
             frameless=True,
             easy_drag=False,
             resizable=False,
-            background_color="#0A0C09",
+            background_color="#000000",
             text_select=True,
         )
         if window is None:
             raise RuntimeError("pywebview.create_window returned None")
         js_api.attach_window(window)
 
-        icon_path = resolve_desktop_icon_path(report.app_root)
+        icon_path = resolve_desktop_icon_path(app_root)
 
         def _on_shown() -> None:
             strip_resizable_frame(window)
             apply_window_icon(window, icon_path)
+            window_shown_event.set()
 
         def _on_closing() -> None:
+            with contextlib.suppress(Exception):
+                window.hide()
             _cleanup_all()
 
         window.events.shown += _on_shown
         window.events.closing += _on_closing
+
+        def _wakeup_backend_and_transition() -> None:
+            try:
+                run_preflight(app_root=app_root, require_webview2=True, notify_gui=False)
+                if stop_requested.is_set():
+                    return
+                server.start(timeout_seconds=15.0)
+                if stop_requested.is_set():
+                    return
+                window_shown_event.wait(timeout=5.0)
+                if not stop_requested.is_set():
+                    window.load_url(server.ui_desktop_url)
+            except PreflightCheckError as exc:
+                err_text = str(exc)
+                with contextlib.suppress(Exception):
+                    write_boot_log(app_root, err_text, level="ERROR")
+                if not stop_requested.is_set():
+                    show_fatal_error_dialog(exc.title, err_text)
+                _cleanup_all()
+                with contextlib.suppress(Exception):
+                    window.destroy()
+            except Exception as exc:
+                boot_log = app_root / "logs" / "launcher_boot.log"
+                err_msg = f"本地引擎唤醒失败：\n{exc}\n\n请查看启动日志：{boot_log}"
+                with contextlib.suppress(Exception):
+                    write_boot_log(app_root, err_msg, level="ERROR")
+                if not stop_requested.is_set():
+                    import json as _json  # noqa: PLC0415
+
+                    with contextlib.suppress(Exception):
+                        err_json = _json.dumps(err_msg)
+                        window.evaluate_js(
+                            "(() => {"
+                            " const s = document.getElementById('splash-status');"
+                            " const t = document.getElementById('splash-track');"
+                            " const e = document.getElementById('splash-error');"
+                            " if (s) s.textContent = '本地引擎启动失败';"
+                            " if (t) t.style.display = 'none';"
+                            f" if (e) {{ e.style.display = 'block'; e.textContent = {err_json}; }}"
+                            " })()"
+                        )
+                    show_fatal_error_dialog("Market Insight Engine 启动异常", err_msg)
+                _cleanup_all()
+                with contextlib.suppress(Exception):
+                    window.destroy()
+
+        threading.Thread(
+            target=_wakeup_backend_and_transition,
+            name="mie-backend-wakeup",
+            daemon=True,
+        ).start()
 
         start_kwargs: dict[str, Any] = {"gui": "edgechromium", "debug": False}
         if icon_path is not None:
             start_kwargs["icon"] = str(icon_path)
         webview.start(**start_kwargs)
     except Exception as exc:
-        err_msg = f"桌面窗口启动失败：\n{exc}\n\n请查看启动日志：{report.boot_log_path}"
+        boot_log = app_root / "logs" / "launcher_boot.log"
+        err_msg = f"桌面窗口启动失败：\n{exc}\n\n请查看启动日志：{boot_log}"
         with contextlib.suppress(Exception):
-            write_boot_log(resolve_app_root(), err_msg, level="ERROR")
+            write_boot_log(app_root, err_msg, level="ERROR")
         show_fatal_error_dialog("Market Insight Engine 启动异常", err_msg)
         return 1
     finally:
+        if js_api is not None and js_api._shutdown_thread is not None:
+            with contextlib.suppress(Exception):
+                js_api._shutdown_thread.join(timeout=8.0)
         _cleanup_all()
 
     return 0

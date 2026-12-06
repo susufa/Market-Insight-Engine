@@ -1,27 +1,30 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { TopBar } from './components/TopBar';
-import { ChartWorkspace } from './components/ChartWorkspace';
-import { InsightDock } from './components/InsightDock';
+import { ChartWorkspace, isIntradayTimeframe } from './components/ChartWorkspace';
+import { InsightDock, type DockTabId } from './components/InsightDock';
 import {
   LeftIconRail,
-  DonutConsensusCard,
-  TargetHistogramCard,
   WatchlistSignalCard,
-  type DockTabId,
   type RailPageId,
 } from './components/MossbeamLayout';
+import { PredictionPanelCard } from './components/PredictionPanelCard';
+import { NewsPlaceholderPage } from './components/NewsPlaceholderPage';
 import { LogsPage } from './components/LogsPage';
 import { DataUpdateDialog } from './components/DataUpdateDialog';
 import { TaskDrawer } from './components/TaskDrawer';
 import { ProviderSettingsDialog } from './components/ProviderSettingsDialog';
 import { SystemStatusModal } from './components/SystemStatusModal';
+import { ModelTrainingModal } from './components/ModelTrainingModal';
 import { DEMO_STARTER_SYMBOLS } from './components/OnboardingEmptyState';
+import { SmartProgressBar } from './components/SmartProgressBar';
 import type {
   AcquisitionTaskEventSnapshot,
   AdjustType,
   BreadthReport,
+  ArenaRunRecord,
   ColorScheme,
   EvaluationRunRecord,
+  FxRatesResponse,
   HealthState,
   IndexQuote,
   IndicatorRow,
@@ -44,8 +47,11 @@ import {
   compareModelsEvaluation,
   fetchBars,
   fetchForecast,
+  fetchFxRates,
   fetchHealth,
   fetchIndicators,
+  fetchIndicesSummary,
+  fetchIntradayBars,
   fetchMarketBreadth,
   fetchPredictionTask,
   fetchQuote,
@@ -53,24 +59,50 @@ import {
   fetchSectors,
   fetchSecurities,
   fetchSystemLogs,
+  fetchSystemOverview,
   fetchWatchlist,
   invalidatePredictionCache,
   listAcquisitionTasks,
   removeWatchlistItem,
   runPrediction,
   subscribeAcquisitionTaskEvents,
+  runMlArena,
+  fetchMlTask,
+  fetchArenaLeaderboard,
+  exportArenaReport,
 } from './api';
 import { useDisplayProfile } from './hooks/useDisplay';
+import { useDelayedLoading } from './hooks/useDelayedLoading';
 import { useTheme } from './hooks/useTheme';
+import { useI18n } from './i18n/I18nContext';
+import type { TranslationKey } from './i18n/types';
 import { parseApiError, type FriendlyError } from './lib/errorMessages';
 import { fmtClock } from './lib/format';
 
-const INDEX_DEFS: Array<{ symbol: string; label: string }> = [
-  { symbol: '000001.SH', label: '上证指数' },
-  { symbol: '399001.SZ', label: '深证成指' },
-  { symbol: '399006.SZ', label: '创业板指' },
-  { symbol: 'HSI.HK', label: '恒生指数' },
+const DEFAULT_INDEX_SYMBOLS = [
+  '000001.SH',
+  '399001.SZ',
+  'HSI.HK',
+  'SPX.US',
+  'NDX.US',
+  'DJI.US',
 ];
+
+const INDEX_LABEL_KEYS: Record<string, TranslationKey> = {
+  '000001.SH': 'idx.sh',
+  '399001.SZ': 'idx.sz',
+  '000300.SH': 'idx.hs300',
+  '399006.SZ': 'idx.cyb',
+  'HSI.HK': 'idx.hsi',
+  'HSTECH.HK': 'idx.hstech',
+  'SPX.US': 'idx.spx',
+  'NDX.US': 'idx.ndx',
+  'DJI.US': 'idx.dji',
+  'IXIC.US': 'idx.ixic',
+  'TWII.TW': 'idx.twii',
+  'N225.JP': 'idx.n225',
+  'KS11.KR': 'idx.ks11',
+};
 
 const COLOR_KEY = 'mie.colorScheme';
 
@@ -83,12 +115,14 @@ function readColorScheme(): ColorScheme {
 }
 
 export const App: React.FC = () => {
+  const { locale, t } = useI18n();
   const [selectedSymbol, setSelectedSymbol] = useState('600519.SH');
   const [timeframe, setTimeframe] = useState<Timeframe>('1d');
   const [adjType, setAdjType] = useState<AdjustType>('none');
   const [colorScheme, setColorScheme] = useState<ColorScheme>(readColorScheme);
 
   const [securities, setSecurities] = useState<Security[]>([]);
+  const [fxRates, setFxRates] = useState<FxRatesResponse | null>(null);
   const [quote, setQuote] = useState<QuoteResponse | null>(null);
   const [bars, setBars] = useState<IndicatorRow[]>([]);
   const [breadth, setBreadth] = useState<BreadthReport | null>(null);
@@ -97,6 +131,9 @@ export const App: React.FC = () => {
   const [prediction, setPrediction] = useState<PredictionResult | null>(null);
   const [walkForward, setWalkForward] = useState<ModelEvaluationSummary | null>(null);
   const [evaluationRun, setEvaluationRun] = useState<EvaluationRunRecord | null>(null);
+  const [arenaRun, setArenaRun] = useState<ArenaRunRecord | null>(null);
+  const [isRunningArena, setIsRunningArena] = useState<boolean>(false);
+  const [selectedArenaModelId, setSelectedArenaModelId] = useState<string | null>(null);
   const [evalHorizon, setEvalHorizon] = useState<number>(5);
   const [evalModel, setEvalModel] = useState<string>('lightgbm_quant_model');
   const [isComparingModels, setIsComparingModels] = useState<boolean>(false);
@@ -115,11 +152,22 @@ export const App: React.FC = () => {
   const [dataOrigin, setDataOrigin] = useState('unknown');
   const [sourceInterface, setSourceInterface] = useState('');
   const [isLoading, setIsLoading] = useState(false);
+  const [isFetchingIntraday, setIsFetchingIntraday] = useState(false);
+  const [exchangeTz, setExchangeTz] = useState<string>('Asia/Shanghai');
+  const [intradayRetentionDays, setIntradayRetentionDays] = useState<number>(30);
   const [lastLoadedAt, setLastLoadedAt] = useState<string | null>(null);
 
-  const [indices, setIndices] = useState<IndexQuote[]>(
-    INDEX_DEFS.map((d) => ({ ...d, price: null, pct: null })),
-  );
+  const [indices, setIndices] = useState<
+    Array<{
+      symbol: string;
+      price: number | null;
+      pct: number | null;
+      asOf?: string | null;
+      currency?: string;
+      lastTradeDate?: string | null;
+      qualityStatus?: string;
+    }>
+  >(DEFAULT_INDEX_SYMBOLS.map((sym) => ({ symbol: sym, price: null, pct: null })));
   const [health, setHealth] = useState<HealthState>('checking');
 
   const [updateOpen, setUpdateOpen] = useState(false);
@@ -127,8 +175,10 @@ export const App: React.FC = () => {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [providersOpen, setProvidersOpen] = useState(false);
   const [statusModalOpen, setStatusModalOpen] = useState(false);
+  const [trainingModalOpen, setTrainingModalOpen] = useState(false);
   const [activePage, setActivePage] = useState<RailPageId>('market');
-  const [dockTab, setDockTab] = useState<DockTabId>('forecast');
+  const [dockTab, setDockTab] = useState<DockTabId>('breadth');
+  const [hasLocalMarketData, setHasLocalMarketData] = useState(false);
   const [unreadLogErrors, setUnreadLogErrors] = useState(0);
   const lastSeenErrorCountRef = useRef<number | null>(null);
   const [activeTaskId, setActiveTaskId] = useState<string | null>(null);
@@ -142,10 +192,19 @@ export const App: React.FC = () => {
   });
   const [isWindowBlurred, setIsWindowBlurred] = useState(false);
   const [isWindowMaximized, setIsWindowMaximized] = useState(false);
+  const [isMinimizing, setIsMinimizing] = useState(false);
+  const minimizeTimerRef = useRef<number | null>(null);
+  const [barsForSymbol, setBarsForSymbol] = useState<{
+    symbol: string;
+    count: number;
+    ready: boolean;
+  }>({ symbol: '', count: 0, ready: false });
+  const forcePredRefreshRef = useRef(false);
 
   const [pageRatio, setPageRatio] = useState(1);
   const display = useDisplayProfile();
   const { theme, toggleTheme } = useTheme();
+  const showGlobalTopProgress = useDelayedLoading(isLoading, 250, 280);
   const requestId = useRef(0);
   const predictionRequestId = useRef(0);
 
@@ -168,6 +227,9 @@ export const App: React.FC = () => {
     fetchSecurities(undefined, undefined, 10000).then((res) => {
       if (alive) setSecurities(res.items ?? []);
     });
+    fetchFxRates().then((fx) => {
+      if (alive && fx) setFxRates(fx);
+    });
     fetchMarketBreadth('CN_A').then((data) => {
       if (alive) setBreadth(data);
     });
@@ -180,6 +242,13 @@ export const App: React.FC = () => {
       })
       .catch(() => {
         /* ignore offline watchlist bootstrap */
+      });
+    fetchSystemOverview()
+      .then((ov) => {
+        if (alive && ov) setHasLocalMarketData((ov.covered_symbols_count ?? 0) > 0);
+      })
+      .catch(() => {
+        /* ignore offline overview bootstrap */
       });
     return () => {
       alive = false;
@@ -231,16 +300,35 @@ export const App: React.FC = () => {
 
   /* ---- index strip ----------------------------------------------------- */
   const loadIndices = useCallback(async () => {
-    const results = await Promise.allSettled(INDEX_DEFS.map((d) => fetchQuote(d.symbol)));
+    const summary = await fetchIndicesSummary();
+    if (summary && summary.items && summary.items.length > 0) {
+      setIndices(
+        summary.items.slice(0, 6).map((item) => ({
+          symbol: item.symbol,
+          price: item.has_data ? (item.last_price ?? null) : null,
+          pct: item.has_data ? (item.pct_change ?? null) : null,
+          asOf: item.ts ?? null,
+          currency: item.currency,
+          lastTradeDate: item.last_trade_date ?? null,
+          qualityStatus: item.data_quality_status,
+        })),
+      );
+      return;
+    }
+    const results = await Promise.allSettled(
+      DEFAULT_INDEX_SYMBOLS.map((sym) => fetchQuote(sym)),
+    );
     setIndices(
-      INDEX_DEFS.map((def, i) => {
+      DEFAULT_INDEX_SYMBOLS.map((sym, i) => {
         const result = results[i];
         const q = result.status === 'fulfilled' ? result.value : null;
         return {
-          ...def,
+          symbol: sym,
           price: q?.last_price ?? null,
           pct: q?.pct_change ?? null,
           asOf: q?.ts ?? null,
+          currency: q?.currency,
+          lastTradeDate: q?.last_trade_date ?? null,
         };
       }),
     );
@@ -254,6 +342,7 @@ export const App: React.FC = () => {
   const loadMarket = useCallback(async () => {
     const ticket = ++requestId.current;
     setIsLoading(true);
+    setBarsForSymbol({ symbol: selectedSymbol, count: 0, ready: false });
     try {
       const [quoteRes, indRes, perfRes] = await Promise.all([
         fetchQuote(selectedSymbol),
@@ -264,6 +353,7 @@ export const App: React.FC = () => {
       if (ticket !== requestId.current) return;
 
       setQuote(quoteRes);
+      if (quoteRes?.exchange_tz) setExchangeTz(quoteRes.exchange_tz);
       setDataOrigin(quoteRes?.data_origin ?? 'unknown');
       setSourceInterface(quoteRes?.source_interface ?? '');
 
@@ -271,20 +361,34 @@ export const App: React.FC = () => {
         setBars(indRes.rows);
         setIsCached(indRes.is_cached);
         setQualityStatus('PASS');
+        setHasLocalMarketData(true);
+        if (isIntradayTimeframe(timeframe)) {
+          setIntradayRetentionDays(timeframe === '1m' ? 5 : 30);
+        }
+        setBarsForSymbol({ symbol: selectedSymbol, count: indRes.rows.length, ready: true });
       } else {
         const fallback = await fetchBars(selectedSymbol, timeframe, adjType);
         if (ticket !== requestId.current) return;
         setBars(fallback.bars as IndicatorRow[]);
         setIsCached(fallback.is_cached);
         setQualityStatus(fallback.data_quality_status);
+        if (fallback.exchange_tz) setExchangeTz(fallback.exchange_tz);
+        if (fallback.intraday_retention_days) {
+          setIntradayRetentionDays(fallback.intraday_retention_days);
+        }
+        if (fallback.bars.length > 0) setHasLocalMarketData(true);
         if (fallback.data_origin) setDataOrigin(fallback.data_origin);
         if (fallback.source_interface) setSourceInterface(fallback.source_interface);
+        setBarsForSymbol({ symbol: selectedSymbol, count: fallback.bars.length, ready: true });
       }
 
       setRelative(perfRes);
       setLastLoadedAt(new Date().toISOString());
     } catch (err) {
       console.warn('market data load failed', err);
+      if (ticket === requestId.current) {
+        setBarsForSymbol({ symbol: selectedSymbol, count: 0, ready: true });
+      }
     } finally {
       if (ticket === requestId.current) setIsLoading(false);
     }
@@ -294,9 +398,25 @@ export const App: React.FC = () => {
     void loadMarket();
   }, [loadMarket]);
 
-  /* ---- point-in-time prediction (single-flight; respects 3s cooldown) - */
+  /* ---- point-in-time prediction (single-flight; <95 bars skipped; 1s cooldown) - */
   const loadPrediction = useCallback(
     async (forceRefresh: boolean = false, signal?: AbortSignal) => {
+      if (isIntradayTimeframe(timeframe)) {
+        // Daily forecast stays anchored to daily OHLCV; clear only if from another symbol.
+        setPrediction((prev) =>
+          prev && prev.symbol.toUpperCase() !== selectedSymbol.toUpperCase() ? null : prev,
+        );
+        return;
+      }
+      if (!barsForSymbol.ready || barsForSymbol.symbol !== selectedSymbol) {
+        return;
+      }
+      if (barsForSymbol.count < 95) {
+        ++predictionRequestId.current;
+        setPrediction(null);
+        setWalkForward(null);
+        return;
+      }
       const ticket = ++predictionRequestId.current;
       const predRes = await fetchForecast(selectedSymbol, evalHorizon, evalModel, false, {
         forceRefresh,
@@ -309,8 +429,28 @@ export const App: React.FC = () => {
       setPrediction(predRes);
       setWalkForward(null);
     },
-    [selectedSymbol, evalHorizon, evalModel],
+    [selectedSymbol, evalHorizon, evalModel, barsForSymbol, timeframe],
   );
+
+  const handleFetchIntraday = useCallback(async () => {
+    if (!isIntradayTimeframe(timeframe) || isFetchingIntraday) return;
+    setIsFetchingIntraday(true);
+    setBannerError(null);
+    try {
+      const res = await fetchIntradayBars({
+        symbol: selectedSymbol,
+        timeframe,
+        force_refresh: true,
+      });
+      if (res.exchange_tz) setExchangeTz(res.exchange_tz);
+      if (res.retention_days) setIntradayRetentionDays(res.retention_days);
+      await loadMarket();
+    } catch (err) {
+      setBannerError(parseApiError(err, locale));
+    } finally {
+      setIsFetchingIntraday(false);
+    }
+  }, [timeframe, isFetchingIntraday, selectedSymbol, loadMarket, locale]);
 
   useEffect(() => {
     if (predCooldownSeconds <= 0) return;
@@ -330,18 +470,18 @@ export const App: React.FC = () => {
     if (predCooldownSeconds > 0) {
       setPredRunError({
         code: 'RATE_LIMIT_EXCEEDED',
-        title: '预测冷却中',
-        message: `模型预测冷却中，请在 ${predCooldownSeconds} 秒后再试。`,
-        hint: '预测与多模型评估共享 3 秒防连点冷却保护。',
+        title: t('app.errCooldownTitle'),
+        message: t('app.errCooldownMsg', { seconds: predCooldownSeconds }),
+        hint: t('app.errCooldownCompareHint'),
         actionKind: 'wait_retry',
-        actionLabel: '等待冷却',
+        actionLabel: t('app.errCooldownAction'),
         retryAfterSeconds: predCooldownSeconds,
       });
       return;
     }
     setIsComparingModels(true);
     try {
-      setPredCooldownSeconds(3);
+      setPredCooldownSeconds(1);
       const res = await compareModelsEvaluation(
         selectedSymbol,
         evalHorizon,
@@ -358,13 +498,83 @@ export const App: React.FC = () => {
     } finally {
       setIsComparingModels(false);
     }
-  }, [selectedSymbol, evalHorizon, predCooldownSeconds]);
+  }, [selectedSymbol, evalHorizon, predCooldownSeconds, t]);
 
   useEffect(() => {
     setEvaluationRun(null);
+    setSelectedArenaModelId(null);
     setPredRunResult(null);
     setPredRunError(null);
+    let cancelled = false;
+    void fetchArenaLeaderboard(selectedSymbol, evalHorizon)
+      .then((res) => {
+        if (!cancelled) setArenaRun(res);
+      })
+      .catch(() => {
+        if (!cancelled) setArenaRun(null);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [selectedSymbol, evalHorizon]);
+
+  const handleRunArena = useCallback(async () => {
+    if (isRunningArena || barsForSymbol.count < 95) return;
+    setIsRunningArena(true);
+    setPredRunError(null);
+    try {
+      const task = await runMlArena({
+        symbol: selectedSymbol,
+        horizon: evalHorizon,
+        set_champion_default: true,
+      });
+      for (let i = 0; i < 160; i++) {
+        await new Promise((r) => window.setTimeout(r, 350));
+        const cur = await fetchMlTask(task.task_id);
+        if (cur.status === 'completed') {
+          const lb = await fetchArenaLeaderboard(selectedSymbol, evalHorizon);
+          setArenaRun(lb);
+          if (lb?.champion_model_id) {
+            setSelectedArenaModelId(lb.champion_model_id);
+          }
+          invalidatePredictionCache(selectedSymbol);
+          forcePredRefreshRef.current = true;
+          void loadPrediction(true);
+          break;
+        }
+        if (cur.status === 'failed' || cur.status === 'cancelled') {
+          if (cur.error) setPredRunError(parseApiError(new Error(cur.error), locale));
+          break;
+        }
+      }
+    } catch (err) {
+      setPredRunError(parseApiError(err, locale));
+    } finally {
+      setIsRunningArena(false);
+    }
+  }, [barsForSymbol.count, evalHorizon, isRunningArena, loadPrediction, locale, selectedSymbol]);
+
+  const handleSelectArenaModel = useCallback(
+    async (modelId: string, family: string) => {
+      setSelectedArenaModelId(modelId);
+      try {
+        const pred = await fetchForecast(selectedSymbol, evalHorizon, evalModel, false, {
+          forceRefresh: true,
+          timeframe: '1d',
+          scope: 'per_symbol',
+          thresholdMode: 'horizon_scaled',
+          modelId,
+          modelFamily: family,
+        });
+        if (pred) {
+          setPrediction(pred);
+        }
+      } catch (err) {
+        setPredRunError(parseApiError(err, locale));
+      }
+    },
+    [evalHorizon, evalModel, locale, selectedSymbol],
+  );
 
   const handleCancelOneClickPrediction = useCallback(async () => {
     const taskId = predRunTask?.task_id;
@@ -374,20 +584,32 @@ export const App: React.FC = () => {
       setPredRunTask(updated);
       setIsRunningPrediction(false);
     } catch (err) {
-      setPredRunError(parseApiError(err));
+      setPredRunError(parseApiError(err, locale));
     }
-  }, [predRunTask?.task_id]);
+  }, [predRunTask?.task_id, locale]);
 
   const handleRunOneClickPrediction = useCallback(async () => {
     if (predCooldownSeconds > 0) {
       setPredRunError({
         code: 'RATE_LIMIT_EXCEEDED',
-        title: '预测冷却中',
-        message: `模型预测冷却中，请在 ${predCooldownSeconds} 秒后再试。`,
-        hint: '所有预测计算接口共享 3 秒防连点冷却保护。',
+        title: t('app.errCooldownTitle'),
+        message: t('app.errCooldownMsg', { seconds: predCooldownSeconds }),
+        hint: t('app.errCooldownSharedHint'),
         actionKind: 'wait_retry',
-        actionLabel: '等待冷却',
+        actionLabel: t('app.errCooldownAction'),
         retryAfterSeconds: predCooldownSeconds,
+      });
+      return;
+    }
+
+    if (barsForSymbol.ready && barsForSymbol.symbol === selectedSymbol && barsForSymbol.count < 95) {
+      setPredRunError({
+        code: 'INSUFFICIENT_DATA',
+        title: t('app.errInsufficientTitle'),
+        message: t('app.errInsufficientMsg', { symbol: selectedSymbol, count: barsForSymbol.count }),
+        hint: t('app.errInsufficientHint'),
+        actionKind: 'open_update',
+        actionLabel: t('app.errInsufficientAction'),
       });
       return;
     }
@@ -436,13 +658,13 @@ export const App: React.FC = () => {
                   : 'neutral',
             consensus_return_low: res.primary_prediction.lower_bound,
             consensus_return_high: res.primary_prediction.upper_bound,
-            summary_text: '快速推理完成',
+            summary_text: t('app.fastInferenceDone'),
           },
           baseline_check: res.baseline_check ?? { reliability_status: 'NOT_VERIFIED' },
         };
         setPredRunResult(fastPayload);
         setPrediction(fastPayload.primary_prediction);
-        setPredCooldownSeconds(3);
+        setPredCooldownSeconds(1);
         setIsRunningPrediction(false);
         return;
       }
@@ -465,7 +687,7 @@ export const App: React.FC = () => {
             setPredRunResult(donePayload);
             setPrediction(donePayload.primary_prediction);
             invalidatePredictionCache(selectedSymbol);
-            setPredCooldownSeconds(3);
+            setPredCooldownSeconds(1);
             setIsRunningPrediction(false);
             return;
           }
@@ -474,8 +696,9 @@ export const App: React.FC = () => {
               parseApiError(
                 new Error(
                   info.error ||
-                    (info.status === 'timeout' ? 'PREDICTION_TIMEOUT' : '预测训练任务失败'),
+                    (info.status === 'timeout' ? 'PREDICTION_TIMEOUT' : t('app.predTaskFailed')),
                 ),
+                locale,
               ),
             );
             setIsRunningPrediction(false);
@@ -491,13 +714,13 @@ export const App: React.FC = () => {
       }
     } catch (err) {
       if (runTicket !== predTaskRunIdRef.current) return;
-      const friendly = parseApiError(err);
+      const friendly = parseApiError(err, locale);
       if (friendly.code === 'RATE_LIMIT_EXCEEDED') {
-        const waitSec = friendly.retryAfterSeconds ?? 3;
+        const waitSec = friendly.retryAfterSeconds ?? 1;
         setPredCooldownSeconds(waitSec);
         setPredRunError({
           ...friendly,
-          message: `模型预测冷却中，请在 ${waitSec} 秒后再试。`,
+          message: t('app.errCooldownMsg', { seconds: waitSec }),
         });
       } else {
         setPredRunError(friendly);
@@ -512,11 +735,16 @@ export const App: React.FC = () => {
     predForceRetrain,
     predDevicePref,
     predCooldownSeconds,
+    barsForSymbol,
+    locale,
+    t,
   ]);
 
   useEffect(() => {
     const controller = new AbortController();
-    void loadPrediction(false, controller.signal);
+    const force = forcePredRefreshRef.current;
+    forcePredRefreshRef.current = false;
+    void loadPrediction(force, controller.signal);
     return () => {
       controller.abort();
     };
@@ -524,16 +752,21 @@ export const App: React.FC = () => {
 
   const refreshAll = useCallback(() => {
     invalidatePredictionCache(selectedSymbol);
+    forcePredRefreshRef.current = true;
     void fetchSecurities(undefined, undefined, 500).then((res) => setSecurities(res.items ?? []));
+    void fetchSystemOverview()
+      .then((ov) => {
+        if (ov) setHasLocalMarketData((ov.covered_symbols_count ?? 0) > 0);
+      })
+      .catch(() => {});
     void loadMarket();
-    void loadPrediction(true);
     void loadIndices();
     void probeHealth();
     void fetchMarketBreadth('CN_A').then(setBreadth);
     void fetchSectors('000001.SH').then(setSectors);
-  }, [selectedSymbol, loadMarket, loadPrediction, loadIndices, probeHealth]);
+  }, [selectedSymbol, loadMarket, loadIndices, probeHealth]);
 
-  // Desktop mode (0.4.7): sync PyWebView maximize state & window focus/blur styling
+  // Desktop mode (0.5.5): sync PyWebView maximize state, window focus/blur, and restore reset
   useEffect(() => {
     if (!isDesktop) return;
     let alive = true;
@@ -553,17 +786,30 @@ export const App: React.FC = () => {
       void syncDesktopBridge();
     };
     const onBlur = () => setIsWindowBlurred(true);
-    const onFocus = () => setIsWindowBlurred(false);
+    const onFocus = () => {
+      setIsWindowBlurred(false);
+      setIsMinimizing(false);
+    };
+    const onVisibilityChange = () => {
+      if (!document.hidden) {
+        setIsMinimizing(false);
+      }
+    };
 
     void syncDesktopBridge();
     window.addEventListener('pywebviewready', onReady);
     window.addEventListener('blur', onBlur);
     window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVisibilityChange);
     return () => {
       alive = false;
       window.removeEventListener('pywebviewready', onReady);
       window.removeEventListener('blur', onBlur);
       window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      if (minimizeTimerRef.current !== null) {
+        window.clearTimeout(minimizeTimerRef.current);
+      }
     };
   }, [isDesktop]);
 
@@ -581,16 +827,21 @@ export const App: React.FC = () => {
       window.clearTimeout(timer);
       window.removeEventListener('resize', measure);
     };
-  }, [isLoading, drawerOpen, updateOpen]);
+  }, [isLoading, drawerOpen, updateOpen, activePage]);
 
   const onTaskCompleted = useCallback(() => {
     invalidatePredictionCache(selectedSymbol);
+    forcePredRefreshRef.current = true;
     void fetchSecurities(undefined, undefined, 10000).then((res) => setSecurities(res.items ?? []));
+    void fetchSystemOverview()
+      .then((ov) => {
+        if (ov) setHasLocalMarketData((ov.covered_symbols_count ?? 0) > 0);
+      })
+      .catch(() => {});
     void loadMarket();
-    void loadPrediction(true);
     void loadIndices();
     void loadWatchlist();
-  }, [selectedSymbol, loadMarket, loadPrediction, loadIndices, loadWatchlist]);
+  }, [selectedSymbol, loadMarket, loadIndices, loadWatchlist]);
 
   // Keep TopBar mini progress capsule updated via fetch SSE even when drawer is closed
   useEffect(() => {
@@ -652,12 +903,12 @@ export const App: React.FC = () => {
         }
         await loadWatchlist();
       } catch (err) {
-        setBannerError(parseApiError(err));
+        setBannerError(parseApiError(err, locale));
       } finally {
         setWatchlistBusy(false);
       }
     },
-    [watchlist, loadWatchlist],
+    [watchlist, loadWatchlist, locale],
   );
 
   const handleRemoveWatchlist = useCallback(
@@ -668,12 +919,12 @@ export const App: React.FC = () => {
         await removeWatchlistItem(symbol);
         await loadWatchlist();
       } catch (err) {
-        setBannerError(parseApiError(err));
+        setBannerError(parseApiError(err, locale));
       } finally {
         setWatchlistBusy(false);
       }
     },
-    [loadWatchlist],
+    [loadWatchlist, locale],
   );
 
   const activeTaskCount =
@@ -725,53 +976,82 @@ export const App: React.FC = () => {
       });
   };
 
+  const handleMinimizeWindow = useCallback(() => {
+    const reduced =
+      typeof window !== 'undefined' &&
+      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    if (reduced) {
+      void window.pywebview?.api?.minimize_window?.();
+      return;
+    }
+    setIsMinimizing(true);
+    if (minimizeTimerRef.current !== null) {
+      window.clearTimeout(minimizeTimerRef.current);
+    }
+    minimizeTimerRef.current = window.setTimeout(() => {
+      minimizeTimerRef.current = null;
+      void window.pywebview?.api?.minimize_window?.();
+      if (!window.pywebview) {
+        window.setTimeout(() => setIsMinimizing(false), 320);
+      }
+    }, 120);
+  }, []);
+
+  const localizedIndices: IndexQuote[] = indices.slice(0, 6).map((q) => {
+    const labelKey = INDEX_LABEL_KEYS[q.symbol];
+    const secMatch = securities.find((s) => s.symbol === q.symbol);
+    const label = labelKey
+      ? t(labelKey)
+      : (locale === 'en-US' ? secMatch?.en_name : secMatch?.name) || q.symbol;
+    return {
+      symbol: q.symbol,
+      label,
+      price: q.price ?? null,
+      pct: q.pct ?? null,
+      asOf: q.asOf ?? null,
+      currency: q.currency,
+      lastTradeDate: q.lastTradeDate ?? null,
+      qualityStatus: q.qualityStatus,
+    };
+  });
+
   return (
-    <div className="moss-shell">
+    <div className={isMinimizing ? 'moss-shell moss-shell--minimizing' : 'moss-shell'}>
       <LeftIconRail
         activePage={activePage}
-        activeTab={dockTab}
-        onSelectTab={(tab) => {
-          setActivePage('market');
-          setDockTab(tab);
-        }}
+        onSelectPage={(page) => setActivePage(page)}
         onOpenLogs={handleOpenLogsPage}
         unreadLogErrors={unreadLogErrors}
         health={health}
         theme={theme}
-        activeTaskCount={activeTaskCount}
         onToggleTheme={toggleTheme}
-        onOpenProviders={() => setProvidersOpen(true)}
         onOpenSystemStatus={() => setStatusModalOpen(true)}
-        onOpenMonitor={() => setDrawerOpen(true)}
       />
 
       <div className="moss-main">
         <TopBar
-          indices={indices}
+          indices={localizedIndices}
           securities={securities}
           selectedSymbol={selectedSymbol}
-          selectedSecurity={security}
           onSelectSymbol={setSelectedSymbol}
-          timeframe={timeframe}
-          onTimeframeChange={setTimeframe}
-          adjType={adjType}
-          onAdjTypeChange={setAdjType}
           colorScheme={colorScheme}
           onColorSchemeChange={setColorScheme}
-          isWatchlisted={watchlist.some((item) => item.symbol === selectedSymbol)}
-          watchlistBusy={watchlistBusy}
-          onToggleWatchlist={(sym) => void handleToggleWatchlist(sym)}
           isRefreshing={isLoading}
           onRefresh={refreshAll}
           activeTask={activeTaskSnap}
           onOpenMonitor={() => setDrawerOpen(true)}
           onOpenUpdate={() => openUpdateForSymbols()}
           watchlistSymbols={watchlist.map((w) => w.symbol)}
+          onSecurityRegistered={(sec) =>
+            setSecurities((prev) =>
+              prev.some((item) => item.symbol === sec.symbol) ? prev : [...prev, sec],
+            )
+          }
           isDesktop={isDesktop}
           isWindowBlurred={isWindowBlurred}
           isWindowMaximized={isWindowMaximized}
           onCloseWindow={() => void window.pywebview?.api?.close_window?.()}
-          onMinimizeWindow={() => void window.pywebview?.api?.minimize_window?.()}
+          onMinimizeWindow={handleMinimizeWindow}
           onToggleMaximize={() => {
             const toggleFn = window.pywebview?.api?.toggle_maximize;
             if (typeof toggleFn === 'function') {
@@ -783,6 +1063,14 @@ export const App: React.FC = () => {
             }
           }}
         />
+        <div className="smart-progress-anchor">
+          <SmartProgressBar
+            active={showGlobalTopProgress}
+            variant="top"
+            label={t('app.loadingBars')}
+            testId="global-top-progress"
+          />
+        </div>
 
         {bannerError && (
           <div className="toast-banner" role="alert">
@@ -806,7 +1094,7 @@ export const App: React.FC = () => {
                   className="btn btn--quiet h-6 px-2 text-[0.64rem]"
                   onClick={() => setBannerError(null)}
                 >
-                  关闭
+                  {t('app.dismiss')}
                 </button>
               </div>
             </div>
@@ -814,11 +1102,19 @@ export const App: React.FC = () => {
         )}
 
         {activePage === 'logs' ? (
-          <LogsPage
-            onBackToMarket={() => setActivePage('market')}
-          />
+          <div key="page-logs" className="page-enter flex flex-1 min-h-0 flex-col">
+            <LogsPage
+              onBackToMarket={() => setActivePage('market')}
+            />
+          </div>
+        ) : activePage === 'news' ? (
+          <div key="page-news" className="page-enter flex flex-1 min-h-0 flex-col">
+            <NewsPlaceholderPage
+              onBackToMarket={() => setActivePage('market')}
+            />
+          </div>
         ) : (
-        <main className="moss-canvas">
+        <main key="page-market" className="moss-canvas page-enter">
           <div className="moss-bento-top">
             <ChartWorkspace
               bars={bars}
@@ -830,10 +1126,14 @@ export const App: React.FC = () => {
               qualityStatus={qualityStatus}
               isLoading={isLoading}
               viewKey={viewKey}
-              hasSecurities={securities.length > 0}
+              hasLocalMarketData={hasLocalMarketData || bars.length > 0}
+              isWatchlisted={watchlist.some((item) => item.symbol === selectedSymbol)}
+              watchlistBusy={watchlistBusy}
+              onToggleWatchlist={(sym) => void handleToggleWatchlist(sym)}
               prediction={prediction}
               quote={quote}
               security={security}
+              fxRates={fxRates}
               isCached={isCached}
               dataOrigin={dataOrigin}
               onTimeframeChange={setTimeframe}
@@ -842,28 +1142,57 @@ export const App: React.FC = () => {
               onOpenProviders={() => setProvidersOpen(true)}
               onQuickDemoPull={() => openUpdateForSymbols(DEMO_STARTER_SYMBOLS)}
               onCustomPull={() => openUpdateForSymbols([selectedSymbol])}
+              onOpenUpdate={() => openUpdateForSymbols()}
+              exchangeTz={exchangeTz}
+              intradayRetentionDays={intradayRetentionDays}
+              isFetchingIntraday={isFetchingIntraday}
+              onFetchIntraday={() => void handleFetchIntraday()}
             />
 
-            <div className="moss-kpi-stack">
-              <DonutConsensusCard
-                prediction={prediction}
-                predRunResult={predRunResult}
-                breadth={breadth}
-                evalHorizon={evalHorizon}
-                isRunningPrediction={isRunningPrediction}
-                predCooldownSeconds={predCooldownSeconds}
-                colorScheme={colorScheme}
-                onRunOneClickPrediction={() => void handleRunOneClickPrediction()}
-                onOpenForecastTab={() => setDockTab('forecast')}
-              />
-
-              <TargetHistogramCard
-                quote={quote}
-                prediction={prediction}
-                bars={bars}
-                latestIndicator={latestIndicator}
-              />
-            </div>
+            <PredictionPanelCard
+              activeSymbol={selectedSymbol}
+              totalBars={bars.length}
+              quote={quote}
+              prediction={prediction}
+              walkForward={walkForward}
+              evaluationRun={evaluationRun}
+              evalHorizon={evalHorizon}
+              evalModel={evalModel}
+              isComparingModels={isComparingModels}
+              onEvalHorizonChange={setEvalHorizon}
+              onEvalModelChange={setEvalModel}
+              onRunCompare={() => void runFairComparison()}
+              predRunMode={predRunMode}
+              predDevicePref={predDevicePref}
+              predForceRetrain={predForceRetrain}
+              isRunningPrediction={isRunningPrediction}
+              predCooldownSeconds={predCooldownSeconds}
+              predRunTask={predRunTask}
+              predRunResult={predRunResult}
+              predRunError={predRunError}
+              onPredRunModeChange={setPredRunMode}
+              onPredDevicePrefChange={setPredDevicePref}
+              onPredForceRetrainChange={setPredForceRetrain}
+              onRunOneClickPrediction={() => void handleRunOneClickPrediction()}
+              onCancelOneClickPrediction={() => void handleCancelOneClickPrediction()}
+              onHandlePredictionErrorAction={(friendly) => {
+                if (friendly.actionKind === 'retry') {
+                  void handleRunOneClickPrediction();
+                } else {
+                  handleFriendlyAction(friendly);
+                }
+              }}
+              onOpenUpdate={() => openUpdateForSymbols([selectedSymbol])}
+              colorScheme={colorScheme}
+              isIntradayMode={isIntradayTimeframe(timeframe)}
+              onOpenTrainingModal={() => setTrainingModalOpen(true)}
+              arenaRun={arenaRun}
+              isRunningArena={isRunningArena}
+              selectedModelId={selectedArenaModelId}
+              onRunArena={() => void handleRunArena()}
+              onSelectArenaModel={(mid, fam) => void handleSelectArenaModel(mid, fam)}
+              onExportArena={(fmt) => void exportArenaReport(selectedSymbol, evalHorizon, fmt)}
+            />
           </div>
 
           <div className="moss-bento-bottom">
@@ -889,36 +1218,6 @@ export const App: React.FC = () => {
                 sectors={sectors}
                 relative={relative}
                 latestIndicator={latestIndicator}
-                prediction={prediction}
-                walkForward={walkForward}
-                evaluationRun={evaluationRun}
-                evalHorizon={evalHorizon}
-                evalModel={evalModel}
-                isComparingModels={isComparingModels}
-                onEvalHorizonChange={setEvalHorizon}
-                onEvalModelChange={setEvalModel}
-                onRunCompare={() => void runFairComparison()}
-                activeSymbol={selectedSymbol}
-                predRunMode={predRunMode}
-                predDevicePref={predDevicePref}
-                predForceRetrain={predForceRetrain}
-                isRunningPrediction={isRunningPrediction}
-                predCooldownSeconds={predCooldownSeconds}
-                predRunTask={predRunTask}
-                predRunResult={predRunResult}
-                predRunError={predRunError}
-                onPredRunModeChange={setPredRunMode}
-                onPredDevicePrefChange={setPredDevicePref}
-                onPredForceRetrainChange={setPredForceRetrain}
-                onRunOneClickPrediction={() => void handleRunOneClickPrediction()}
-                onCancelOneClickPrediction={() => void handleCancelOneClickPrediction()}
-                onHandlePredictionErrorAction={(friendly) => {
-                  if (friendly.actionKind === 'retry') {
-                    void handleRunOneClickPrediction();
-                  } else {
-                    handleFriendlyAction(friendly);
-                  }
-                }}
                 colorScheme={colorScheme}
                 qualityStatus={qualityStatus}
                 isCached={isCached}
@@ -934,21 +1233,10 @@ export const App: React.FC = () => {
         )}
 
         <footer className="statusbar">
-          <div className="statusbar__group">
-            <span className="flex items-center gap-1.5">
-              <span className={'led ' + (health === 'live' ? 'led--live' : health === 'checking' ? 'led--warn' : 'led--off')} />
-              MIE · v0.4.7
+          <div className="statusbar__group ml-auto">
+            <span className="hidden md:inline">
+              {t('app.syncLabel', { time: lastLoadedAt ? fmtClock(lastLoadedAt) : '—' })}
             </span>
-            <span className="statusbar__sep" />
-            <span className="hidden sm:inline">本地优先 · FastAPI / Polars / Parquet</span>
-            <span className="statusbar__sep hidden sm:inline" />
-            <span className="hidden lg:inline">
-              {theme === 'dark' ? '视觉架构 · 静谧暗色 Bento' : '视觉架构 · 暖纸亮色终端'}
-            </span>
-          </div>
-
-          <div className="statusbar__group">
-            <span className="hidden md:inline">同步 {lastLoadedAt ? fmtClock(lastLoadedAt) : '—'}</span>
             <span className="statusbar__sep hidden md:inline" />
             <span>
               {display.width}×{display.height}
@@ -957,7 +1245,7 @@ export const App: React.FC = () => {
             <span>DPR {display.dpr.toFixed(2)}</span>
             <span className="statusbar__sep" />
             <span className={pageRatio > 1.5 ? 'text-market-red' : undefined}>
-              页面 {pageRatio.toFixed(2)}× 视口
+              {t('app.pageViewportRatio', { ratio: pageRatio.toFixed(2) })}
             </span>
           </div>
         </footer>
@@ -979,6 +1267,8 @@ export const App: React.FC = () => {
         }}
         onCatalogUpdated={setSecurities}
         onOpenProviders={() => setProvidersOpen(true)}
+        onOpenMonitor={() => setDrawerOpen(true)}
+        activeTaskCount={activeTaskCount}
       />
 
       <TaskDrawer
@@ -1001,6 +1291,27 @@ export const App: React.FC = () => {
         onHealthUpdate={setHealth}
         onOpenProviders={() => setProvidersOpen(true)}
         onOpenUpdate={() => openUpdateForSymbols()}
+        onIndicesConfigChanged={() => void loadIndices()}
+      />
+
+      <ModelTrainingModal
+        isOpen={trainingModalOpen}
+        onClose={() => setTrainingModalOpen(false)}
+        symbol={selectedSymbol}
+        totalBars={bars.length}
+        onModelsUpdated={() => {
+          invalidatePredictionCache(selectedSymbol);
+          forcePredRefreshRef.current = true;
+          void loadPrediction(true);
+        }}
+        onArenaCompleted={() => {
+          void fetchArenaLeaderboard(selectedSymbol, evalHorizon).then((res) => {
+            if (res) {
+              setArenaRun(res);
+              setSelectedArenaModelId(res.champion_model_id);
+            }
+          });
+        }}
       />
     </div>
   );

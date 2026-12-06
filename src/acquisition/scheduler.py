@@ -31,6 +31,9 @@ class AcquisitionScheduler:
         Market.CN_A: time(15, 0),
         Market.INDEX: time(15, 0),
         Market.CN_HK: time(16, 0),
+        Market.TW: time(13, 30),
+        Market.JP: time(14, 30),
+        Market.KR: time(14, 30),
     }
     DEFAULT_CLOSE_TIME_CST = time(15, 0)
     DEFAULT_BUFFER_MINUTES = 45  # Default wait until close + 45m

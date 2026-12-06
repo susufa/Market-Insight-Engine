@@ -15,12 +15,12 @@ import threading
 import time
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import uvicorn
-
-from api.app import create_app
 from config import get_settings, shutdown_logging
+
+if TYPE_CHECKING:
+    import uvicorn
 
 logger = logging.getLogger("desktop.server")
 
@@ -71,6 +71,10 @@ class EmbeddedBackendServer:
 
     def start(self, *, timeout_seconds: float = 15.0) -> None:
         """Start Uvicorn in a non-daemon worker thread and wait for /health == 200."""
+        import uvicorn  # noqa: PLC0415
+
+        from api.app import create_app  # noqa: PLC0415
+
         self._stopped = False
         app = create_app()
         cfg = uvicorn.Config(

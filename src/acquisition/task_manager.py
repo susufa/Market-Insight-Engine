@@ -20,6 +20,7 @@ from typing import Any
 from acquisition.service import AcquisitionService, infer_market_from_symbol
 from config import get_settings
 from core.entities import Market, Timeframe
+from core.market_profile import check_index_price_plausibility, is_index_symbol
 from storage.composite_engine import CompositeStorageEngine
 
 logger = logging.getLogger("AcquisitionTaskManager")
@@ -386,6 +387,7 @@ class AcquisitionTaskManager:
         provider_pref = params.get("provider_preference")
         scope = str(params.get("scope") or "symbols").lower()
         date_mode = str(params.get("date_mode") or "custom").lower()
+        force_refresh = bool(params.get("force_refresh", False))
 
         items = await self.storage.sqlite.get_acquisition_task_items(task_id)
         # Checkpoint filter: skip already completed/skipped items
@@ -413,9 +415,34 @@ class AcquisitionTaskManager:
 
         # Smart incremental & all_history pre-context
         coverage_map: dict[str, dict[str, Any]] = {}
+        dirty_indices: set[str] = set()
         listed_date_map: dict[str, datetime] = {}
         if date_mode == "smart_incremental":
             coverage_map = await self.storage.sqlite.get_coverage_map(timeframe.value)
+            for it in pending_items:
+                idx_sym = str(it["symbol"]).upper().strip()
+                if not is_index_symbol(idx_sym) or idx_sym not in coverage_map:
+                    continue
+                with contextlib.suppress(Exception):
+                    existing_df = await self.storage.read_bars(
+                        symbol=idx_sym,
+                        timeframe=timeframe,
+                        start=datetime(2010, 1, 1, tzinfo=UTC),
+                        end=end + timedelta(days=1),
+                    )
+                    if not existing_df.is_empty():
+                        raw_closes = existing_df.tail(5)["close"].to_list()
+                        recent_closes = [float(v) for v in raw_closes if v is not None]
+                        if recent_closes and not check_index_price_plausibility(
+                            idx_sym, recent_closes
+                        ):
+                            logger.warning(
+                                "Dirty index data detected for %s (recent closes=%s); "
+                                "overriding incremental skip and forcing full refresh.",
+                                idx_sym,
+                                recent_closes,
+                            )
+                            dirty_indices.add(idx_sym)
         elif date_mode == "all_history":
             all_secs = await self.storage.sqlite.list_all_securities()
             for sec in all_secs:
@@ -484,11 +511,13 @@ class AcquisitionTaskManager:
 
         remaining_items = [it for it in pending_items if str(it["symbol"]) not in fast_lane_handled]
 
+        failed_reasons: list[str] = []
+
         def _resolve_symbol_dates(sym: str) -> tuple[bool, datetime, datetime]:
             """Return `(should_skip, sym_start, sym_end)` using incremental or all-history mode."""
             sym_start = start
             sym_end = end
-            if date_mode == "smart_incremental":
+            if date_mode == "smart_incremental" and not force_refresh and sym not in dirty_indices:
                 cov = coverage_map.get(sym)
                 if cov and cov.get("end_date"):
                     try:
@@ -553,6 +582,9 @@ class AcquisitionTaskManager:
                             provider_preference=provider_pref,
                             deferred_write=use_deferred_hdd,
                             lane=lane,
+                            overwrite_existing=(
+                                force_refresh or sym.upper().strip() in dirty_indices
+                            ),
                         ),
                         timeout=max(30.0, float(acq_cfg.request_timeout_seconds) * 2.0),
                     )
@@ -576,26 +608,28 @@ class AcquisitionTaskManager:
                 except Exception as item_err:
                     t1 = datetime.now(UTC)
                     lat = (t1 - t0).total_seconds() * 1000.0
+                    err_text = str(item_err).strip() or type(item_err).__name__
                     logger.warning(
                         "Acquisition failed for item %s in task %s: %s",
                         sym,
                         task_id,
-                        item_err,
+                        err_text,
                     )
                     await self.storage.sqlite.update_acquisition_task_item(
                         task_id=task_id,
                         symbol=sym,
                         status="FAILED",
                         latency_ms=lat,
-                        error_message=str(item_err)[:300],
+                        error_message=err_text[:300],
                     )
                     failed_count += 1
+                    failed_reasons.append(f"{sym}: {err_text[:140]}")
                     if progress_callback:
                         progress_callback(
                             completed_count + skipped_count,
                             total_count,
                             sym,
-                            f"FAILED: {item_err}",
+                            f"FAILED: {err_text}",
                         )
 
         hard_timeout = self.TASK_HARD_TIMEOUT_SECONDS
@@ -628,23 +662,36 @@ class AcquisitionTaskManager:
             with contextlib.suppress(asyncio.CancelledError):
                 await heartbeat_task
 
-        # Final task status resolution
-        done_total = completed_count + skipped_count
+        # Final task status resolution (strict: completed==0 & failed>0 MUST be FAILED)
         if pause_ev.is_set() and not cancel_ev.is_set():
             final_status = "PAUSED"
             err = "Paused at checkpoint by user request"
         elif cancel_ev.is_set():
             final_status = "CANCELLED"
             err = "Task was cancelled before completion"
-        elif done_total >= total_count:
+        elif failed_count == 0 and (completed_count + skipped_count) >= total_count:
             final_status = "SUCCESS"
             err = None
-        elif done_total > 0:
-            final_status = "PARTIAL_SUCCESS"
-            err = f"{failed_count} of {total_count} symbols failed"
         else:
-            final_status = "FAILED"
-            err = f"All {total_count} symbols failed"
+            reason_summary = "; ".join(failed_reasons[:3])
+            if not reason_summary:
+                failed_db = [
+                    f"{fi['symbol']}: {fi['error_message']}"
+                    for fi in items
+                    if str(fi.get("status", "")).upper() == "FAILED" and fi.get("error_message")
+                ]
+                reason_summary = "; ".join(failed_db[:3])
+            suffix = f" ({reason_summary})" if reason_summary else ""
+            if completed_count > 0 and failed_count > 0:
+                final_status = "PARTIAL_SUCCESS"
+                err = f"{failed_count} of {total_count} symbols failed{suffix}"[:400]
+            else:
+                final_status = "FAILED"
+                err = (
+                    f"{failed_count} of {total_count} symbols failed{suffix}"
+                    if skipped_count > 0
+                    else f"All {total_count} symbols failed{suffix}"
+                )[:400]
 
         await self.storage.sqlite.update_acquisition_task_status(
             task_id=task_id,

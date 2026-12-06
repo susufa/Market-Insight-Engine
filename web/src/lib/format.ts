@@ -43,6 +43,47 @@ export function fmtDate(ts: string | null | undefined): string {
   return ts.slice(0, 10);
 }
 
+/**
+ * Format an ISO UTC timestamp into exchange-local `YYYY-MM-DD HH:MM`
+ * (or `MM-DD HH:MM` when `compact=true` for canvas X-axis labels).
+ */
+export function fmtIntradayTimestamp(
+  ts: string | null | undefined,
+  exchangeTz: string = 'Asia/Shanghai',
+  compact: boolean = false,
+): string {
+  if (!ts) return '—';
+  const d = new Date(ts);
+  if (Number.isNaN(d.getTime())) {
+    const clean = ts.replace('T', ' ').slice(0, 16);
+    return compact ? clean.slice(5) : clean;
+  }
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: exchangeTz || 'Asia/Shanghai',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hourCycle: 'h23',
+    }).formatToParts(d);
+    const map: Record<string, string> = {};
+    for (const p of parts) {
+      map[p.type] = p.value;
+    }
+    const yr = map.year ?? '1970';
+    const mo = map.month ?? '01';
+    const dy = map.day ?? '01';
+    const hr = map.hour === '24' ? '00' : (map.hour ?? '00');
+    const mn = map.minute ?? '00';
+    return compact ? `${mo}-${dy} ${hr}:${mn}` : `${yr}-${mo}-${dy} ${hr}:${mn}`;
+  } catch {
+    const clean = ts.replace('T', ' ').slice(0, 16);
+    return compact ? clean.slice(5) : clean;
+  }
+}
+
 export function fmtClock(ts: string | null | undefined): string {
   if (!ts) return '—';
   const d = new Date(ts);

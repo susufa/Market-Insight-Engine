@@ -31,7 +31,6 @@ from acquisition.catalog_seed import (
     is_placeholder_security_name,
 )
 from acquisition.normalizer import BarNormalizer
-from acquisition.providers.akshare_provider import normalize_symbol_parts
 from acquisition.registry import ProviderRegistry
 from config import get_settings
 from core.entities import (
@@ -42,27 +41,22 @@ from core.entities import (
     Timeframe,
 )
 from core.exceptions import (
+    DataQualityError,
     DataSourceUnavailableError,
     InvalidRequestError,
     StorageError,
 )
+from core.market_profile import (
+    check_index_price_plausibility,
+    infer_listing_region,
+    is_index_symbol,
+)
 from core.security import resolve_safe_path, sanitize_path_component, validate_symbol
 from quality.calendar import TradingCalendar
 from storage.composite_engine import CompositeStorageEngine
+from storage.parquet_manager import infer_market_from_symbol as infer_market_from_symbol
 
 logger = logging.getLogger("AcquisitionService")
-
-
-def infer_market_from_symbol(symbol: str) -> Market:
-    """Infer target Market enum from canonical symbol."""
-    _, ex = normalize_symbol_parts(symbol)
-    if ex in ("SH", "SZ", "BJ"):
-        return Market.CN_A
-    if ex == "HK":
-        return Market.CN_HK
-    if ex == "INDEX" or symbol.upper().endswith(".INDEX"):
-        return Market.INDEX
-    return Market.CN_A
 
 
 class AcquisitionService:
@@ -92,6 +86,7 @@ class AcquisitionService:
         deferred_write: bool = False,
         lane: str = "fast",
         provider_priority: list[str] | None = None,
+        overwrite_existing: bool = False,
     ) -> tuple[list[MarketBar], VolumeNormalizationSpec, RawResponseArchive]:
         """
         Execute full acquisition pipeline for a single security symbol.
@@ -105,27 +100,63 @@ class AcquisitionService:
             preferred = self.registry.get_provider(provider_preference)
             providers_to_try.append(preferred)
         else:
+            region = infer_listing_region(canonical_symbol, market.value)
             priority_list = provider_priority
             if priority_list is None:
                 acq_cfg = get_settings().acquisition
-                priority_list = (
+                base_prio = list(
                     acq_cfg.history_provider_priority
                     if lane == "history"
                     else acq_cfg.provider_priority
                 )
+                if region == "CN":
+                    # Mainland CN equities & indices: BaoStock -> AKShare (Sina/EM) -> Yahoo
+                    cn_default = ["baostock", "akshare", "yahoo"]
+                    priority_list = cn_default + [p for p in base_prio if p not in cn_default]
+                elif region in ("TW", "JP", "KR"):
+                    # TW / JP / KR equities & indices: Yahoo only (+ mock if enabled)
+                    priority_list = ["yahoo", "mock"]
+                else:
+                    # HK / US / ADRs / overseas indices: Yahoo <-> AKShare (never BaoStock)
+                    intl_default = ["yahoo", "akshare"]
+                    priority_list = intl_default + [
+                        p for p in base_prio if p not in ("baostock", *intl_default)
+                    ]
             if hasattr(self.registry, "order_providers_for_market"):
                 market_providers = self.registry.order_providers_for_market(
                     market, preferred_order=priority_list
                 )
             else:
                 market_providers = self.registry.get_providers_for_market(market)
+            if region in ("TW", "JP", "KR"):
+                market_providers = [
+                    p for p in market_providers if p.provider_id not in ("baostock", "akshare")
+                ]
+            elif region != "CN":
+                market_providers = [p for p in market_providers if p.provider_id != "baostock"]
             if not market_providers:
                 # Fallback to all providers if none registered specifically for market
-                providers_to_try = [
+                all_reg = [
                     self.registry.get_provider(pid) for pid in self.registry.list_providers()
                 ]
+                if region in ("TW", "JP", "KR"):
+                    all_reg = [
+                        p for p in all_reg if p.provider_id not in ("baostock", "akshare")
+                    ]
+                elif region != "CN":
+                    all_reg = [p for p in all_reg if p.provider_id != "baostock"]
+                providers_to_try = all_reg
             else:
                 providers_to_try = market_providers
+
+        if timeframe.is_intraday() and providers_to_try:
+            tf_matched = [
+                p
+                for p in providers_to_try
+                if timeframe in getattr(p, "supported_timeframes", [Timeframe.D1])
+            ]
+            if tf_matched:
+                providers_to_try = tf_matched
 
         if not providers_to_try:
             raise DataSourceUnavailableError(
@@ -136,6 +167,7 @@ class AcquisitionService:
         # 2. Fetch raw response with failover
         raw_resp: RawProviderResponse | None = None
         last_error: Exception | None = None
+        provider_errors: list[str] = []
 
         for provider in providers_to_try:
             try:
@@ -153,24 +185,35 @@ class AcquisitionService:
                 if resp.success:
                     raw_resp = resp
                     break
-                else:
-                    logger.warning(
-                        "Provider '%s' returned empty or unsuccessful response for %s: %s",
-                        provider.provider_id,
-                        canonical_symbol,
-                        resp.error_message,
-                    )
+                reason = (
+                    (resp.error_message or "").strip()
+                    or f"{resp.source_interface or provider.provider_id} returned empty payload"
+                )
+                provider_errors.append(f"{provider.provider_id}: {reason}")
+                logger.warning(
+                    "Provider '%s' returned empty or unsuccessful response for %s: %s",
+                    provider.provider_id,
+                    canonical_symbol,
+                    reason,
+                )
             except Exception as exc:
                 last_error = exc
+                err_text = str(exc).strip() or type(exc).__name__
+                provider_errors.append(f"{provider.provider_id}: {err_text}")
                 logger.warning(
                     "Provider '%s' failed for %s: %s. Proceeding to failover if available.",
                     provider.provider_id,
                     canonical_symbol,
-                    exc,
+                    err_text,
                 )
 
         if raw_resp is None:
-            err_msg = str(last_error) if last_error else "All providers returned empty response"
+            if provider_errors:
+                err_msg = "; ".join(provider_errors)
+            elif last_error:
+                err_msg = str(last_error)
+            else:
+                err_msg = f"All providers failed or returned empty data for {canonical_symbol}"
             raise DataSourceUnavailableError("acquisition_service", err_msg)
 
         # 3. Bar Normalization & Raw Value Validation (Single Responsibility)
@@ -180,6 +223,21 @@ class AcquisitionService:
             start=start,
             end=end,
         )
+
+        if is_index_symbol(canonical_symbol) and bars:
+            sample_closes = [float(b.close) for b in bars[-5:]]
+            if not check_index_price_plausibility(canonical_symbol, sample_closes):
+                logger.warning(
+                    "Index plausibility check rejected %s (recent closes=%s): "
+                    "suspected equity/index collision.",
+                    canonical_symbol,
+                    [round(v, 4) for v in sample_closes],
+                )
+                raise DataQualityError(
+                    canonical_symbol,
+                    f"Index close price implausible ({[round(v, 2) for v in sample_closes[-3:]]}); "
+                    "possible equity/index routing collision.",
+                )
 
         # 4. Raw Response Archival & Hash Provenance
         archive_rec = await self._archive_raw_response(
@@ -192,8 +250,36 @@ class AcquisitionService:
 
         # 5. Persist to CompositeStorageEngine (Sequential Write Queue in HDD mode)
         if save_to_storage and bars:
+            effective_overwrite = overwrite_existing
+            if not effective_overwrite and is_index_symbol(canonical_symbol):
+                try:
+                    existing_df = await self.storage.read_bars(
+                        canonical_symbol,
+                        timeframe,
+                        bars[0].ts,
+                        bars[-1].ts,
+                    )
+                    if hasattr(existing_df, "is_empty") and not existing_df.is_empty():
+                        raw_closes = existing_df.tail(5)["close"].to_list()
+                        recent_closes = [float(v) for v in raw_closes if v is not None]
+                        if recent_closes and not check_index_price_plausibility(
+                            canonical_symbol, recent_closes
+                        ):
+                            logger.warning(
+                                "Existing local bars for index %s failed plausibility (%s); "
+                                "forcing overwrite with validated fetch.",
+                                canonical_symbol,
+                                recent_closes,
+                            )
+                            effective_overwrite = True
+                except Exception:
+                    pass
             try:
-                await self.storage.write_bars(bars, deferred=deferred_write)
+                await self.storage.write_bars(
+                    bars,
+                    overwrite_existing=effective_overwrite,
+                    deferred=deferred_write,
+                )
                 if not deferred_write:
                     sqlite_mgr = getattr(self.storage, "sqlite", None)
                     ensure_fn = getattr(sqlite_mgr, "ensure_security_placeholder", None)
@@ -231,7 +317,10 @@ class AcquisitionService:
         if payload_text and self.raw_storage_dir:
             safe_source = sanitize_path_component(raw_resp.source_id, field_name="source_id")
             safe_iface = sanitize_path_component(
-                raw_resp.source_interface.replace(":", "_").replace("/", "_"),
+                raw_resp.source_interface.replace(":", "_")
+                .replace("/", "_")
+                .replace("(", "_")
+                .replace(")", ""),
                 field_name="source_interface",
             )
             day_str = sanitize_path_component(
@@ -535,6 +624,16 @@ class AcquisitionService:
                 )
                 if not bars:
                     continue
+                if is_index_symbol(sym):
+                    sample_closes = [float(b.close) for b in bars[-5:]]
+                    if not check_index_price_plausibility(sym, sample_closes):
+                        logger.warning(
+                            "Snapshot plausibility rejected index %s (closes=%s)",
+                            sym,
+                            [round(v, 4) for v in sample_closes],
+                        )
+                        failed[sym] = "Index close price plausibility check failed"
+                        continue
                 symbol_batches.append((sym, bars, raw_resp))
             except Exception as exc:
                 failed[sym] = str(exc)[:300]

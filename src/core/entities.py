@@ -20,11 +20,18 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from enum import StrEnum
+from typing import Literal
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from core.exceptions import InvalidRequestError
+from core.market_profile import (
+    get_market_profile,
+    infer_exchange_code,
+    infer_listing_region,
+    is_index_symbol,
+)
 from core.security import validate_symbol
 
 # =========================================================================== #
@@ -38,7 +45,48 @@ class Market(StrEnum):
     CN_A = "CN_A"  # China A-share (SSE + SZSE)
     CN_HK = "CN_HK"  # Hong Kong (HKEX)
     US = "US"  # United States (NYSE / NASDAQ)
+    TW = "TW"  # Taiwan (TWSE / TPEx)
+    JP = "JP"  # Japan (TSE)
+    KR = "KR"  # South Korea (KRX / KOSDAQ)
     INDEX = "INDEX"  # Cross-market index bucket
+
+
+ListingRegion = Literal["CN", "HK", "TW", "JP", "KR", "US"]
+
+_EXCHANGE_SUFFIX_REGION: dict[str, ListingRegion] = {
+    "SH": "CN",
+    "SZ": "CN",
+    "BJ": "CN",
+    "HK": "HK",
+    "TW": "TW",
+    "TWO": "TW",
+    "T": "JP",
+    "KS": "KR",
+    "KQ": "KR",
+    "US": "US",
+    "NASDAQ": "US",
+    "NYSE": "US",
+    "N": "US",
+    "O": "US",
+}
+
+
+def classify_listing_region(
+    symbol: str,
+    market: Market | str | None = None,
+) -> ListingRegion:
+    """Classify a security into one of 6 regions strictly by listing exchange."""
+    upper = str(symbol or "").strip().upper()
+    if "." in upper:
+        suffix = upper.rsplit(".", 1)[-1]
+        if suffix in _EXCHANGE_SUFFIX_REGION:
+            return _EXCHANGE_SUFFIX_REGION[suffix]
+    mkt_val = market.value if isinstance(market, Market) else str(market or "").strip().upper()
+    if mkt_val == "US":
+        return "US"
+    if mkt_val == "CN_HK":
+        return "HK"
+    return "CN"
 
 
 class AssetType(StrEnum):
@@ -74,12 +122,29 @@ class Timeframe(StrEnum):
     MN1 = "1M"
     Q1 = "1Q"
     Y1 = "1Y"
-    # Minute-level (Phase 2+)
+    # Intraday minute-level contracts (on-demand 0.6.x expansion)
     M1 = "1m"
     M5 = "5m"
     M15 = "15m"
     M30 = "30m"
+    M60 = "60m"
     H1 = "1h"
+
+    def is_intraday(self) -> bool:
+        """Return True when this timeframe represents sub-daily bars."""
+        return self in INTRADAY_TIMEFRAMES
+
+
+INTRADAY_TIMEFRAMES: frozenset[Timeframe] = frozenset(
+    {
+        Timeframe.M1,
+        Timeframe.M5,
+        Timeframe.M15,
+        Timeframe.M30,
+        Timeframe.M60,
+        Timeframe.H1,
+    }
+)
 
 
 class ListingStatus(StrEnum):
@@ -213,6 +278,8 @@ class Security(BaseModel):
     listed_date: datetime | None = None
     delisted_date: datetime | None = None
     currency: str = Field(default="CNY", min_length=3, max_length=3)
+    region: str = Field(default="", description="Exchange listing region: CN/HK/US/TW/JP/KR")
+    exchange: str = Field(default="", description="Primary exchange code: SSE/SZSE/BSE/HKEX/US/...")
 
     @model_validator(mode="after")
     def populate_search_metadata(self) -> Security:
@@ -226,6 +293,16 @@ class Security(BaseModel):
             inferred_ind = infer_security_industry(self.symbol)
             if inferred_ind:
                 object.__setattr__(self, "industry", inferred_ind)
+        resolved_region = (
+            self.region.strip().upper()
+            if self.region.strip()
+            else infer_listing_region(self.symbol, self.market.value)
+        )
+        object.__setattr__(self, "region", resolved_region)
+        if not self.exchange.strip():
+            object.__setattr__(self, "exchange", infer_exchange_code(self.symbol))
+        if "currency" not in self.model_fields_set and resolved_region != "CN":
+            object.__setattr__(self, "currency", get_market_profile(resolved_region).currency)
         return self
 
     @field_validator("symbol")
@@ -235,6 +312,10 @@ class Security(BaseModel):
             return validate_symbol(v)
         except InvalidRequestError as exc:
             raise ValueError(str(exc)) from exc
+
+    @property
+    def is_index(self) -> bool:
+        return is_index_symbol(self.symbol, self.asset_type.value)
 
 
 class MarketBar(BaseModel):
@@ -290,7 +371,11 @@ class MarketBar(BaseModel):
 
     @field_validator("ts", "fetched_at", mode="before")
     @classmethod
-    def ensure_utc(cls, v: datetime) -> datetime:
+    def ensure_utc(cls, v: datetime | str) -> datetime:
+        if isinstance(v, str):
+            raw = v.strip().replace("Z", "+00:00")
+            parsed = datetime.fromisoformat(raw)
+            return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
         if v.tzinfo is None:
             raise ValueError("Datetime must be timezone-aware (UTC required).")
         return v.astimezone(UTC)

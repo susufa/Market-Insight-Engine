@@ -28,6 +28,7 @@ from pydantic import BaseModel, Field
 from acquisition.providers.akshare_provider import AKShareProvider
 from acquisition.providers.baostock_provider import BaoStockProvider
 from acquisition.providers.mock_provider import MockProvider
+from acquisition.providers.yahoo_provider import YahooFinanceProvider
 from acquisition.registry import ProviderRegistry
 from acquisition.service import AcquisitionService
 from acquisition.task_manager import AcquisitionTaskManager
@@ -44,6 +45,7 @@ from core.exceptions import (
     InvalidRequestError,
     NotFoundError,
 )
+from core.market_profile import check_index_price_plausibility, is_index_symbol
 from core.provider_config import load_provider_secrets, validate_external_api_url
 from core.security import parse_iso_date, validate_date_range, validate_symbol, validate_task_id
 
@@ -102,6 +104,22 @@ async def get_task_manager() -> AcquisitionTaskManager:
                     min_request_interval_seconds=eff_min_interval,
                     max_retries=acq_cfg.max_retries,
                     request_timeout=max(15.0, acq_cfg.request_timeout_seconds),
+                )
+            )
+        if secrets.yahoo.enabled:
+            eff_proxy = (
+                secrets.yahoo.proxy_url
+                or secrets.network.https_proxy
+                or secrets.network.http_proxy
+                or settings.proxy_url
+            )
+            registry.register(
+                YahooFinanceProvider(
+                    requests_per_second=max(0.5, eff_qps * 0.75),
+                    min_request_interval_seconds=eff_min_interval,
+                    max_retries=acq_cfg.max_retries,
+                    request_timeout=max(15.0, acq_cfg.request_timeout_seconds),
+                    proxy_url=eff_proxy,
                 )
             )
 
@@ -172,6 +190,74 @@ _DEFAULT_POOL_MEMBERS: dict[str, list[str]] = {
         "300308.SZ",
         "300122.SZ",
     ],
+    "hk_core": [
+        "00700.HK",
+        "09988.HK",
+        "03690.HK",
+        "01810.HK",
+        "09618.HK",
+        "09999.HK",
+        "00981.HK",
+        "01211.HK",
+        "00388.HK",
+        "01299.HK",
+        "HSI.HK",
+        "HSTECH.HK",
+    ],
+    "us_tech": [
+        "AAPL.US",
+        "NVDA.US",
+        "MSFT.US",
+        "AMZN.US",
+        "TSLA.US",
+        "GOOGL.US",
+        "META.US",
+        "AVGO.US",
+        "BABA.US",
+        "PDD.US",
+        "JD.US",
+        "BIDU.US",
+    ],
+    "tw_core": [
+        "2330.TW",
+        "2454.TW",
+        "2317.TW",
+        "2308.TW",
+        "2881.TW",
+        "2303.TW",
+        "3711.TW",
+        "0050.TW",
+        "TWII.TW",
+    ],
+    "jp_core": [
+        "7203.T",
+        "6758.T",
+        "7974.T",
+        "9984.T",
+        "8035.T",
+        "6861.T",
+        "9983.T",
+        "8306.T",
+        "N225.JP",
+    ],
+    "kr_core": [
+        "005930.KS",
+        "000660.KS",
+        "005380.KS",
+        "035420.KS",
+        "373220.KS",
+        "000270.KS",
+        "247540.KQ",
+        "KS11.KR",
+    ],
+    "global_indices": [
+        "000001.SH",
+        "399001.SZ",
+        "HSI.HK",
+        "SPX.US",
+        "NDX.US",
+        "DJI.US",
+    ],
 }
 
 _PRESET_DAYS: dict[str, int] = {
@@ -185,7 +271,21 @@ _PRESET_DAYS: dict[str, int] = {
 class PreflightRequest(BaseModel):
     symbols: list[str] = Field(default_factory=list, max_length=10000)
     scope: Literal["symbols", "watchlist", "pool", "all"] = "symbols"
-    pool_name: Literal["hs300", "zz500", "cyb50", "watchlist"] | None = None
+    pool_name: (
+        Literal[
+            "hs300",
+            "zz500",
+            "cyb50",
+            "hk_core",
+            "us_tech",
+            "tw_core",
+            "jp_core",
+            "kr_core",
+            "global_indices",
+            "watchlist",
+        ]
+        | None
+    ) = None
     timeframe: str = Field("1d")
     date_mode: Literal["smart_incremental", "all_history", "preset", "custom"] = "smart_incremental"
     preset_range: Literal["3m", "1y", "3y", "5y"] | None = None
@@ -206,6 +306,12 @@ class PreflightResponse(BaseModel):
     start_date: str
     end_date: str
     sample_symbols: list[str]
+    resolved_symbols: list[str] = Field(default_factory=list)
+
+
+class AcquisitionPoolsResponse(BaseModel):
+    pools: dict[str, list[str]]
+    counts: dict[str, int]
 
 
 class CreateTaskRequest(BaseModel):
@@ -217,7 +323,21 @@ class CreateTaskRequest(BaseModel):
     scope: Literal["symbols", "watchlist", "pool", "all"] = Field(
         "symbols", description="Target symbol resolution scope"
     )
-    pool_name: Literal["hs300", "zz500", "cyb50", "watchlist"] | None = Field(
+    pool_name: (
+        Literal[
+            "hs300",
+            "zz500",
+            "cyb50",
+            "hk_core",
+            "us_tech",
+            "tw_core",
+            "jp_core",
+            "kr_core",
+            "global_indices",
+            "watchlist",
+        ]
+        | None
+    ) = Field(
         None, description="Index/watchlist pool identifier when scope='pool'"
     )
     timeframe: str = Field("1d", description="Target timeframe (1d, 1h, etc.)")
@@ -230,7 +350,7 @@ class CreateTaskRequest(BaseModel):
     start_date: str | None = Field(None, description="Start date (YYYY-MM-DD)")
     end_date: str | None = Field(None, description="End date (YYYY-MM-DD)")
     provider_preference: str | None = Field(
-        "auto", description="Preferred provider ID ('auto', 'akshare', 'baostock', 'mock')"
+        "auto", description="Preferred provider ID ('auto', 'akshare', 'baostock', 'yahoo', 'mock')"
     )
     force_refresh: bool = Field(False, description="Whether to overwrite existing local data")
     task_type: Literal["acquisition", "training", "evaluation", "backtest"] = Field(
@@ -336,6 +456,33 @@ def _resolve_date_window(
 # --------------------------------------------------------------------------- #
 
 
+@router.get(
+    "/pools",
+    response_model=AcquisitionPoolsResponse,
+    summary="Resolve constituent symbol lists for preset acquisition pools",
+    dependencies=[Depends(rate_limit_read)],
+)
+async def list_acquisition_pools() -> AcquisitionPoolsResponse:
+    """Return authoritative constituent lists for preset pools and watchlist."""
+    storage = await get_storage()
+    pools: dict[str, list[str]] = {}
+    for pname in (
+        "hs300",
+        "zz500",
+        "cyb50",
+        "hk_core",
+        "us_tech",
+        "tw_core",
+        "jp_core",
+        "kr_core",
+        "global_indices",
+    ):
+        pools[pname] = await _resolve_target_symbols(storage, "pool", [], pname)
+    pools["watchlist"] = await _resolve_target_symbols(storage, "watchlist", [], None)
+    counts = {name: len(members) for name, members in pools.items()}
+    return AcquisitionPoolsResponse(pools=pools, counts=counts)
+
+
 @router.post(
     "/preflight",
     response_model=PreflightResponse,
@@ -360,6 +507,17 @@ async def preflight_acquisition(req: PreflightRequest) -> PreflightResponse:
             detail=f"Unsupported timeframe '{req.timeframe}'.",
         ) from err
 
+    if tf.is_intraday() and settings.storage_intraday_on_demand_only and (
+        req.scope != "symbols" or len(resolved) > 1
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=(
+                "Intraday timeframes strictly enforce on-demand single-symbol fetches "
+                "(bulk ALL/pool acquisition is prohibited)."
+            ),
+        )
+
     start_dt, end_dt = _resolve_date_window(
         req.date_mode,
         req.preset_range,
@@ -375,6 +533,24 @@ async def preflight_acquisition(req: PreflightRequest) -> PreflightResponse:
         for sym in resolved:
             cov = cov_map.get(sym)
             if cov and str(cov.get("end_date") or "")[:10] >= target_end_str:
+                if is_index_symbol(sym):
+                    try:
+                        ex_df = await storage.read_bars(
+                            symbol=sym,
+                            timeframe=tf,
+                            start=datetime(2010, 1, 1, tzinfo=UTC),
+                            end=end_dt + timedelta(days=1),
+                        )
+                        if not ex_df.is_empty():
+                            rc = [
+                                float(v)
+                                for v in ex_df.tail(5)["close"].to_list()
+                                if v is not None
+                            ]
+                            if rc and not check_index_price_plausibility(sym, rc):
+                                continue
+                    except Exception:
+                        pass
                 up_to_date += 1
 
     needing = max(0, len(resolved) - up_to_date)
@@ -406,6 +582,7 @@ async def preflight_acquisition(req: PreflightRequest) -> PreflightResponse:
         start_date=start_dt.strftime("%Y-%m-%d"),
         end_date=end_dt.strftime("%Y-%m-%d"),
         sample_symbols=resolved[:8],
+        resolved_symbols=resolved if len(resolved) <= 2000 else [],
     )
 
 
@@ -431,12 +608,12 @@ async def create_acquisition_task(req: CreateTaskRequest) -> dict[str, Any]:
             )
 
     pref = (req.provider_preference or "auto").strip().lower()
-    if pref not in ("auto", "akshare", "baostock", "mock"):
+    if pref not in ("auto", "akshare", "baostock", "yahoo", "mock"):
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=(
                 "Unsupported provider_preference. "
-                "Must be one of ['auto', 'akshare', 'baostock', 'mock']."
+                "Must be one of ['auto', 'akshare', 'baostock', 'yahoo', 'mock']."
             ),
         )
     if pref == "mock" and not settings.mock_data_allowed:
@@ -463,6 +640,17 @@ async def create_acquisition_task(req: CreateTaskRequest) -> dict[str, Any]:
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=f"Unsupported timeframe '{req.timeframe}'. Must be one of {valid_tfs}",
         ) from err
+
+    if tf.is_intraday() and settings.storage_intraday_on_demand_only and (
+        req.scope != "symbols" or len(validated_symbols) > 1
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=(
+                "Intraday timeframes strictly enforce on-demand single-symbol fetches "
+                "(bulk ALL/pool acquisition is prohibited)."
+            ),
+        )
 
     start_dt, end_dt = _resolve_date_window(
         req.date_mode,
@@ -525,12 +713,18 @@ async def list_acquisition_tasks(
                 detail="Unsupported status filter.",
             )
     storage = await get_storage()
+    cache_key = f"tasks:list:{limit}:{offset}:{clean_status or 'ALL'}"
+    hit, cached = storage.sqlite.read_cache.get_entry(cache_key)
+    if hit:
+        return dict(cached)
     tasks = await storage.sqlite.list_acquisition_tasks(
         limit=limit,
         offset=offset,
         status=clean_status,
     )
-    return {"tasks": tasks, "limit": limit, "offset": offset, "count": len(tasks)}
+    payload = {"tasks": tasks, "limit": limit, "offset": offset, "count": len(tasks)}
+    storage.sqlite.read_cache.set(cache_key, payload)
+    return payload
 
 
 @router.get(
@@ -763,20 +957,32 @@ def _classify_probe_exception(exc: Exception) -> tuple[str, str]:
 async def test_provider_connectivity(req: ProviderTestRequest) -> ProviderTestResponse:
     """Probe AKShare, BaoStock, Tushare, or custom HTTPS URL with SSRF & SSL error mapping."""
     pid = req.provider_id.strip().lower()
-    if pid not in {"akshare", "baostock", "tushare", "custom"}:
+    if pid not in {"akshare", "baostock", "yahoo", "tushare", "custom"}:
         raise InvalidRequestError(
-            "Unsupported provider_id. Must be one of ['akshare', 'baostock', 'tushare', 'custom']."
+            "Unsupported provider_id. "
+            "Must be one of ['akshare', 'baostock', 'yahoo', 'tushare', 'custom']."
         )
 
     settings = get_settings()
     secrets = load_provider_secrets(settings)
     checked_at = datetime.now(UTC).isoformat()
 
-    if pid in ("akshare", "baostock"):
-        provider: AKShareProvider | BaoStockProvider = (
-            AKShareProvider() if pid == "akshare" else BaoStockProvider()
-        )
-        label = "AKShare" if pid == "akshare" else "BaoStock"
+    if pid in ("akshare", "baostock", "yahoo"):
+        if pid == "akshare":
+            provider: AKShareProvider | BaoStockProvider | YahooFinanceProvider = AKShareProvider()
+            label = "AKShare"
+        elif pid == "baostock":
+            provider = BaoStockProvider()
+            label = "BaoStock"
+        else:
+            eff_proxy = (
+                secrets.yahoo.proxy_url
+                or secrets.network.https_proxy
+                or secrets.network.http_proxy
+                or settings.proxy_url
+            )
+            provider = YahooFinanceProvider(proxy_url=eff_proxy)
+            label = "Yahoo Finance"
         started = time.perf_counter()
         try:
             healthy = await asyncio.wait_for(

@@ -111,6 +111,11 @@ class StorageSettings(BaseModel):
     effective_io_profile: Literal["hdd", "ssd"] = "hdd"
     disk_quota_gb: float = 20.0
     hot_retention_days: int = 30
+    intraday_retention_days: int = 30
+    intraday_1m_retention_days: int = 5
+    intraday_max_symbols: int = 50
+    intraday_max_total_mb: int = 256
+    intraday_on_demand_only: bool = True
     cold_bucket_count: int = 64
     sqlite_cache_mb: int = 64
     batch_commit_size: int = 50
@@ -133,6 +138,7 @@ class AcquisitionSettings(BaseModel):
     request_timeout_seconds: float
     batch_write_limit: int
     max_backfill_years: int
+    em_cooldown_seconds: float = 300.0
 
 
 def _resolve_app_base_dir() -> Path:
@@ -229,7 +235,7 @@ class Settings(BaseSettings):
     rate_limit_heavy_max: int = Field(default=20, ge=1)
     rate_limit_write_max: int = Field(default=10, ge=1)
     rate_limit_auth_fail_max: int = Field(default=10, ge=1)
-    rate_limit_prediction_cooldown_seconds: int = Field(default=3, ge=1, le=3600)
+    rate_limit_prediction_cooldown_seconds: int = Field(default=1, ge=1, le=3600)
 
     # ------------------------------------------------------------------ #
     # Input / Resource Guardrails
@@ -280,6 +286,10 @@ class Settings(BaseSettings):
         return self.parquet_dir / "cold"
 
     @property
+    def parquet_intraday_dir(self) -> Path:
+        return self.parquet_dir / "intraday"
+
+    @property
     def staging_dir(self) -> Path:
         return self.data_root / "staging"
 
@@ -296,6 +306,10 @@ class Settings(BaseSettings):
         return self.data_root / "models"
 
     @property
+    def custom_models_dir(self) -> Path:
+        return self.models_dir / "custom"
+
+    @property
     def evaluations_dir(self) -> Path:
         return self.data_root / "evaluations"
 
@@ -309,6 +323,11 @@ class Settings(BaseSettings):
     storage_io_profile: IOProfile = "auto"
     storage_disk_quota_gb: float = Field(default=20.0, gt=0.0, le=10000.0)
     storage_hot_retention_days: int = Field(default=30, ge=1, le=3650)
+    storage_intraday_retention_days: int = Field(default=30, ge=1, le=365)
+    storage_intraday_1m_retention_days: int = Field(default=5, ge=1, le=30)
+    storage_intraday_max_symbols: int = Field(default=50, ge=1, le=5000)
+    storage_intraday_max_total_mb: int = Field(default=256, ge=16, le=10240)
+    storage_intraday_on_demand_only: bool = True
     storage_cold_bucket_count: int = Field(default=64, ge=16, le=128)
     storage_sqlite_cache_mb: int = Field(default=64, ge=4, le=2048)
     storage_batch_commit_size: int = Field(default=50, ge=1, le=1000)
@@ -330,6 +349,11 @@ class Settings(BaseSettings):
             effective_io_profile=self.effective_storage_io_profile,
             disk_quota_gb=self.storage_disk_quota_gb,
             hot_retention_days=self.storage_hot_retention_days,
+            intraday_retention_days=self.storage_intraday_retention_days,
+            intraday_1m_retention_days=self.storage_intraday_1m_retention_days,
+            intraday_max_symbols=self.storage_intraday_max_symbols,
+            intraday_max_total_mb=self.storage_intraday_max_total_mb,
+            intraday_on_demand_only=self.storage_intraday_on_demand_only,
             cold_bucket_count=self.storage_cold_bucket_count,
             sqlite_cache_mb=self.storage_sqlite_cache_mb,
             batch_commit_size=self.storage_batch_commit_size,
@@ -342,10 +366,10 @@ class Settings(BaseSettings):
     # Multi-Source Acquisition Governance & Rate Limits (0.4.2)
     # ------------------------------------------------------------------ #
     acq_provider_priority: list[str] = Field(
-        default_factory=lambda: ["akshare", "baostock", "tushare", "custom"]
+        default_factory=lambda: ["baostock", "akshare", "yahoo", "tushare", "custom"]
     )
     acq_history_provider_priority: list[str] = Field(
-        default_factory=lambda: ["baostock", "akshare", "tushare", "custom"]
+        default_factory=lambda: ["baostock", "akshare", "yahoo", "tushare", "custom"]
     )
     acq_fetch_concurrency: int = Field(default=4, ge=1, le=32)
     acq_provider_qps: float = Field(default=2.0, gt=0.1, le=50.0)
@@ -354,6 +378,8 @@ class Settings(BaseSettings):
     acq_request_timeout_seconds: float = Field(default=15.0, ge=1.0, le=120.0)
     acq_batch_write_limit: int = Field(default=500, ge=1, le=10000)
     acq_max_backfill_years: int = Field(default=20, ge=1, le=50)
+    acq_em_cooldown_seconds: float = Field(default=300.0, ge=0.0, le=3600.0)
+    proxy_url: str | None = None
 
     @property
     def acquisition(self) -> AcquisitionSettings:
@@ -368,6 +394,7 @@ class Settings(BaseSettings):
             request_timeout_seconds=self.acq_request_timeout_seconds,
             batch_write_limit=self.acq_batch_write_limit,
             max_backfill_years=self.acq_max_backfill_years,
+            em_cooldown_seconds=self.acq_em_cooldown_seconds,
         )
 
     # ------------------------------------------------------------------ #
@@ -378,6 +405,8 @@ class Settings(BaseSettings):
     max_worker_threads: int = Field(default=4, ge=0)
     prediction_max_concurrency: int = Field(default=2, ge=1, le=8)
     prediction_task_timeout_seconds: float = Field(default=60.0, ge=5.0, le=600.0)
+    ml_max_concurrent_training: int = Field(default=1, ge=1, le=4)
+    ml_plugin_timeout_seconds: int = Field(default=30, ge=1, le=300)
     max_cpu_percent: float = Field(default=75.0, ge=10.0, le=100.0)
     enable_gpu: bool = False
 
@@ -390,10 +419,12 @@ class Settings(BaseSettings):
             self.raw_dir,
             self.parquet_hot_dir,
             self.parquet_cold_dir,
+            self.parquet_intraday_dir,
             self.staging_dir,
             self.production_dir,
             self.quarantine_dir,
             self.models_dir,
+            self.custom_models_dir,
             self.evaluations_dir,
         ):
             d.mkdir(parents=True, exist_ok=True)

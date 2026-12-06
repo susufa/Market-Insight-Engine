@@ -18,6 +18,44 @@ from analysis.indicators.volatility import compute_atr, compute_boll
 from core.entities import MarketBar
 
 
+def compute_session_vwap(
+    df: pl.DataFrame,
+    *,
+    exchange_tz: str = "Asia/Shanghai",
+) -> pl.Series:
+    """
+    Compute cumulative intraday/session VWAP strictly resetting at each exchange-local
+    trading day open: `sum(TypicalPrice * Volume) / sum(Volume)` where `TP = (H + L + C) / 3`.
+    """
+    if df.is_empty():
+        return pl.Series("vwap", [], dtype=pl.Float64)
+
+    ts_dtype = df.schema.get("ts")
+    ts_expr = pl.col("ts")
+    if isinstance(ts_dtype, pl.Datetime) and ts_dtype.time_zone is None:
+        ts_expr = ts_expr.dt.replace_time_zone("UTC")
+
+    work = df.with_columns(
+        [
+            ts_expr.dt.convert_time_zone(exchange_tz).dt.date().alias("__session_date"),
+            ((pl.col("high") + pl.col("low") + pl.col("close")) / 3.0).alias("__tp"),
+        ]
+    ).with_columns(
+        [
+            (pl.col("__tp") * pl.col("volume")).cum_sum().over("__session_date").alias("__cum_pv"),
+            pl.col("volume").cum_sum().over("__session_date").alias("__cum_vol"),
+        ]
+    )
+
+    vwap_col = work.select(
+        pl.when(pl.col("__cum_vol") > 0)
+        .then(pl.col("__cum_pv") / pl.col("__cum_vol"))
+        .otherwise(pl.col("__tp"))
+        .alias("vwap")
+    )["vwap"]
+    return vwap_col
+
+
 class IndicatorEngine:
     """
     High-performance technical indicator computing engine.
@@ -71,6 +109,7 @@ class IndicatorEngine:
         kdj_params: tuple[int, int, int] | None = None,
         boll_params: tuple[int, float] | None = None,
         atr_period: int | None = None,
+        exchange_tz: str = "Asia/Shanghai",
     ) -> pl.DataFrame:
         """
         Compute full technical indicators suite over OHLCV input.
@@ -124,6 +163,9 @@ class IndicatorEngine:
         # 7. ATR
         a_period = atr_period or self.DEFAULT_ATR_PERIOD
         new_cols.append(compute_atr(high, low, close, period=a_period))
+
+        # 8. Session-reset VWAP
+        new_cols.append(compute_session_vwap(df, exchange_tz=exchange_tz))
 
         return df.with_columns(new_cols)
 
