@@ -265,11 +265,11 @@ export const TopBar: React.FC<TopBarProps> = ({
               title={t('top.winCloseTitle')}
               aria-label={t('top.winCloseAria')}
             >
-              <svg viewBox="0 0 8 8" className="traffic-dot__glyph" aria-hidden="true">
+              <svg viewBox="0 0 10 10" width="10" height="10" className="traffic-dot__glyph" aria-hidden="true">
                 <path
-                  d="M1.6 1.6 L6.4 6.4 M6.4 1.6 L1.6 6.4"
+                  d="M2.4 2.4 L7.6 7.6 M7.6 2.4 L2.4 7.6"
                   stroke="currentColor"
-                  strokeWidth="1.35"
+                  strokeWidth="1.4"
                   strokeLinecap="round"
                 />
               </svg>
@@ -281,11 +281,11 @@ export const TopBar: React.FC<TopBarProps> = ({
               title={t('top.winMinTitle')}
               aria-label={t('top.winMinAria')}
             >
-              <svg viewBox="0 0 8 8" className="traffic-dot__glyph" aria-hidden="true">
+              <svg viewBox="0 0 10 10" width="10" height="10" className="traffic-dot__glyph" aria-hidden="true">
                 <path
-                  d="M1.5 4 H6.5"
+                  d="M2.2 5 H7.8"
                   stroke="currentColor"
-                  strokeWidth="1.4"
+                  strokeWidth="1.45"
                   strokeLinecap="round"
                 />
               </svg>
@@ -297,16 +297,16 @@ export const TopBar: React.FC<TopBarProps> = ({
               title={isWindowMaximized ? t('top.winRestoreTitle') : t('top.winMaxTitle')}
               aria-label={isWindowMaximized ? t('top.winRestoreAria') : t('top.winMaxAria')}
             >
-              <svg viewBox="0 0 8 8" className="traffic-dot__glyph" aria-hidden="true">
+              <svg viewBox="0 0 10 10" width="10" height="10" className="traffic-dot__glyph" aria-hidden="true">
                 <rect
-                  x="1.65"
-                  y="1.65"
-                  width="4.7"
-                  height="4.7"
+                  x="2.4"
+                  y="2.4"
+                  width="5.2"
+                  height="5.2"
                   rx="0.6"
                   fill="none"
                   stroke="currentColor"
-                  strokeWidth="1.25"
+                  strokeWidth="1.35"
                 />
               </svg>
             </button>

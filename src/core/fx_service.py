@@ -25,6 +25,7 @@ from typing import Any
 import httpx
 
 from config import get_settings
+from core.network_proxy import resolve_httpx_proxy_kwargs
 from core.security import restrict_local_owner_acl
 
 logger = logging.getLogger("core.fx_service")
@@ -196,14 +197,13 @@ class FxRateService:
             return None
 
     async def _fetch_from_open_er_api(self, proxy_url: str | None) -> dict[str, float] | None:
+        eff_proxy = proxy_url or self._proxy_url
         client_kwargs: dict[str, Any] = {
             "timeout": 10.0,
-            "headers": {"User-Agent": "MarketInsightEngine/0.6.3"},
+            "headers": {"User-Agent": "MarketInsightEngine/0.7.5"},
             "follow_redirects": True,
+            **resolve_httpx_proxy_kwargs(OPEN_ER_API_URL, eff_proxy),
         }
-        eff_proxy = proxy_url or self._proxy_url
-        if eff_proxy:
-            client_kwargs["proxy"] = eff_proxy
         try:
             async with httpx.AsyncClient(**client_kwargs) as client:
                 resp = await client.get(OPEN_ER_API_URL)

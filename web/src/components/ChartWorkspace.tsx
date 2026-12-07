@@ -5,18 +5,23 @@ import {
   RotateCcw,
   Loader2,
   Download,
+  Newspaper,
   Star,
   ChevronDown,
   RefreshCw,
+  X,
 } from 'lucide-react';
+import { fetchMajorNewsEvents } from '../api';
 import { computeFxConversions, resolveTooltipCloseColor } from '../lib/tooltipUtils';
 import { classifyListingRegion, getRegionMeta } from '../lib/listingRegion';
 import { buildChartFanCoordinates } from '../lib/arenaUtils';
+import { mapMajorEventsToVisibleBars, resolveNewsSentimentDeltaClass } from '../lib/newsUtils';
 import type {
   AdjustType,
   ColorScheme,
   FxRatesResponse,
   IndicatorRow,
+  MajorNewsEventDay,
   PredictionResult,
   QuoteResponse,
   Security,
@@ -77,6 +82,7 @@ interface ChartWorkspaceProps {
   intradayRetentionDays?: number;
   isFetchingIntraday?: boolean;
   onFetchIntraday?: () => void;
+  onOpenNewsEvent?: (newsId: string) => void;
 }
 
 interface ChartThemeTokens {
@@ -242,6 +248,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
   intradayRetentionDays,
   isFetchingIntraday = false,
   onFetchIntraday,
+  onOpenNewsEvent,
 }) => {
   const { t } = useI18n();
   const { ref: stageRef, size } = useElementSize<HTMLDivElement>();
@@ -252,6 +259,14 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
   const [overlay, setOverlay] = useState<Overlay>('MA');
   const [sub, setSub] = useState<SubChartIndicator>('VOL');
   const [showVwap, setShowVwap] = useState(true);
+  const [showNewsEvents, setShowNewsEvents] = useState(false);
+  const [eventDays, setEventDays] = useState<MajorNewsEventDay[]>([]);
+  const [eventsLoading, setEventsLoading] = useState(false);
+  const [pinnedEvent, setPinnedEvent] = useState<{
+    day: MajorNewsEventDay;
+    x: number;
+    y: number;
+  } | null>(null);
   const [intradayMenuOpen, setIntradayMenuOpen] = useState(false);
   const [visibleCount, setVisibleCount] = useState(90);
   const [offset, setOffset] = useState(0);
@@ -308,6 +323,37 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
   const start = Math.max(0, end - count);
 
   const visibleBars = useMemo(() => bars.slice(start, end), [bars, start, end]);
+
+  useEffect(() => {
+    setPinnedEvent(null);
+    if (!showNewsEvents || !symbol) {
+      setEventDays([]);
+      return;
+    }
+    let cancelled = false;
+    setEventsLoading(true);
+    void fetchMajorNewsEvents(symbol, { min_importance: 'P1' })
+      .then((res) => {
+        if (!cancelled) setEventDays(res.days ?? []);
+      })
+      .catch(() => {
+        if (!cancelled) setEventDays([]);
+      })
+      .finally(() => {
+        if (!cancelled) setEventsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [showNewsEvents, symbol]);
+
+  const eventBarMap = useMemo(
+    () =>
+      showNewsEvents
+        ? mapMajorEventsToVisibleBars(visibleBars, eventDays, isIntraday, effExchangeTz)
+        : new Map<number, MajorNewsEventDay>(),
+    [showNewsEvents, visibleBars, eventDays, isIntraday, effExchangeTz],
+  );
 
   // Reset viewport when the instrument / timeframe / adjustment changes.
   useEffect(() => {
@@ -582,6 +628,34 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       drawLine('vwap', chartTheme.vwap, 1.55, 'price', []);
     }
 
+    // ---- optional major news event markers (P0 accented, P1 neutral high-contrast) --
+    if (eventBarMap.size > 0) {
+      eventBarMap.forEach((day, idx) => {
+        const bar = visibleBars[idx];
+        if (!bar) return;
+        const x = cx(idx);
+        const y = clamp(priceY(bar.low) + fs * 0.62, priceTop + fs * 0.45, priceBottom - fs * 0.35);
+        const isP0 = day.highest_importance === 'P0';
+        ctx.save();
+        ctx.fillStyle = isP0 ? chartTheme.predLine : chartTheme.axis;
+        ctx.strokeStyle = chartTheme.bg;
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.arc(x, y, isP0 ? 4.2 : 3.2, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        if (isP0) {
+          ctx.strokeStyle = chartTheme.predLine;
+          ctx.lineWidth = 1;
+          ctx.globalAlpha = 0.45;
+          ctx.beginPath();
+          ctx.arc(x, y, 7.2, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+        ctx.restore();
+      });
+    }
+
     // ---- right-side prediction fan bands (80% / 95% calibrated confidence cone) --
     if (activePrediction && fanSteps.length > 0 && lastStep && projSlots > 0) {
       const anchorX = cx(visibleBars.length - 1);
@@ -633,6 +707,28 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       }
       ctx.stroke();
       ctx.setLineDash([]);
+
+      // For 1D next-bar forecast, render vertical 95%/80% range whisker at targetX for razor-sharp readability
+      if (stepCount === 1 && fanSteps[0]) {
+        const yUp95 = priceY(fanSteps[0].up95);
+        const yLo95 = priceY(fanSteps[0].lo95);
+        const yUp80 = priceY(fanSteps[0].up80);
+        const yLo80 = priceY(fanSteps[0].lo80);
+        ctx.strokeStyle = chartTheme.predLine;
+        ctx.globalAlpha = 0.42;
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.moveTo(targetX, yUp95);
+        ctx.lineTo(targetX, yLo95);
+        ctx.stroke();
+        ctx.globalAlpha = 0.85;
+        ctx.lineWidth = 2.2;
+        ctx.beginPath();
+        ctx.moveTo(targetX, yUp80);
+        ctx.lineTo(targetX, yLo80);
+        ctx.stroke();
+        ctx.globalAlpha = 1;
+      }
 
       // Target node & research reference callout
       ctx.fillStyle = chartTheme.predLine;
@@ -832,6 +928,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
     isLoading,
     isIntraday,
     showVwap,
+    eventBarMap,
     fmtBarTs,
     t,
   ]);
@@ -929,11 +1026,23 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
   };
 
   const endDrag = (event: React.PointerEvent<HTMLCanvasElement>) => {
+    const moved = Math.abs(event.clientX - dragRef.current.startX);
     dragRef.current.active = false;
     try {
       canvasRef.current?.releasePointerCapture(event.pointerId);
     } catch {
       /* pointer already released */
+    }
+    if (moved < 5 && showNewsEvents && eventBarMap.size > 0) {
+      const hit = locate(event.clientX, event.clientY);
+      if (hit && hit.index !== null) {
+        const day = eventBarMap.get(hit.index);
+        if (day) {
+          setPinnedEvent({ day, x: hit.x, y: hit.y });
+          return;
+        }
+      }
+      setPinnedEvent(null);
     }
   };
 
@@ -1292,7 +1401,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
 
             <button
               type="button"
-              className="btn btn--ghost h-[1.55rem] px-2 text-[0.63rem]"
+              className="btn btn--ghost h-[1.55rem] px-2 text-[0.63rem] whitespace-nowrap shrink-0"
               disabled={bars.length === 0}
               onClick={() => exportBarsIndicatorsToCsv(symbol, timeframe, adjType, bars)}
               title={t('chart.csvTitle')}
@@ -1300,6 +1409,24 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
             >
               <Download size={11} />
               <span>{t('chart.csvBtn')}</span>
+            </button>
+
+            <button
+              type="button"
+              className="moss-pill h-[1.55rem] px-2 text-[0.62rem] whitespace-nowrap shrink-0"
+              data-testid="chart-events-toggle"
+              data-active={showNewsEvents}
+              aria-pressed={showNewsEvents}
+              title={t('chart.eventsTitle')}
+              onClick={() => setShowNewsEvents((prev) => !prev)}
+            >
+              <Newspaper size={11} style={showNewsEvents ? { color: 'var(--accent)' } : undefined} />
+              <span>{t('chart.eventsToggle')}</span>
+              {showNewsEvents && eventDays.length > 0 && (
+                <span className="font-mono text-[0.58rem] text-[var(--accent)] num">
+                  {eventDays.reduce((acc, d) => acc + d.event_count, 0)}
+                </span>
+              )}
             </button>
           </div>
 
@@ -1368,6 +1495,44 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
                 </span>
               ))}
               <span className="legend-item chart-range" style={{ marginLeft: 'auto' }}>
+                {showNewsEvents && (
+                  eventsLoading ? (
+                    <span className="mr-2 text-[0.62rem] text-[var(--ink-faint)]">
+                      {t('chart.eventsLoading')}
+                    </span>
+                  ) : eventDays.length > 0 ? (
+                    <button
+                      type="button"
+                      data-testid="chart-events-count-chip"
+                      className="moss-pill mr-2 h-[1.25rem] px-2 text-[0.58rem] whitespace-nowrap"
+                      onClick={() => {
+                        const latestDay = eventDays[eventDays.length - 1];
+                        if (latestDay) {
+                          setPinnedEvent({
+                            day: latestDay,
+                            x: Math.max(24, size.width * 0.55),
+                            y: 52,
+                          });
+                        }
+                      }}
+                    >
+                      <span style={{ color: 'var(--accent)' }}>●</span>
+                      <span>
+                        {`${eventDays[eventDays.length - 1].trade_date} (${eventDays.reduce(
+                          (acc, d) => acc + d.event_count,
+                          0,
+                        )})`}
+                      </span>
+                    </button>
+                  ) : (
+                    <span
+                      className="mr-2 text-[0.6rem] text-[var(--ink-faint)]"
+                      data-testid="chart-events-empty-hint"
+                    >
+                      {t('chart.eventsEmptyHint')}
+                    </span>
+                  )
+                )}
                 <span style={{ color: 'var(--ink-faint)' }}>{rangeLabel}</span>
               </span>
             </div>
@@ -1503,6 +1668,99 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
                 <span className="tip-row__v">{item.value}</span>
               </div>
             ))}
+            {hoverIndex !== null && eventBarMap.get(hoverIndex) && (
+              <>
+                <div className="tip-sep" />
+                <div className="flex flex-col gap-0.5 pt-0.5 text-[0.62rem]">
+                  <span className="font-semibold text-[var(--accent)]">
+                    {eventBarMap.get(hoverIndex)!.highest_importance} ·{' '}
+                    {eventBarMap.get(hoverIndex)!.events[0]?.title.slice(0, 32)}
+                  </span>
+                </div>
+              </>
+            )}
+          </div>
+        )}
+
+        {pinnedEvent && (
+          <div
+            data-testid="chart-event-popover"
+            className="absolute z-20 flex w-[21rem] max-w-[90%] flex-col gap-2 rounded-lg border border-[var(--line-strong)] bg-[var(--surface-elevated)] p-3"
+            style={{
+              left: clamp(pinnedEvent.x - 160, 10, Math.max(10, size.width - 346)),
+              top: clamp(pinnedEvent.y - 110, 28, Math.max(28, size.height - 190)),
+              backdropFilter: 'none',
+              boxShadow: 'var(--shadow-pop)',
+            }}
+          >
+            <div className="flex items-center justify-between gap-2 border-b border-[var(--line)] pb-1.5">
+              <span className="font-mono text-[0.68rem] font-semibold text-[var(--ink)]">
+                {t('chart.eventsCardTitle', {
+                  date: pinnedEvent.day.trade_date,
+                  count: pinnedEvent.day.event_count,
+                })}
+              </span>
+              <button
+                type="button"
+                className="icon-btn h-5 w-5"
+                data-testid="chart-event-popover-close"
+                aria-label={t('chart.eventsCloseAria')}
+                onClick={() => setPinnedEvent(null)}
+              >
+                <X size={11} />
+              </button>
+            </div>
+            <div className="flex max-h-[12rem] flex-col gap-2 overflow-y-auto">
+              {pinnedEvent.day.events.map((ev) => (
+                <div
+                  key={ev.news_id}
+                  className="flex flex-col gap-1.5 rounded border border-[var(--hairline)] bg-[var(--surface-sunk)] p-2"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-1 text-[0.62rem]">
+                    <div className="flex items-center gap-1">
+                      <span
+                        className={`chip ${
+                          ev.importance_level === 'P0'
+                            ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)] font-semibold'
+                            : 'chip--quiet'
+                        }`}
+                      >
+                        {ev.importance_level}
+                      </span>
+                      <span className="font-mono text-[var(--ink-soft)] num">
+                        {Math.round(ev.credibility_score)}/100
+                      </span>
+                    </div>
+                    <span className={`delta ${resolveNewsSentimentDeltaClass(ev.sentiment)}`}>
+                      {ev.sentiment === 'bullish'
+                        ? t('news.sentBullish')
+                        : ev.sentiment === 'bearish'
+                          ? t('news.sentBearish')
+                          : t('news.sentNeutral')}
+                    </span>
+                  </div>
+                  <div className="text-[0.72rem] font-medium leading-snug text-[var(--ink)]">
+                    {ev.title}
+                  </div>
+                  <div className="flex items-center justify-between gap-2 pt-0.5">
+                    <span className="text-[0.6rem] text-[var(--ink-faint)]">{ev.source_name}</span>
+                    {onOpenNewsEvent && (
+                      <button
+                        type="button"
+                        data-testid={`chart-event-jump-${ev.news_id}`}
+                        className="btn btn--primary h-6 px-2 text-[0.64rem]"
+                        onClick={() => {
+                          setPinnedEvent(null);
+                          onOpenNewsEvent(ev.news_id);
+                        }}
+                      >
+                        {t('chart.eventsJumpBtn')}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
           </div>
         )}
       </div>

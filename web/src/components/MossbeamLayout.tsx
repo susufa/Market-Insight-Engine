@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import {
   Sparkles,
+  Briefcase,
   Newspaper,
   ScrollText,
   Sun,
@@ -28,7 +29,7 @@ import {
   tone,
 } from '../lib/format';
 
-export type RailPageId = 'market' | 'news' | 'logs';
+export type RailPageId = 'market' | 'portfolio' | 'news' | 'logs';
 
 /* -------------------------------------------------------------------------- */
 /* 1. Left Slim Icon Rail (56px, 3 Standalone Pages + System Health/Theme)    */
@@ -62,7 +63,7 @@ export const LeftIconRail: React.FC<LeftIconRailProps> = ({
         type="button"
         className="moss-rail__brand"
         onClick={() => onSelectPage('market')}
-        title="Market Insight Engine · v0.6.2"
+        title="Market Insight Engine · v0.7.7"
         aria-label={t('rail.homeAria')}
       >
         <svg
@@ -88,6 +89,7 @@ export const LeftIconRail: React.FC<LeftIconRailProps> = ({
           type="button"
           className="moss-rail__btn"
           data-active={activePage === 'market'}
+          data-testid="rail-btn-market"
           onClick={() => onSelectPage('market')}
           title={t('rail.market')}
           aria-label={t('rail.market')}
@@ -99,11 +101,24 @@ export const LeftIconRail: React.FC<LeftIconRailProps> = ({
           type="button"
           className="moss-rail__btn"
           data-active={activePage === 'news'}
+          data-testid="rail-btn-news"
           onClick={() => onSelectPage('news')}
           title={t('rail.newsTitle')}
           aria-label={t('rail.news')}
         >
           <Newspaper size={16} strokeWidth={1.7} />
+        </button>
+
+        <button
+          type="button"
+          className="moss-rail__btn"
+          data-active={activePage === 'portfolio'}
+          data-testid="rail-btn-portfolio"
+          onClick={() => onSelectPage('portfolio')}
+          title={t('rail.portfolioTitle')}
+          aria-label={t('rail.portfolio')}
+        >
+          <Briefcase size={16} strokeWidth={1.7} />
         </button>
 
         <div className="moss-rail__sep" />
@@ -112,6 +127,7 @@ export const LeftIconRail: React.FC<LeftIconRailProps> = ({
           type="button"
           className="moss-rail__btn relative"
           data-active={activePage === 'logs'}
+          data-testid="rail-btn-logs"
           onClick={onOpenLogs}
           title={
             unreadLogErrors > 0

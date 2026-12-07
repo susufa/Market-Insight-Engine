@@ -8,7 +8,8 @@ import {
   type RailPageId,
 } from './components/MossbeamLayout';
 import { PredictionPanelCard } from './components/PredictionPanelCard';
-import { NewsPlaceholderPage } from './components/NewsPlaceholderPage';
+import { PortfolioPage } from './components/PortfolioPage';
+import { NewsPage } from './components/NewsPage';
 import { LogsPage } from './components/LogsPage';
 import { DataUpdateDialog } from './components/DataUpdateDialog';
 import { TaskDrawer } from './components/TaskDrawer';
@@ -177,6 +178,7 @@ export const App: React.FC = () => {
   const [statusModalOpen, setStatusModalOpen] = useState(false);
   const [trainingModalOpen, setTrainingModalOpen] = useState(false);
   const [activePage, setActivePage] = useState<RailPageId>('market');
+  const [focusedNewsId, setFocusedNewsId] = useState<string | null>(null);
   const [dockTab, setDockTab] = useState<DockTabId>('breadth');
   const [hasLocalMarketData, setHasLocalMarketData] = useState(false);
   const [unreadLogErrors, setUnreadLogErrors] = useState(0);
@@ -1107,10 +1109,29 @@ export const App: React.FC = () => {
               onBackToMarket={() => setActivePage('market')}
             />
           </div>
+        ) : activePage === 'portfolio' ? (
+          <div key="page-portfolio" className="page-enter flex flex-1 min-h-0 flex-col">
+            <PortfolioPage
+              colorScheme={colorScheme}
+              securities={securities}
+              onSelectMarketSymbol={(sym) => {
+                setSelectedSymbol(sym);
+                setActivePage('market');
+              }}
+            />
+          </div>
         ) : activePage === 'news' ? (
           <div key="page-news" className="page-enter flex flex-1 min-h-0 flex-col">
-            <NewsPlaceholderPage
+            <NewsPage
               onBackToMarket={() => setActivePage('market')}
+              onSelectMarketSymbol={(sym) => {
+                setSelectedSymbol(sym);
+                setActivePage('market');
+              }}
+              watchlistSymbols={watchlist.map((item) => item.symbol)}
+              selectedMarketSymbol={selectedSymbol}
+              focusedNewsId={focusedNewsId}
+              onConsumeFocusedNewsId={() => setFocusedNewsId(null)}
             />
           </div>
         ) : (
@@ -1147,6 +1168,10 @@ export const App: React.FC = () => {
               intradayRetentionDays={intradayRetentionDays}
               isFetchingIntraday={isFetchingIntraday}
               onFetchIntraday={() => void handleFetchIntraday()}
+              onOpenNewsEvent={(newsId) => {
+                setFocusedNewsId(newsId);
+                setActivePage('news');
+              }}
             />
 
             <PredictionPanelCard

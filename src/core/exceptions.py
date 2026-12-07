@@ -55,6 +55,12 @@ class ErrorCode(StrEnum):
     GPU_UNAVAILABLE = "GPU_UNAVAILABLE"
     GPU_OOM = "GPU_OOM"
 
+    # Cloud LLM Gateway Triage (`0.7.5.5`)
+    LLM_NETWORK_PROXY_REQUIRED = "llm_network_proxy_required"
+    LLM_INVALID_API = "llm_invalid_api"
+    LLM_RATE_LIMITED = "llm_rate_limited"
+    LLM_UPSTREAM_ERROR = "llm_upstream_error"
+
 
 class MIEError(Exception):
     """Root exception for all Market Insight Engine errors."""
@@ -303,3 +309,28 @@ class NoLocalDataError(NotFoundError):
         self.resource = "Market data"
         self.identifier = symbol
         self.symbol = symbol
+
+
+class LLMGatewayError(MIEError):
+    """Structured Cloud LLM Gateway invocation failure with machine triage error_code."""
+
+    def __init__(
+        self,
+        error_code: str,
+        message: str,
+        *,
+        http_status: int = 422,
+        provider_preset: str = "",
+        meta: dict[str, Any] | None = None,
+    ) -> None:
+        merged_meta: dict[str, Any] = dict(meta) if meta else {}
+        merged_meta["error_code"] = error_code
+        if provider_preset:
+            merged_meta["provider_preset"] = provider_preset
+        super().__init__(
+            message=message,
+            code=error_code,
+            meta=merged_meta,
+            http_status=http_status,
+        )
+        self.error_code = error_code

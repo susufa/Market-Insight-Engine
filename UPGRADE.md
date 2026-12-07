@@ -1,44 +1,42 @@
-# Market Insight Engine 升级与便携维护指南 (`v0.6.8`)
+# Market Insight Engine 升级与便携维护指南 (`v0.7.7`)
 
-> 适用范围：从 `0.4.x` / `0.5.7` 原地升级至 **`0.6.8`**（`0.6.x` 阶段总发布版）  
-> 核心原则：**极薄启动器（`MIE_Launcher.exe`）+ 外置明文代码与前端静态产物 + 用户数据/主题隔离保留**
-
----
-
-## 一、`0.5.7 → 0.6.8` 重大升级亮点
-
-1. **全球 6 大市场实盘与跨币种底座（`0.6.1`–`0.6.3`）**
-   - 解锁 **CN（中国内地）/ HK（中国香港）/ US（美国）/ TW（中国台湾）/ JP（日本）/ KR（韩国）** 全实盘采集、多时区夏令时自适应交易日计算与全量名录在线同步/搜索（`GET /securities/resolve`、`POST /securities/register`）。
-   - 修复 `000001.SH`（上证指数）与 `000001.SZ`（平安银行）跨市场代码碰撞，并修复 K 线 Tooltip 假阳线涨跌着色边界缺陷。
-   - 新增顶栏 6 全球指数自由配置与 4 级容灾 6 币种参考汇率卡片（`GET /api/v1/market/fx/rates`）。
-2. **分时级分钟 K 线与 HDD 滑动热区引擎（`0.6.4`）**
-   - 支持 `1m` / `5m` / `15m` / `30m` / `60m` 实时采集、`YYYY-MM-DD HH:MM` 交易所本地时间气泡与按交易日重置的向量化 VWAP。
-   - 独立分时滑动热区 `data/parquet/intraday/` 严格按顺序写盘队列写入，默认 `30` 天（`1m` 为 `5` 天）滚动裁剪与 `50` 标的 / `256 MB` LRU 上限，绝不污染冷区大文件。
-3. **29 维防泄露量化引擎、多家族公平竞技场与动态集成（`0.6.5`–`0.6.7`）**
-   - 统一 `QuantFeaturePipeline`（`0.6.5.v1`）与 `LeakageGuard`（前向截断不变性 + 纯净隔离开窗 `gap >= horizon`）。
-   - 扩充 7 大内置零 Pickle 模型家族（`lightgbm`、`xgboost`、`hist_gbm`、`catboost` 缺失优雅降级、`ridge`、`elasticnet_vol`、`ets_arima`）及 Conformal `80% / 95%` 置信扇形区间校准。
-   - 落地同口径 `WalkForwardArena`（强制 `oos_dates_hash` 一致性断言）、动态加权集成 `ensemble_quant_model`（自动剔除劣于 Naive 基线模型）及支持 `AST 静态安全审计 + 超时隔离` 的 `CustomPredictorPlugin` / `ONNXSequencePredictor` 插件生态。
+> 适用范围：从 `0.6.8`（或更早 `0.4.x` / `0.5.7` / `0.7.x`）原地升级至 **`0.7.7`**（`0.7.x` 收官总发布版）  
+> 核心原则：**极薄启动器（`MIE_Launcher.exe`）+ 外置明文代码与前端静态产物 + 用户行情/私密账本/主题隔离保留**
 
 ---
 
-## 二、原地升级操作指南（从 `0.5.7` 升级）
+## 一、`0.6.8 → 0.7.7` 重大升级亮点
+
+1. **权威直连新闻与智能代理分流（`0.7.1` / `0.7.3` / `0.7.5`）**
+   - 接入 **财联社/新浪快讯、官方 RSS/Atom、国内直连免 Key AIHOT**（`src/news/providers/aihot_provider.py`，支持压缩协商与 `ETag` `304` 增量缓存）及 `Finnhub` / `AlphaVantage` / `Marketaux`；彻底禁用通用网页搜索引擎。
+   - 新增 `src/core/network_proxy.py` 自动区分国内直连白名单（零代理流量损耗）与海外行情/模型通道（自动适配 `MIE_PROXY_URL` / 系统代理）。
+2. **云端大模型统一网关、双模型硬切断容灾与 AI 研判联动（`0.7.2` / `0.7.4` / `0.7.5.5`）**
+   - 打通 `1D` 短期预测，实现五维新闻真实性/重要性/股价反馈（`T-1`/`T0`/`T+1`）联动研判、今日简报及主图 `P0`/`P1` 事件标记，结合本地缓存防重复扣费。
+   - 新增 `FailoverCloudLLMClient` 主/副双云端大模型超时自动硬切断（`asyncio.wait_for`）无缝切换，以及 `llm_invalid_api`（请配置正确 API）与 `llm_network_proxy_required`（需要开启代理）精准报错分诊；所有 API Key 写入 `data/config/` 本地文件且经 `SecretRedactingFilter` 全链路动态脱敏。
+3. **100% 本地私密个人仓位管理、集中度软预警与三维健康简报（`0.7.5` / `0.7.6` / `0.7.7`）**
+   - 新增独立「个人仓位」全页可视化看板，采用纯 `decimal.Decimal` 复式记账与按时间序重放（`BUY`/`SELL`/`DIVIDEND`/`CASH_IN`/`CASH_OUT`），支持跨币种实时折算、大白话仓位水位环、行业/区域分布条、单股/单行业超仓与止盈止损软预警，以及联动「持仓 × `0.6.x` 量化预测 × 近 24h 新闻」的 AI 健康简报（含合规免责声明）。
+   - 所有账户资金、流水与参考价 100% 仅保存在本机 SQLite，绝不记入系统日志或诊断导出包；左侧导航已调整为「数据分析与预测 → 实时新闻 → 个人仓位 → 运行日志」，左上角三键升级为 `16×16px` 纯几何绝对居中按钮。
+
+---
+
+## 二、原地升级操作指南（从 `0.6.8` 升级）
 
 ### 1. 直接覆盖升级的系统目录与文件
 1. 先退出正在运行的 `MIE_Launcher.exe`。
 2. 用新版压缩包内的以下目录覆盖旧版目录：
    - `src/`（后端全栈源码）
-   - `desktop/`（桌面窗体壳源码）
+   - `desktop/`（桌面窗体壳源码，含 `desktop/__main__.py`）
    - `web/dist/`（编译后前端静态资产）
    - `docs/`（含 `docs/CUSTOM_MODEL_PLUGIN_SDK_CN.md`）
    - `README.md`、`README_CN.md`、`UPGRADE.md`
-3. **升级 `runtime/` 与根目录 `MIE_Launcher.exe`**：由于 `0.6.x` 新增了 `tzdata`、`baostock`、`yfinance`、`xgboost` 核心生产依赖，请同步覆盖根目录 `MIE_Launcher.exe` 与 `runtime/python-embed/`。
+3. **同步升级 `runtime/` 与根目录 `MIE_Launcher.exe`**：确保包含完整 `0.7.7` 依赖栈（`tzdata`、`baostock`、`yfinance`、`xgboost`、`lightgbm`、`scikit-learn`、`scipy`、`polars`、`akshare`、`fastapi`、`uvicorn`、`httpx`、`pywebview`）。
 
-### 2. 务必保留的用户资产与自动迁移保障
+### 2. 务必保留的用户资产与 SQLite V7 → V10 无损迁移保障
 - **切勿删除 `data/` 目录**：
-  - `data/meta.db` 将在首次启动时由 SQLite 迁移引擎自动执行 **Schema V4 → V7 无损升级**（自动回填 `securities.region/exchange`、创建 V6 `model_registry` / `ml_training_tasks` 与 V7 `ml_arena_runs` 表），历史行情、自选股与任务记录零丢失。
-  - `data/parquet/` 存量日线数据 100% 兼容复用。
-- **保留个人配色 `config/custom_theme.css`**：可保留个人自定义 CSS 变量覆写文件不变；若升级 `.env`，请对照 `.env.example` 补充 `MIE_ACQ_EM_COOLDOWN_SECONDS=300.0`、`MIE_STORAGE_INTRADAY_*` 与 `MIE_ML_PLUGIN_TIMEOUT_SECONDS=30`。
-- **保留 `logs/`**：日常脱敏运行日志与启动自检记录。
+  - `data/meta.db` 将在首次启动时由 SQLite 迁移引擎自动执行 **Schema V7 → V10 无损升级**（依次创建 V8 `news_items`/`news_analyses`、V9 `portfolio_accounts`/`portfolio_trades`/`portfolio_positions`、V10 `portfolio_risk_settings`/`portfolio_price_alerts`），历史行情、自选股、模型注册表与评估记录 100% 零丢失。
+  - `data/config/` 内已保存的数据源 / 新闻源 / 云端大模型 API Key 配置自动保留复用。
+  - `data/parquet/` 存量日线与分时数据 100% 兼容复用。
+- **保留个人配色 `config/custom_theme.css` 与 `logs/`**：个人主题覆写与历史脱敏运行日志保持完好；`.env` 可按需对照 `.env.example` 补充新环境变量。
 
 ---
 

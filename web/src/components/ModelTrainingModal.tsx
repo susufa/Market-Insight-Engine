@@ -47,7 +47,7 @@ interface ModelTrainingModalProps {
   onArenaCompleted?: () => void;
 }
 
-const HORIZON_OPTIONS = [1, 5, 20] as const;
+export const HORIZON_OPTIONS = [1, 5, 10, 20] as const;
 
 const FALLBACK_BUILTIN_SPECS: BuiltinModelSpec[] = [
   { family: 'lightgbm', category: 'tree', native_available: true, fallback_family: null, serialization: 'lgbm_text_v1', statistical_baseline: false },
@@ -513,7 +513,7 @@ export const ModelTrainingModal: React.FC<ModelTrainingModalProps> = ({
 
             <div className="flex flex-col gap-1.5 md:col-span-3">
               <span className="eyebrow">{t('train.horizonsLabel')}</span>
-              <div className="grid grid-cols-3 gap-1.5">
+              <div className="grid grid-cols-4 gap-1.5">
                 {HORIZON_OPTIONS.map((h) => {
                   const active =
                     mode === 'arena' ? arenaHorizon === h : selectedHorizons.includes(h);

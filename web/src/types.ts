@@ -709,6 +709,7 @@ export type ThemeMode = 'dark' | 'light';
 
 export interface BackendErrorPayload {
   code: string;
+  error_code?: string;
   detail: string;
   meta?: Record<string, unknown>;
   request_id?: string;
@@ -1064,6 +1065,472 @@ export interface MlModelRecord {
   status: string;
   created_at: string;
   updated_at: string;
+}
+
+// Authoritative news API types (0.7.1 / 0.7.3)
+export type NewsCategory = 'finance' | 'ai' | 'geopolitics';
+export type NewsTopicTab = 'all' | NewsCategory | 'watchlist';
+export type NewsSourceTier =
+  | 'tier1_official'
+  | 'tier1_wire'
+  | 'tier2_financial'
+  | 'tier2_industry';
+
+export interface NewsProviderInfo {
+  provider_id: string;
+  display_name: string;
+  enabled: boolean;
+  requires_api_key: boolean;
+  has_api_key: boolean;
+  masked_key?: string | null;
+  key_source: string;
+  supported_categories: NewsCategory[];
+  source_tiers: NewsSourceTier[];
+  description: string;
+  enabled_subfeeds: string[];
+}
+
+export interface NewsArticleItem {
+  news_id: string;
+  url_hash: string;
+  title: string;
+  summary: string;
+  source_name: string;
+  source_tier: NewsSourceTier | string;
+  category: NewsCategory;
+  published_at: string;
+  related_symbols: string[];
+  raw_url: string;
+  provider_id: string;
+  language: string;
+  created_at: string;
+  has_analysis?: boolean;
+  importance_level?: NewsImportanceLevel | null;
+  sentiment_polarity?: NewsSentimentPolarity | null;
+  authenticity_score?: number | null;
+}
+
+export type NewsImportanceLevel = 'P0' | 'P1' | 'P2' | 'P3';
+export type NewsSentimentPolarity = 'bullish' | 'neutral' | 'bearish';
+export type NewsCredibilityGrade = 'high' | 'medium' | 'low';
+export type NewsReactionRegime =
+  | 'priced_in'
+  | 'capital_resonance'
+  | 'divergence_warning'
+  | 'pending_market';
+
+export interface PricePointSnapshot {
+  trade_date: string;
+  open?: number | null;
+  close: number;
+  pct_change?: number | null;
+  volume?: number | null;
+  volume_ratio?: number | null;
+}
+
+export interface SymbolPriceReactionSnapshot {
+  symbol: string;
+  region: string;
+  data_available: boolean;
+  event_trade_date: string;
+  after_hours: boolean;
+  t_minus_1?: PricePointSnapshot | null;
+  t_0?: PricePointSnapshot | null;
+  t_plus_1?: PricePointSnapshot | null;
+  latest_close?: number | null;
+  latest_trade_date?: string | null;
+  t_plus_1_is_latest_fallback?: boolean;
+  note: string;
+}
+
+export interface NewsAnalysisResult {
+  analysis_id: string;
+  news_id: string;
+  model_provider: string;
+  model_name: string;
+  credibility_score: number;
+  credibility_grade: NewsCredibilityGrade;
+  credibility_rationale: string;
+  importance_level: NewsImportanceLevel;
+  event_type: string;
+  sentiment: NewsSentimentPolarity;
+  core_logic: string;
+  risk_warnings: string[];
+  affected_symbols: string[];
+  affected_sectors: string[];
+  reaction_regime: NewsReactionRegime;
+  reaction_summary: string;
+  symbol_snapshots: SymbolPriceReactionSnapshot[];
+  cached: boolean;
+  tokens_used: number;
+  latency_ms: number;
+  used_fallback?: boolean;
+  failover_reason?: string | null;
+  primary_model_provider?: string | null;
+  primary_model_name?: string | null;
+  created_at: string;
+}
+
+export interface NewsAnalysisLookupResponse {
+  news_id: string;
+  has_analysis: boolean;
+  analysis?: NewsAnalysisResult | null;
+}
+
+export interface NewsBriefKeyEvent {
+  title: string;
+  importance_level: NewsImportanceLevel;
+  sentiment: NewsSentimentPolarity;
+  related_symbols: string[];
+  takeaway: string;
+}
+
+export interface NewsBriefMover {
+  symbol: string;
+  reason: string;
+}
+
+export interface NewsBriefResult {
+  brief_id: string;
+  target_date: string;
+  hours: number;
+  symbols: string[];
+  news_count: number;
+  latest_news_id: string;
+  model_provider: string;
+  model_name: string;
+  headline_summary: string;
+  overall_sentiment: NewsSentimentPolarity;
+  key_events: NewsBriefKeyEvent[];
+  movers_to_watch: NewsBriefMover[];
+  risk_warnings: string[];
+  cached: boolean;
+  tokens_used: number;
+  used_fallback?: boolean;
+  failover_reason?: string | null;
+  primary_model_provider?: string | null;
+  primary_model_name?: string | null;
+  created_at: string;
+}
+
+export interface MajorNewsEventItem {
+  news_id: string;
+  title: string;
+  source_name: string;
+  published_at: string;
+  trade_date: string;
+  importance_level: NewsImportanceLevel;
+  credibility_score: number;
+  sentiment: NewsSentimentPolarity;
+  reaction_regime: NewsReactionRegime;
+}
+
+export interface MajorNewsEventDay {
+  trade_date: string;
+  highest_importance: NewsImportanceLevel;
+  dominant_sentiment: NewsSentimentPolarity;
+  event_count: number;
+  events: MajorNewsEventItem[];
+}
+
+export interface MajorNewsEventsResponse {
+  symbol: string;
+  min_importance: NewsImportanceLevel;
+  days: MajorNewsEventDay[];
+  total_events: number;
+}
+
+export interface NewsStatusSummary {
+  total_count: number;
+  by_category: Record<string, number>;
+  by_provider: Record<string, number>;
+  analyses_count: number;
+  oldest_published_at?: string | null;
+  latest_published_at?: string | null;
+  enabled_providers_count: number;
+  ready_providers_count: number;
+  retention_days: number;
+}
+
+// Reserved 0.7.2 Cloud LLM Gateway API types (full news/LLM settings drawer planned in 0.7.3)
+export type LLMProviderPreset =
+  | 'deepseek'
+  | 'dashscope'
+  | 'openai'
+  | 'gemini_compat'
+  | 'zhipu'
+  | 'custom';
+
+export interface LLMGatewayConfigSummary {
+  provider_type: 'cloud' | 'local';
+  local_mode_supported: boolean;
+  local_mode_notice: string;
+  provider_preset: LLMProviderPreset;
+  base_url: string;
+  model_name: string;
+  timeout_seconds: number;
+  max_concurrency: number;
+  min_interval_seconds: number;
+  enabled: boolean;
+  has_api_key: boolean;
+  masked_key?: string | null;
+  key_source: 'local_store' | 'env' | 'none';
+  local_runtime?: 'ollama' | 'vllm';
+  local_endpoint?: string;
+  fallback_enabled?: boolean;
+  fallback_provider_preset?: LLMProviderPreset;
+  fallback_base_url?: string;
+  fallback_model_name?: string;
+  fallback_has_api_key?: boolean;
+  fallback_masked_key?: string | null;
+  fallback_key_source?: 'local_store' | 'env' | 'none';
+  primary_failover_timeout_seconds?: number;
+  updated_at?: string | null;
+  presets?: LLMPresetInfo[];
+}
+
+export interface LLMPresetInfo {
+  preset_id: LLMProviderPreset;
+  display_name: string;
+  default_base_url: string;
+  default_model_name: string;
+  recommended_models: string[];
+  notes: string;
+}
+
+export interface NewsConfigResponse {
+  providers: NewsProviderInfo[];
+  retention_days: number;
+  llm_gateway: LLMGatewayConfigSummary;
+  has_authoritative_news_ready: boolean;
+  has_keyed_news_ready: boolean;
+  has_cloud_llm_ready: boolean;
+  onboarding_required: boolean;
+}
+
+export interface NewsSourceTestResult {
+  ok: boolean;
+  provider_id: string;
+  latency_ms: number;
+  sample_count: number;
+  message: string;
+}
+
+export interface NewsProviderSyncSummary {
+  provider_id: string;
+  display_name: string;
+  status: 'ok' | 'skipped' | 'error';
+  fetched: number;
+  error?: string | null;
+}
+
+export interface NewsSyncResponse {
+  fetched: number;
+  inserted: number;
+  deduplicated: number;
+  pruned: number;
+  providers: NewsProviderSyncSummary[];
+  synced_at: string;
+}
+
+export interface NewsItemsResponse {
+  total: number;
+  limit: number;
+  offset: number;
+  items: NewsArticleItem[];
+}
+
+export interface LLMTestConnectionResult {
+  ok: boolean;
+  latency_ms: number;
+  model_name: string;
+  provider_preset: string;
+  provider_type: 'cloud' | 'local';
+  response_preview: string;
+  error?: string | null;
+  error_code?: string | null;
+}
+
+// Reserved local-only private portfolio ledger types (0.7.5)
+export type PortfolioCurrencyCode = 'CNY' | 'USD' | 'HKD' | 'TWD' | 'JPY' | 'KRW';
+export type PortfolioTradeType = 'BUY' | 'SELL' | 'DIVIDEND' | 'CASH_IN' | 'CASH_OUT';
+
+export interface PortfolioAccount {
+  account_id: string;
+  name: string;
+  base_currency: PortfolioCurrencyCode;
+  initial_cash: string;
+  available_cash: string;
+  notes: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PortfolioTrade {
+  trade_id: string;
+  account_id: string;
+  trade_type: PortfolioTradeType;
+  symbol: string;
+  currency: PortfolioCurrencyCode;
+  price: string;
+  quantity: string;
+  fee: string;
+  fx_rate_override?: string | null;
+  trade_date: string;
+  notes: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PortfolioPosition {
+  account_id?: string | null;
+  symbol: string;
+  name: string;
+  currency: PortfolioCurrencyCode;
+  region: string;
+  sector: string;
+  quantity: string;
+  avg_cost: string;
+  latest_price: string;
+  daily_change: string;
+  today_estimated_pnl_base: string;
+  market_value: string;
+  market_value_base: string;
+  unrealized_pnl: string;
+  unrealized_pnl_base: string;
+  unrealized_pnl_pct: string;
+  realized_pnl: string;
+  weight_pct: string;
+  take_profit_price?: string | null;
+  stop_loss_price?: string | null;
+  price_source: string;
+  updated_at: string;
+}
+
+export interface PortfolioAllocationSlice {
+  key: string;
+  value_base: string;
+  weight_pct: string;
+  count: number;
+}
+
+export interface PortfolioAccountMiniSummary {
+  account_id: string;
+  name: string;
+  base_currency: PortfolioCurrencyCode;
+  available_cash: string;
+  available_cash_base: string;
+  market_value_base: string;
+  total_assets_base: string;
+  position_ratio_pct: string;
+  positions_count: number;
+}
+
+export interface PortfolioRiskConfig {
+  max_single_weight_pct: string;
+  max_sector_weight_pct: string;
+  updated_at: string;
+}
+
+export interface PortfolioPriceAlert {
+  account_id: string;
+  symbol: string;
+  take_profit_price?: string | null;
+  stop_loss_price?: string | null;
+  notes: string;
+  updated_at: string;
+}
+
+export type PortfolioRiskAlertType =
+  | 'single_stock_concentration'
+  | 'sector_concentration'
+  | 'take_profit_reached'
+  | 'stop_loss_reached';
+
+export interface PortfolioRiskAlertItem {
+  alert_type: PortfolioRiskAlertType;
+  severity: 'warning' | 'info' | 'opportunity';
+  symbol?: string | null;
+  account_id?: string | null;
+  sector?: string | null;
+  actual_value: string;
+  threshold_value: string;
+  message: string;
+}
+
+export interface PortfolioHoldingBriefCard {
+  symbol: string;
+  name: string;
+  weight_pct: string;
+  unrealized_pnl_pct: string;
+  forecast_direction: 'bullish' | 'bearish' | 'neutral' | 'no_forecast_data';
+  forecast_summary: string;
+  news_count_24h: number;
+  top_news_title?: string | null;
+  news_sentiment?: string | null;
+  news_importance?: string | null;
+  reaction_regime?: string | null;
+  takeaway: string;
+  risk_flags: string[];
+}
+
+export interface PortfolioHealthBriefResponse {
+  brief_id: string;
+  scope: 'account' | 'consolidated';
+  account_id?: string | null;
+  base_currency: PortfolioCurrencyCode;
+  position_ratio_pct: string;
+  positions_count: number;
+  headline: string;
+  health_level: 'healthy' | 'caution' | 'high_risk';
+  position_diagnosis: string;
+  holding_cards: PortfolioHoldingBriefCard[];
+  risk_highlights: string[];
+  model_provider: string;
+  model_name: string;
+  used_fallback: boolean;
+  failover_reason?: string | null;
+  primary_model_provider?: string | null;
+  primary_model_name?: string | null;
+  cached: boolean;
+  tokens_used: number;
+  generated_at: string;
+  compliance_disclaimer: string;
+}
+
+export interface PortfolioSummary {
+  scope: 'account' | 'consolidated';
+  account_id?: string | null;
+  base_currency: PortfolioCurrencyCode;
+  accounts_count: number;
+  positions_count: number;
+  trades_count: number;
+  total_assets: string;
+  total_market_value: string;
+  available_cash: string;
+  position_ratio_pct: string;
+  today_estimated_pnl: string;
+  today_estimated_pnl_pct: string;
+  total_unrealized_pnl: string;
+  total_unrealized_pnl_pct: string;
+  total_realized_pnl: string;
+  total_dividend_income: string;
+  max_single_position?: {
+    symbol: string;
+    market_value_base: string;
+    weight_pct: string;
+  } | null;
+  positions: PortfolioPosition[];
+  market_allocation: PortfolioAllocationSlice[];
+  currency_allocation: PortfolioAllocationSlice[];
+  sector_allocation: PortfolioAllocationSlice[];
+  accounts: PortfolioAccountMiniSummary[];
+  risk_config: PortfolioRiskConfig;
+  price_alerts: PortfolioPriceAlert[];
+  risk_alerts: PortfolioRiskAlertItem[];
+  fx_as_of: string;
+  fx_source: string;
+  fx_rates_per_usd: Record<string, string>;
 }
 
 declare global {

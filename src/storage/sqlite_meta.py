@@ -44,7 +44,7 @@ from core.entities import (
 )
 from core.exceptions import StorageError
 from core.market_profile import get_market_profile, infer_exchange_code, infer_listing_region
-from core.security import validate_symbol
+from core.security import escape_sql_like, validate_symbol
 from storage.parquet_manager import (
     ParquetStorageManager,
     calculate_file_checksums,
@@ -59,7 +59,7 @@ from storage.read_cache import (
 
 logger = logging.getLogger(__name__)
 
-LATEST_SCHEMA_VERSION: int = 7
+LATEST_SCHEMA_VERSION: int = 10
 
 
 async def _migrate_v1(conn: aiosqlite.Connection) -> None:
@@ -513,6 +513,175 @@ async def _migrate_v7(conn: aiosqlite.Connection) -> None:
         )
 
 
+async def _migrate_v8(conn: aiosqlite.Connection) -> None:
+    """Version 8 extension: add `news_items` knowledge store and `news_analyses` table."""
+    async with conn.cursor() as cur:
+        await cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS news_items (
+                news_id TEXT PRIMARY KEY,
+                url_hash TEXT UNIQUE NOT NULL,
+                title TEXT NOT NULL,
+                summary TEXT NOT NULL DEFAULT '',
+                source_name TEXT NOT NULL,
+                source_tier TEXT NOT NULL,
+                category TEXT NOT NULL,
+                published_at TEXT NOT NULL,
+                related_symbols_json TEXT NOT NULL DEFAULT '[]',
+                raw_url TEXT NOT NULL,
+                provider_id TEXT NOT NULL,
+                language TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
+            """
+        )
+        await cur.execute(
+            "CREATE INDEX IF NOT EXISTS idx_news_items_published "
+            "ON news_items(published_at DESC);"
+        )
+        await cur.execute(
+            "CREATE INDEX IF NOT EXISTS idx_news_items_category_published "
+            "ON news_items(category, published_at DESC);"
+        )
+        await cur.execute(
+            "CREATE INDEX IF NOT EXISTS idx_news_items_provider_published "
+            "ON news_items(provider_id, published_at DESC);"
+        )
+        await cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS news_analyses (
+                analysis_id TEXT PRIMARY KEY,
+                news_id TEXT NOT NULL,
+                model_provider TEXT NOT NULL DEFAULT '',
+                model_name TEXT NOT NULL DEFAULT '',
+                authenticity_score REAL,
+                importance_level TEXT,
+                sentiment_polarity TEXT,
+                price_reaction_json TEXT NOT NULL DEFAULT '{}',
+                summary_json TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL,
+                FOREIGN KEY(news_id) REFERENCES news_items(news_id) ON DELETE CASCADE
+            );
+            """
+        )
+        await cur.execute(
+            "CREATE INDEX IF NOT EXISTS idx_news_analyses_news_id "
+            "ON news_analyses(news_id);"
+        )
+
+
+async def _migrate_v9(conn: aiosqlite.Connection) -> None:
+    """
+    Version 9 extension: add private local portfolio ledger tables
+    (`portfolio_accounts`, `portfolio_trades`, `portfolio_positions`).
+    All monetary values/prices/quantities persist as exact decimal TEXT strings.
+    """
+    async with conn.cursor() as cur:
+        await cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS portfolio_accounts (
+                account_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                base_currency TEXT NOT NULL DEFAULT 'CNY',
+                initial_cash TEXT NOT NULL DEFAULT '0',
+                available_cash TEXT NOT NULL DEFAULT '0',
+                notes TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            """
+        )
+        await cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS portfolio_trades (
+                trade_id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL,
+                trade_type TEXT NOT NULL,
+                symbol TEXT NOT NULL DEFAULT '',
+                currency TEXT NOT NULL DEFAULT 'CNY',
+                price TEXT NOT NULL DEFAULT '0',
+                quantity TEXT NOT NULL DEFAULT '0',
+                fee TEXT NOT NULL DEFAULT '0',
+                fx_rate_override TEXT,
+                trade_date TEXT NOT NULL,
+                notes TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY(account_id) REFERENCES portfolio_accounts(account_id) ON DELETE CASCADE
+            );
+            """
+        )
+        await cur.execute(
+            "CREATE INDEX IF NOT EXISTS idx_portfolio_trades_account_date "
+            "ON portfolio_trades(account_id, trade_date ASC, created_at ASC);"
+        )
+        await cur.execute(
+            "CREATE INDEX IF NOT EXISTS idx_portfolio_trades_symbol "
+            "ON portfolio_trades(symbol);"
+        )
+        await cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS portfolio_positions (
+                account_id TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                currency TEXT NOT NULL,
+                region TEXT NOT NULL DEFAULT 'CN',
+                quantity TEXT NOT NULL,
+                avg_cost TEXT NOT NULL,
+                latest_price TEXT NOT NULL,
+                market_value TEXT NOT NULL,
+                market_value_base TEXT NOT NULL,
+                unrealized_pnl TEXT NOT NULL,
+                unrealized_pnl_base TEXT NOT NULL,
+                unrealized_pnl_pct TEXT NOT NULL,
+                realized_pnl TEXT NOT NULL DEFAULT '0',
+                weight_pct TEXT NOT NULL,
+                price_source TEXT NOT NULL DEFAULT 'market',
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY(account_id, symbol),
+                FOREIGN KEY(account_id) REFERENCES portfolio_accounts(account_id) ON DELETE CASCADE
+            );
+            """
+        )
+
+
+async def _migrate_v10(conn: aiosqlite.Connection) -> None:
+    """
+    Version 10 extension: add private local portfolio risk concentration thresholds
+    (`portfolio_risk_settings`) and per-symbol soft take-profit / stop-loss price
+    alerts (`portfolio_price_alerts`).
+    """
+    async with conn.cursor() as cur:
+        await cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS portfolio_risk_settings (
+                setting_id TEXT PRIMARY KEY DEFAULT 'default',
+                max_single_weight_pct TEXT NOT NULL DEFAULT '30.00',
+                max_sector_weight_pct TEXT NOT NULL DEFAULT '50.00',
+                updated_at TEXT NOT NULL
+            );
+            """
+        )
+        await cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS portfolio_price_alerts (
+                account_id TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                take_profit_price TEXT,
+                stop_loss_price TEXT,
+                notes TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY(account_id, symbol),
+                FOREIGN KEY(account_id) REFERENCES portfolio_accounts(account_id) ON DELETE CASCADE
+            );
+            """
+        )
+        await cur.execute(
+            "CREATE INDEX IF NOT EXISTS idx_portfolio_price_alerts_symbol "
+            "ON portfolio_price_alerts(symbol);"
+        )
+
+
 MIGRATIONS: tuple[tuple[int, Callable[[aiosqlite.Connection], Awaitable[None]]], ...] = (
     (1, _migrate_v1),
     (2, _migrate_v2),
@@ -521,6 +690,9 @@ MIGRATIONS: tuple[tuple[int, Callable[[aiosqlite.Connection], Awaitable[None]]],
     (5, _migrate_v5),
     (6, _migrate_v6),
     (7, _migrate_v7),
+    (8, _migrate_v8),
+    (9, _migrate_v9),
+    (10, _migrate_v10),
 )
 
 
@@ -3097,3 +3269,1167 @@ class SQLiteMetadataManager:
             return None
         parsed: dict[str, Any] = json.loads(str(row[0]))
         return parsed
+
+    # ------------------------------------------------------------------ #
+    # 0.7.1 News Knowledge Base, Deduplication & Retention (Schema V8)
+    # ------------------------------------------------------------------ #
+
+    @staticmethod
+    def _format_utc_iso(value: datetime | str) -> str:
+        if isinstance(value, datetime):
+            dt = value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+            return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+        text = str(value or "").strip()
+        if text.endswith("Z"):
+            text = f"{text[:-1]}+00:00"
+        dt = datetime.fromisoformat(text)
+        dt = dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+        return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    @staticmethod
+    def _merge_symbol_lists(*groups: list[str]) -> list[str]:
+        seen: set[str] = set()
+        merged: list[str] = []
+        for group in groups:
+            for item in group:
+                sym = str(item or "").strip().upper()
+                if sym and sym not in seen:
+                    seen.add(sym)
+                    merged.append(sym)
+        return merged
+
+    async def upsert_news_items(self, articles: list[Any]) -> tuple[int, int]:
+        """
+        Batch upsert standardized news articles into `news_items` within a single
+        ACID transaction, deduplicating by `url_hash` and merging `related_symbols`.
+
+        Returns `(inserted_count, deduplicated_count)`.
+        """
+        if not articles:
+            return 0, 0
+
+        deduped_in_batch: dict[str, dict[str, Any]] = {}
+        internal_dups = 0
+        now_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        for art in articles:
+            if isinstance(art, dict):
+                url_hash = str(art["url_hash"]).strip().lower()
+                news_id = str(art["news_id"]).strip()
+                title = str(art["title"]).strip()
+                summary = str(art.get("summary") or "").strip()
+                source_name = str(art["source_name"]).strip()
+                source_tier = str(art["source_tier"]).strip()
+                category = str(art["category"]).strip()
+                pub_iso = self._format_utc_iso(art["published_at"])
+                syms = self._merge_symbol_lists(list(art.get("related_symbols") or []))
+                raw_url = str(art["raw_url"]).strip()
+                provider_id = str(art["provider_id"]).strip().lower()
+                language = str(art.get("language") or "").strip().lower()
+            else:
+                url_hash = str(art.url_hash).strip().lower()
+                news_id = str(art.news_id).strip()
+                title = str(art.title).strip()
+                summary = str(art.summary or "").strip()
+                source_name = str(art.source_name).strip()
+                source_tier = str(art.source_tier).strip()
+                category = str(art.category).strip()
+                pub_iso = self._format_utc_iso(art.published_at)
+                syms = self._merge_symbol_lists(list(art.related_symbols or []))
+                raw_url = str(art.raw_url).strip()
+                provider_id = str(art.provider_id).strip().lower()
+                language = str(art.language or "").strip().lower()
+
+            if url_hash in deduped_in_batch:
+                internal_dups += 1
+                existing = deduped_in_batch[url_hash]
+                existing["related_symbols"] = self._merge_symbol_lists(
+                    existing["related_symbols"], syms
+                )
+                if not existing["summary"] and summary:
+                    existing["summary"] = summary
+                continue
+
+            deduped_in_batch[url_hash] = {
+                "news_id": news_id,
+                "url_hash": url_hash,
+                "title": title,
+                "summary": summary,
+                "source_name": source_name,
+                "source_tier": source_tier,
+                "category": category,
+                "published_at": pub_iso,
+                "related_symbols": syms,
+                "raw_url": raw_url,
+                "provider_id": provider_id,
+                "language": language,
+                "created_at": now_iso,
+            }
+
+        hashes = list(deduped_in_batch.keys())
+        sql_upsert = """
+        INSERT INTO news_items (
+            news_id, url_hash, title, summary, source_name, source_tier,
+            category, published_at, related_symbols_json, raw_url,
+            provider_id, language, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(url_hash) DO UPDATE SET
+            related_symbols_json = excluded.related_symbols_json,
+            summary = CASE
+                WHEN TRIM(news_items.summary) = '' THEN excluded.summary
+                ELSE news_items.summary
+            END;
+        """
+
+        existing_map: dict[str, list[str]] = {}
+        async with self._get_write_lock():
+            for idx in range(0, len(hashes), 200):
+                chunk = hashes[idx : idx + 200]
+                placeholders = ",".join("?" for _ in chunk)
+                async with self.conn.execute(
+                    f"SELECT url_hash, related_symbols_json FROM news_items "
+                    f"WHERE url_hash IN ({placeholders});",
+                    tuple(chunk),
+                ) as cur:
+                    for row in await cur.fetchall():
+                        prev_syms: list[str] = []
+                        with contextlib.suppress(Exception):
+                            prev_syms = [str(s) for s in json.loads(str(row[1] or "[]"))]
+                        existing_map[str(row[0])] = prev_syms
+
+            params: list[tuple[Any, ...]] = []
+            for h, rec in deduped_in_batch.items():
+                prev = existing_map.get(h, [])
+                merged_syms = self._merge_symbol_lists(prev, rec["related_symbols"])
+                params.append(
+                    (
+                        rec["news_id"],
+                        rec["url_hash"],
+                        rec["title"],
+                        rec["summary"],
+                        rec["source_name"],
+                        rec["source_tier"],
+                        rec["category"],
+                        rec["published_at"],
+                        json.dumps(merged_syms, ensure_ascii=False),
+                        rec["raw_url"],
+                        rec["provider_id"],
+                        rec["language"],
+                        rec["created_at"],
+                    )
+                )
+
+            await self.conn.executemany(sql_upsert, params)
+            await self._maybe_commit()
+
+        db_dups = len(existing_map)
+        inserted = max(0, len(hashes) - db_dups)
+        deduplicated = internal_dups + db_dups
+        return inserted, deduplicated
+
+    async def query_news_items(
+        self,
+        *,
+        symbol: str | None = None,
+        symbols: list[str] | None = None,
+        category: str | None = None,
+        since: str | None = None,
+        until: str | None = None,
+        q: str | None = None,
+        source_tier: str | None = None,
+        provider_id: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Query locally stored `news_items` with pagination and symbol/topic filters."""
+        clauses: list[str] = []
+        params: list[Any] = []
+
+        if symbols is not None:
+            cleaned_syms = [
+                validate_symbol(s.strip().upper())
+                for s in symbols
+                if isinstance(s, str) and s.strip()
+            ]
+            if not cleaned_syms:
+                return [], 0
+            or_parts: list[str] = []
+            for cs in dict.fromkeys(cleaned_syms):
+                or_parts.append("news_items.related_symbols_json LIKE ? ESCAPE '\\'")
+                params.append(f'%"{escape_sql_like(cs)}"%')
+            clauses.append(f"({' OR '.join(or_parts)})")
+
+        if symbol and symbol.strip():
+            clean_sym = validate_symbol(symbol.strip().upper())
+            clauses.append("news_items.related_symbols_json LIKE ? ESCAPE '\\'")
+            params.append(f'%"{escape_sql_like(clean_sym)}"%')
+        if category and category.strip():
+            clauses.append("news_items.category = ?")
+            params.append(category.strip().lower())
+        if source_tier and source_tier.strip():
+            clauses.append("news_items.source_tier = ?")
+            params.append(source_tier.strip().lower())
+        if provider_id and provider_id.strip():
+            clauses.append("news_items.provider_id = ?")
+            params.append(provider_id.strip().lower())
+        if since and since.strip():
+            clauses.append("news_items.published_at >= ?")
+            params.append(self._format_utc_iso(since.strip()))
+        if until and until.strip():
+            clauses.append("news_items.published_at <= ?")
+            params.append(self._format_utc_iso(until.strip()))
+        if q and q.strip():
+            escaped_q = f"%{escape_sql_like(q.strip())}%"
+            clauses.append(
+                "(news_items.title LIKE ? ESCAPE '\\' OR news_items.summary LIKE ? ESCAPE '\\')"
+            )
+            params.extend((escaped_q, escaped_q))
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        safe_limit = max(1, min(200, int(limit)))
+        safe_offset = max(0, int(offset))
+
+        async with self.conn.execute(
+            f"SELECT COUNT(*) FROM news_items {where_sql};",
+            tuple(params),
+        ) as cur:
+            row = await cur.fetchone()
+        total = int(row[0]) if row else 0
+
+        sql_rows = f"""
+        SELECT news_items.news_id, news_items.url_hash, news_items.title, news_items.summary,
+               news_items.source_name, news_items.source_tier, news_items.category,
+               news_items.published_at, news_items.related_symbols_json, news_items.raw_url,
+               news_items.provider_id, news_items.language, news_items.created_at,
+               latest_ana.analysis_id, latest_ana.authenticity_score,
+               latest_ana.importance_level, latest_ana.sentiment_polarity
+        FROM news_items
+        LEFT JOIN (
+            SELECT news_id, analysis_id, authenticity_score, importance_level, sentiment_polarity,
+                   ROW_NUMBER() OVER (
+                       PARTITION BY news_id
+                       ORDER BY created_at DESC, analysis_id DESC
+                   ) AS rn
+            FROM news_analyses
+        ) latest_ana
+          ON latest_ana.news_id = news_items.news_id AND latest_ana.rn = 1
+        {where_sql}
+        ORDER BY news_items.published_at DESC, news_items.created_at DESC, news_items.news_id DESC
+        LIMIT ? OFFSET ?;
+        """
+        async with self.conn.execute(
+            sql_rows,
+            (*params, safe_limit, safe_offset),
+        ) as cur:
+            rows = await cur.fetchall()
+
+        items: list[dict[str, Any]] = []
+        for r in rows:
+            syms: list[str] = []
+            with contextlib.suppress(Exception):
+                syms = [str(s) for s in json.loads(str(r[8] or "[]"))]
+            has_analysis = r[13] is not None
+            items.append(
+                {
+                    "news_id": str(r[0]),
+                    "url_hash": str(r[1]),
+                    "title": str(r[2]),
+                    "summary": str(r[3] or ""),
+                    "source_name": str(r[4]),
+                    "source_tier": str(r[5]),
+                    "category": str(r[6]),
+                    "published_at": str(r[7]),
+                    "related_symbols": syms,
+                    "raw_url": str(r[9]),
+                    "provider_id": str(r[10]),
+                    "language": str(r[11] or ""),
+                    "created_at": str(r[12]),
+                    "has_analysis": has_analysis,
+                    "importance_level": str(r[15]) if r[15] is not None else None,
+                    "sentiment_polarity": str(r[16]) if r[16] is not None else None,
+                    "authenticity_score": float(r[14]) if r[14] is not None else None,
+                }
+            )
+        return items, total
+
+    async def prune_expired_news(self, retention_days: int = 90) -> int:
+        """
+        Delete news items older than `retention_days` days cleanly.
+        Associated `news_analyses` rows cascade-delete via SQLite foreign keys.
+        """
+        days = max(1, int(retention_days))
+        cutoff_iso = (datetime.now(UTC) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        async with self._get_write_lock():
+            async with self.conn.execute(
+                "DELETE FROM news_items WHERE published_at < ?;",
+                (cutoff_iso,),
+            ) as cur:
+                deleted = int(cur.rowcount or 0)
+            await self._maybe_commit()
+        return deleted
+
+    async def get_news_stats(self) -> dict[str, Any]:
+        """Return aggregate counts and freshness boundaries for `news_items`."""
+        async with self.conn.execute(
+            "SELECT COUNT(*), MIN(published_at), MAX(published_at) FROM news_items;"
+        ) as cur:
+            agg = await cur.fetchone()
+        total = int(agg[0]) if agg else 0
+        oldest = str(agg[1]) if agg and agg[1] else None
+        latest = str(agg[2]) if agg and agg[2] else None
+
+        by_category: dict[str, int] = {"finance": 0, "ai": 0, "geopolitics": 0}
+        async with self.conn.execute(
+            "SELECT category, COUNT(*) FROM news_items GROUP BY category;"
+        ) as cur:
+            for row in await cur.fetchall():
+                by_category[str(row[0])] = int(row[1])
+
+        by_provider: dict[str, int] = {}
+        async with self.conn.execute(
+            "SELECT provider_id, COUNT(*) FROM news_items GROUP BY provider_id;"
+        ) as cur:
+            for row in await cur.fetchall():
+                by_provider[str(row[0])] = int(row[1])
+
+        async with self.conn.execute("SELECT COUNT(*) FROM news_analyses;") as cur:
+            an_row = await cur.fetchone()
+        analyses_count = int(an_row[0]) if an_row else 0
+
+        return {
+            "total_count": total,
+            "by_category": by_category,
+            "by_provider": by_provider,
+            "analyses_count": analyses_count,
+            "oldest_published_at": oldest,
+            "latest_published_at": latest,
+        }
+
+    async def upsert_news_analysis(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Insert or update a `news_analyses` record (0.7.4 reserved schema)."""
+        analysis_id = str(payload["analysis_id"]).strip()
+        news_id = str(payload["news_id"]).strip()
+        now_iso = str(payload.get("created_at") or datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"))
+        sql = """
+        INSERT INTO news_analyses (
+            analysis_id, news_id, model_provider, model_name,
+            authenticity_score, importance_level, sentiment_polarity,
+            price_reaction_json, summary_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(analysis_id) DO UPDATE SET
+            model_provider = excluded.model_provider,
+            model_name = excluded.model_name,
+            authenticity_score = excluded.authenticity_score,
+            importance_level = excluded.importance_level,
+            sentiment_polarity = excluded.sentiment_polarity,
+            price_reaction_json = excluded.price_reaction_json,
+            summary_json = excluded.summary_json,
+            created_at = excluded.created_at;
+        """
+        async with self._get_write_lock():
+            await self.conn.execute(
+                sql,
+                (
+                    analysis_id,
+                    news_id,
+                    str(payload.get("model_provider") or ""),
+                    str(payload.get("model_name") or ""),
+                    payload.get("authenticity_score"),
+                    payload.get("importance_level"),
+                    payload.get("sentiment_polarity"),
+                    json.dumps(payload.get("price_reaction") or {}, ensure_ascii=False),
+                    json.dumps(payload.get("summary") or {}, ensure_ascii=False),
+                    now_iso,
+                ),
+            )
+            await self._maybe_commit()
+        return {**payload, "analysis_id": analysis_id, "news_id": news_id, "created_at": now_iso}
+
+    async def get_news_analyses_for_item(self, news_id: str) -> list[dict[str, Any]]:
+        """List stored LLM analyses associated with a specific `news_id`."""
+        async with self.conn.execute(
+            """
+            SELECT analysis_id, news_id, model_provider, model_name,
+                   authenticity_score, importance_level, sentiment_polarity,
+                   price_reaction_json, summary_json, created_at
+            FROM news_analyses
+            WHERE news_id = ?
+            ORDER BY created_at DESC, analysis_id DESC;
+            """,
+            (str(news_id or "").strip(),),
+        ) as cur:
+            rows = await cur.fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            reaction: dict[str, Any] = {}
+            summary_obj: dict[str, Any] = {}
+            with contextlib.suppress(Exception):
+                reaction = json.loads(str(r[7] or "{}"))
+            with contextlib.suppress(Exception):
+                summary_obj = json.loads(str(r[8] or "{}"))
+            out.append(
+                {
+                    "analysis_id": str(r[0]),
+                    "news_id": str(r[1]),
+                    "model_provider": str(r[2] or ""),
+                    "model_name": str(r[3] or ""),
+                    "authenticity_score": r[4],
+                    "importance_level": r[5],
+                    "sentiment_polarity": r[6],
+                    "price_reaction": reaction,
+                    "summary": summary_obj,
+                    "created_at": str(r[9]),
+                }
+            )
+        return out
+
+    async def get_news_item_by_id(self, news_id: str) -> dict[str, Any] | None:
+        """Fetch a single `news_items` record with optional cached analysis summary."""
+        clean_id = str(news_id or "").strip()
+        if not clean_id:
+            return None
+        sql = """
+        SELECT news_items.news_id, news_items.url_hash, news_items.title, news_items.summary,
+               news_items.source_name, news_items.source_tier, news_items.category,
+               news_items.published_at, news_items.related_symbols_json, news_items.raw_url,
+               news_items.provider_id, news_items.language, news_items.created_at,
+               latest_ana.analysis_id, latest_ana.authenticity_score,
+               latest_ana.importance_level, latest_ana.sentiment_polarity
+        FROM news_items
+        LEFT JOIN (
+            SELECT news_id, analysis_id, authenticity_score, importance_level, sentiment_polarity,
+                   ROW_NUMBER() OVER (
+                       PARTITION BY news_id
+                       ORDER BY created_at DESC, analysis_id DESC
+                   ) AS rn
+            FROM news_analyses
+        ) latest_ana
+          ON latest_ana.news_id = news_items.news_id AND latest_ana.rn = 1
+        WHERE news_items.news_id = ?
+        LIMIT 1;
+        """
+        async with self.conn.execute(sql, (clean_id,)) as cur:
+            r = await cur.fetchone()
+        if r is None:
+            return None
+        syms: list[str] = []
+        with contextlib.suppress(Exception):
+            syms = [str(s) for s in json.loads(str(r[8] or "[]"))]
+        return {
+            "news_id": str(r[0]),
+            "url_hash": str(r[1]),
+            "title": str(r[2]),
+            "summary": str(r[3] or ""),
+            "source_name": str(r[4]),
+            "source_tier": str(r[5]),
+            "category": str(r[6]),
+            "published_at": str(r[7]),
+            "related_symbols": syms,
+            "raw_url": str(r[9]),
+            "provider_id": str(r[10]),
+            "language": str(r[11] or ""),
+            "created_at": str(r[12]),
+            "has_analysis": r[13] is not None,
+            "importance_level": str(r[15]) if r[15] is not None else None,
+            "sentiment_polarity": str(r[16]) if r[16] is not None else None,
+            "authenticity_score": float(r[14]) if r[14] is not None else None,
+        }
+
+    async def get_news_analysis(self, news_id: str) -> dict[str, Any] | None:
+        """Read-only fetch for the latest persisted analysis record matching `news_id`."""
+        rows = await self.get_news_analyses_for_item(news_id)
+        return rows[0] if rows else None
+
+    async def list_major_news_events(
+        self,
+        *,
+        symbol: str,
+        start_date: str | None = None,
+        end_date: str | None = None,
+        min_importance: str = "P1",
+    ) -> list[dict[str, Any]]:
+        """
+        Return analyzed news records linked to `symbol` via `related_symbols` or LLM
+        `affected_symbols`, filtered by `min_importance`, mapped to exchange trade date.
+        """
+        from core.market_profile import infer_listing_region, to_exchange_trade_date
+
+        clean_sym = validate_symbol(symbol.strip().upper())
+        rank_map = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
+        max_rank = rank_map.get(str(min_importance or "P1").strip().upper(), 1)
+        like_pat = f'%"{escape_sql_like(clean_sym)}"%'
+        sql = """
+        SELECT news_items.news_id, news_items.title, news_items.source_name,
+               news_items.published_at, news_items.related_symbols_json,
+               latest_ana.analysis_id, latest_ana.authenticity_score,
+               latest_ana.importance_level, latest_ana.sentiment_polarity,
+               latest_ana.price_reaction_json, latest_ana.summary_json, latest_ana.created_at
+        FROM news_items
+        INNER JOIN (
+            SELECT news_id, analysis_id, authenticity_score, importance_level,
+                   sentiment_polarity, price_reaction_json, summary_json, created_at,
+                   ROW_NUMBER() OVER (
+                       PARTITION BY news_id
+                       ORDER BY created_at DESC, analysis_id DESC
+                   ) AS rn
+            FROM news_analyses
+        ) latest_ana
+          ON latest_ana.news_id = news_items.news_id AND latest_ana.rn = 1
+        WHERE (
+            news_items.related_symbols_json LIKE ? ESCAPE '\\'
+            OR latest_ana.summary_json LIKE ? ESCAPE '\\'
+        )
+        ORDER BY news_items.published_at DESC, news_items.news_id DESC;
+        """
+        async with self.conn.execute(sql, (like_pat, like_pat)) as cur:
+            rows = await cur.fetchall()
+
+        region = infer_listing_region(clean_sym)
+        matched: list[dict[str, Any]] = []
+        for r in rows:
+            imp = str(r[7] or "").strip().upper()
+            if rank_map.get(imp, 99) > max_rank:
+                continue
+            rel_syms: list[str] = []
+            with contextlib.suppress(Exception):
+                rel_syms = [str(s).strip().upper() for s in json.loads(str(r[4] or "[]"))]
+            summary_obj: dict[str, Any] = {}
+            with contextlib.suppress(Exception):
+                summary_obj = json.loads(str(r[10] or "{}"))
+            aff_syms = [
+                str(s).strip().upper()
+                for s in (summary_obj.get("affected_symbols") or [])
+                if isinstance(s, str)
+            ]
+            if clean_sym not in rel_syms and clean_sym not in aff_syms:
+                continue
+
+            published_at = str(r[3])
+            try:
+                trade_date = to_exchange_trade_date(published_at, region)
+            except Exception:
+                trade_date = published_at[:10]
+
+            if start_date and trade_date < start_date.strip()[:10]:
+                continue
+            if end_date and trade_date > end_date.strip()[:10]:
+                continue
+
+            reaction: dict[str, Any] = {}
+            with contextlib.suppress(Exception):
+                reaction = json.loads(str(r[9] or "{}"))
+
+            matched.append(
+                {
+                    "news_id": str(r[0]),
+                    "title": str(r[1]),
+                    "source_name": str(r[2]),
+                    "published_at": published_at,
+                    "trade_date": trade_date,
+                    "importance_level": imp,
+                    "credibility_score": float(r[6]) if r[6] is not None else 0.0,
+                    "sentiment": str(r[8] or "neutral"),
+                    "reaction_regime": str(reaction.get("reaction_regime") or "pending_market"),
+                }
+            )
+        return matched
+
+    async def load_symbol_alias_map(self, limit: int = 8000) -> dict[str, str]:
+        """Build extra `name -> symbol` dictionary from SQLite `securities` table."""
+        safe_limit = max(100, min(15000, int(limit)))
+        aliases: dict[str, str] = {}
+        async with self.conn.execute(
+            "SELECT symbol, name, en_name FROM securities LIMIT ?;",
+            (safe_limit,),
+        ) as cur:
+            rows = await cur.fetchall()
+        for sym_raw, name_raw, en_raw in rows:
+            sym = str(sym_raw or "").strip().upper()
+            if not sym:
+                continue
+            name = str(name_raw or "").strip()
+            if name and not name.isascii() and len(name) >= 2:
+                aliases.setdefault(name, sym)
+            en_name = str(en_raw or "").strip()
+            if en_name and len(en_name) >= 5:
+                first_tok = en_name.split()[0]
+                if len(first_tok) >= 5 and first_tok.isalpha():
+                    aliases.setdefault(first_tok.upper(), sym)
+        return aliases
+
+    # ------------------------------------------------------------------ #
+    # Portfolio Accounts, Trades & Position Snapshots (Schema V9, 0.7.5)
+    # ------------------------------------------------------------------ #
+
+    async def create_portfolio_account(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Insert a private local portfolio account into `portfolio_accounts`."""
+        now_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        created_at = str(payload.get("created_at") or now_iso)
+        updated_at = str(payload.get("updated_at") or created_at)
+        sql = """
+        INSERT INTO portfolio_accounts (
+            account_id, name, base_currency, initial_cash, available_cash,
+            notes, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+        """
+        async with self._get_write_lock():
+            await self.conn.execute(
+                sql,
+                (
+                    str(payload["account_id"]),
+                    str(payload["name"]),
+                    str(payload.get("base_currency") or "CNY"),
+                    str(payload.get("initial_cash") or "0"),
+                    str(payload.get("available_cash") or payload.get("initial_cash") or "0"),
+                    str(payload.get("notes") or ""),
+                    created_at,
+                    updated_at,
+                ),
+            )
+            await self._maybe_commit()
+        return {
+            "account_id": str(payload["account_id"]),
+            "name": str(payload["name"]),
+            "base_currency": str(payload.get("base_currency") or "CNY"),
+            "initial_cash": str(payload.get("initial_cash") or "0"),
+            "available_cash": str(
+                payload.get("available_cash") or payload.get("initial_cash") or "0"
+            ),
+            "notes": str(payload.get("notes") or ""),
+            "created_at": created_at,
+            "updated_at": updated_at,
+        }
+
+    async def get_portfolio_account(self, account_id: str) -> dict[str, Any] | None:
+        """Fetch a single `portfolio_accounts` record by ID."""
+        sql = """
+        SELECT account_id, name, base_currency, initial_cash, available_cash,
+               notes, created_at, updated_at
+        FROM portfolio_accounts
+        WHERE account_id = ?
+        LIMIT 1;
+        """
+        async with self.conn.execute(sql, (str(account_id or "").strip(),)) as cur:
+            r = await cur.fetchone()
+        if r is None:
+            return None
+        return {
+            "account_id": str(r[0]),
+            "name": str(r[1]),
+            "base_currency": str(r[2]),
+            "initial_cash": str(r[3]),
+            "available_cash": str(r[4]),
+            "notes": str(r[5] or ""),
+            "created_at": str(r[6]),
+            "updated_at": str(r[7]),
+        }
+
+    async def list_portfolio_accounts(self) -> list[dict[str, Any]]:
+        """List all private local portfolio accounts ordered by creation time."""
+        sql = """
+        SELECT account_id, name, base_currency, initial_cash, available_cash,
+               notes, created_at, updated_at
+        FROM portfolio_accounts
+        ORDER BY created_at ASC, account_id ASC;
+        """
+        async with self.conn.execute(sql) as cur:
+            rows = await cur.fetchall()
+        return [
+            {
+                "account_id": str(r[0]),
+                "name": str(r[1]),
+                "base_currency": str(r[2]),
+                "initial_cash": str(r[3]),
+                "available_cash": str(r[4]),
+                "notes": str(r[5] or ""),
+                "created_at": str(r[6]),
+                "updated_at": str(r[7]),
+            }
+            for r in rows
+        ]
+
+    async def update_portfolio_account(
+        self, account_id: str, updates: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        """Update editable metadata / initial cash on a portfolio account."""
+        existing = await self.get_portfolio_account(account_id)
+        if existing is None:
+            return None
+        now_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        merged = {
+            "name": str(updates.get("name", existing["name"])),
+            "base_currency": str(updates.get("base_currency", existing["base_currency"])),
+            "initial_cash": str(updates.get("initial_cash", existing["initial_cash"])),
+            "available_cash": str(updates.get("available_cash", existing["available_cash"])),
+            "notes": str(updates.get("notes", existing["notes"])),
+            "updated_at": now_iso,
+        }
+        sql = """
+        UPDATE portfolio_accounts
+        SET name = ?, base_currency = ?, initial_cash = ?, available_cash = ?,
+            notes = ?, updated_at = ?
+        WHERE account_id = ?;
+        """
+        async with self._get_write_lock():
+            await self.conn.execute(
+                sql,
+                (
+                    merged["name"],
+                    merged["base_currency"],
+                    merged["initial_cash"],
+                    merged["available_cash"],
+                    merged["notes"],
+                    merged["updated_at"],
+                    account_id,
+                ),
+            )
+            await self._maybe_commit()
+        return {**existing, **merged}
+
+    async def delete_portfolio_account(self, account_id: str) -> bool:
+        """Delete a portfolio account and cascade-remove its trades and positions."""
+        async with self._get_write_lock():
+            async with self.conn.execute(
+                "DELETE FROM portfolio_accounts WHERE account_id = ?;",
+                (str(account_id or "").strip(),),
+            ) as cur:
+                deleted = int(cur.rowcount or 0) > 0
+            await self._maybe_commit()
+        return deleted
+
+    async def insert_portfolio_trade(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Insert a new immutable-key trade/cash/dividend event row."""
+        now_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        created_at = str(payload.get("created_at") or now_iso)
+        updated_at = str(payload.get("updated_at") or created_at)
+        fx_ovr = payload.get("fx_rate_override")
+        sql = """
+        INSERT INTO portfolio_trades (
+            trade_id, account_id, trade_type, symbol, currency,
+            price, quantity, fee, fx_rate_override, trade_date,
+            notes, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+        """
+        async with self._get_write_lock():
+            await self.conn.execute(
+                sql,
+                (
+                    str(payload["trade_id"]),
+                    str(payload["account_id"]),
+                    str(payload["trade_type"]),
+                    str(payload.get("symbol") or ""),
+                    str(payload.get("currency") or "CNY"),
+                    str(payload.get("price") or "0"),
+                    str(payload.get("quantity") or "0"),
+                    str(payload.get("fee") or "0"),
+                    str(fx_ovr) if fx_ovr is not None else None,
+                    str(payload["trade_date"]),
+                    str(payload.get("notes") or ""),
+                    created_at,
+                    updated_at,
+                ),
+            )
+            await self._maybe_commit()
+        return {
+            "trade_id": str(payload["trade_id"]),
+            "account_id": str(payload["account_id"]),
+            "trade_type": str(payload["trade_type"]),
+            "symbol": str(payload.get("symbol") or ""),
+            "currency": str(payload.get("currency") or "CNY"),
+            "price": str(payload.get("price") or "0"),
+            "quantity": str(payload.get("quantity") or "0"),
+            "fee": str(payload.get("fee") or "0"),
+            "fx_rate_override": str(fx_ovr) if fx_ovr is not None else None,
+            "trade_date": str(payload["trade_date"]),
+            "notes": str(payload.get("notes") or ""),
+            "created_at": created_at,
+            "updated_at": updated_at,
+        }
+
+    async def get_portfolio_trade(self, trade_id: str) -> dict[str, Any] | None:
+        """Fetch a single trade record by `trade_id`."""
+        sql = """
+        SELECT trade_id, account_id, trade_type, symbol, currency,
+               price, quantity, fee, fx_rate_override, trade_date,
+               notes, created_at, updated_at
+        FROM portfolio_trades
+        WHERE trade_id = ?
+        LIMIT 1;
+        """
+        async with self.conn.execute(sql, (str(trade_id or "").strip(),)) as cur:
+            r = await cur.fetchone()
+        if r is None:
+            return None
+        return {
+            "trade_id": str(r[0]),
+            "account_id": str(r[1]),
+            "trade_type": str(r[2]),
+            "symbol": str(r[3] or ""),
+            "currency": str(r[4]),
+            "price": str(r[5]),
+            "quantity": str(r[6]),
+            "fee": str(r[7]),
+            "fx_rate_override": str(r[8]) if r[8] is not None else None,
+            "trade_date": str(r[9]),
+            "notes": str(r[10] or ""),
+            "created_at": str(r[11]),
+            "updated_at": str(r[12]),
+        }
+
+    async def list_portfolio_trades(
+        self,
+        *,
+        account_id: str | None = None,
+        symbol: str | None = None,
+        trade_type: str | None = None,
+        descending: bool = False,
+    ) -> list[dict[str, Any]]:
+        """List portfolio trades filtered by account, symbol, or type."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if account_id and account_id.strip():
+            clauses.append("account_id = ?")
+            params.append(account_id.strip())
+        if symbol and symbol.strip():
+            clauses.append("symbol = ?")
+            params.append(validate_symbol(symbol.strip().upper()))
+        if trade_type and trade_type.strip():
+            clauses.append("trade_type = ?")
+            params.append(trade_type.strip().upper())
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        order = "DESC" if descending else "ASC"
+        sql = f"""
+        SELECT trade_id, account_id, trade_type, symbol, currency,
+               price, quantity, fee, fx_rate_override, trade_date,
+               notes, created_at, updated_at
+        FROM portfolio_trades
+        {where_sql}
+        ORDER BY trade_date {order}, created_at {order}, trade_id {order};
+        """
+        async with self.conn.execute(sql, tuple(params)) as cur:
+            rows = await cur.fetchall()
+        return [
+            {
+                "trade_id": str(r[0]),
+                "account_id": str(r[1]),
+                "trade_type": str(r[2]),
+                "symbol": str(r[3] or ""),
+                "currency": str(r[4]),
+                "price": str(r[5]),
+                "quantity": str(r[6]),
+                "fee": str(r[7]),
+                "fx_rate_override": str(r[8]) if r[8] is not None else None,
+                "trade_date": str(r[9]),
+                "notes": str(r[10] or ""),
+                "created_at": str(r[11]),
+                "updated_at": str(r[12]),
+            }
+            for r in rows
+        ]
+
+    async def update_portfolio_trade(
+        self, trade_id: str, updates: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        """Modify an existing trade row (caller triggers ledger recompute afterwards)."""
+        existing = await self.get_portfolio_trade(trade_id)
+        if existing is None:
+            return None
+        now_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        merged = {
+            "trade_type": str(updates.get("trade_type", existing["trade_type"])),
+            "symbol": str(updates.get("symbol", existing["symbol"])),
+            "currency": str(updates.get("currency", existing["currency"])),
+            "price": str(updates.get("price", existing["price"])),
+            "quantity": str(updates.get("quantity", existing["quantity"])),
+            "fee": str(updates.get("fee", existing["fee"])),
+            "fx_rate_override": (
+                str(updates["fx_rate_override"])
+                if updates.get("fx_rate_override") is not None
+                else (
+                    None
+                    if "fx_rate_override" in updates and updates["fx_rate_override"] is None
+                    else existing["fx_rate_override"]
+                )
+            ),
+            "trade_date": str(updates.get("trade_date", existing["trade_date"])),
+            "notes": str(updates.get("notes", existing["notes"])),
+            "updated_at": now_iso,
+        }
+        sql = """
+        UPDATE portfolio_trades
+        SET trade_type = ?, symbol = ?, currency = ?, price = ?, quantity = ?,
+            fee = ?, fx_rate_override = ?, trade_date = ?, notes = ?, updated_at = ?
+        WHERE trade_id = ?;
+        """
+        async with self._get_write_lock():
+            await self.conn.execute(
+                sql,
+                (
+                    merged["trade_type"],
+                    merged["symbol"],
+                    merged["currency"],
+                    merged["price"],
+                    merged["quantity"],
+                    merged["fee"],
+                    merged["fx_rate_override"],
+                    merged["trade_date"],
+                    merged["notes"],
+                    merged["updated_at"],
+                    trade_id,
+                ),
+            )
+            await self._maybe_commit()
+        return {**existing, **merged}
+
+    async def delete_portfolio_trade(self, trade_id: str) -> bool:
+        """Delete a trade row by ID."""
+        async with self._get_write_lock():
+            async with self.conn.execute(
+                "DELETE FROM portfolio_trades WHERE trade_id = ?;",
+                (str(trade_id or "").strip(),),
+            ) as cur:
+                deleted = int(cur.rowcount or 0) > 0
+            await self._maybe_commit()
+        return deleted
+
+    async def replace_account_ledger_snapshot(
+        self,
+        *,
+        account_id: str,
+        available_cash: str,
+        positions: list[dict[str, Any]],
+    ) -> None:
+        """Atomically persist recomputed `available_cash` and `portfolio_positions` snapshot."""
+        now_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        async with self.batch_transaction():
+            await self.conn.execute(
+                """
+                UPDATE portfolio_accounts
+                SET available_cash = ?, updated_at = ?
+                WHERE account_id = ?;
+                """,
+                (available_cash, now_iso, account_id),
+            )
+            await self.conn.execute(
+                "DELETE FROM portfolio_positions WHERE account_id = ?;",
+                (account_id,),
+            )
+            if positions:
+                sql_pos = """
+                INSERT INTO portfolio_positions (
+                    account_id, symbol, currency, region, quantity, avg_cost,
+                    latest_price, market_value, market_value_base, unrealized_pnl,
+                    unrealized_pnl_base, unrealized_pnl_pct, realized_pnl,
+                    weight_pct, price_source, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                """
+                await self.conn.executemany(
+                    sql_pos,
+                    [
+                        (
+                            account_id,
+                            str(p["symbol"]),
+                            str(p["currency"]),
+                            str(p["region"]),
+                            str(p["quantity"]),
+                            str(p["avg_cost"]),
+                            str(p["latest_price"]),
+                            str(p["market_value"]),
+                            str(p["market_value_base"]),
+                            str(p["unrealized_pnl"]),
+                            str(p["unrealized_pnl_base"]),
+                            str(p["unrealized_pnl_pct"]),
+                            str(p["realized_pnl"]),
+                            str(p["weight_pct"]),
+                            str(p.get("price_source") or "market"),
+                            str(p.get("updated_at") or now_iso),
+                        )
+                        for p in positions
+                    ],
+                )
+
+    async def list_portfolio_positions(
+        self, account_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        """Read persisted `portfolio_positions` snapshot rows."""
+        if account_id and account_id.strip():
+            sql = """
+            SELECT account_id, symbol, currency, region, quantity, avg_cost,
+                   latest_price, market_value, market_value_base, unrealized_pnl,
+                   unrealized_pnl_base, unrealized_pnl_pct, realized_pnl,
+                   weight_pct, price_source, updated_at
+            FROM portfolio_positions
+            WHERE account_id = ?
+            ORDER BY symbol ASC;
+            """
+            params: tuple[Any, ...] = (account_id.strip(),)
+        else:
+            sql = """
+            SELECT account_id, symbol, currency, region, quantity, avg_cost,
+                   latest_price, market_value, market_value_base, unrealized_pnl,
+                   unrealized_pnl_base, unrealized_pnl_pct, realized_pnl,
+                   weight_pct, price_source, updated_at
+            FROM portfolio_positions
+            ORDER BY account_id ASC, symbol ASC;
+            """
+            params = ()
+        async with self.conn.execute(sql, params) as cur:
+            rows = await cur.fetchall()
+        return [
+            {
+                "account_id": str(r[0]),
+                "symbol": str(r[1]),
+                "currency": str(r[2]),
+                "region": str(r[3]),
+                "quantity": str(r[4]),
+                "avg_cost": str(r[5]),
+                "latest_price": str(r[6]),
+                "market_value": str(r[7]),
+                "market_value_base": str(r[8]),
+                "unrealized_pnl": str(r[9]),
+                "unrealized_pnl_base": str(r[10]),
+                "unrealized_pnl_pct": str(r[11]),
+                "realized_pnl": str(r[12]),
+                "weight_pct": str(r[13]),
+                "price_source": str(r[14]),
+                "updated_at": str(r[15]),
+            }
+            for r in rows
+        ]
+
+    # ── Portfolio Risk Config & Per-Symbol Price Alerts (0.7.6) ────────── #
+
+    async def get_portfolio_risk_settings(self) -> dict[str, Any]:
+        """Read local portfolio concentration soft-alert thresholds."""
+        sql = """
+        SELECT max_single_weight_pct, max_sector_weight_pct, updated_at
+        FROM portfolio_risk_settings
+        WHERE setting_id = 'default'
+        LIMIT 1;
+        """
+        async with self.conn.execute(sql) as cur:
+            row = await cur.fetchone()
+        if row is None:
+            return {
+                "setting_id": "default",
+                "max_single_weight_pct": "30.00",
+                "max_sector_weight_pct": "50.00",
+                "updated_at": "",
+            }
+        return {
+            "setting_id": "default",
+            "max_single_weight_pct": str(row[0]),
+            "max_sector_weight_pct": str(row[1]),
+            "updated_at": str(row[2] or ""),
+        }
+
+    async def upsert_portfolio_risk_settings(
+        self,
+        *,
+        max_single_weight_pct: str,
+        max_sector_weight_pct: str,
+    ) -> dict[str, Any]:
+        """Persist local portfolio concentration soft-alert thresholds."""
+        now_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        async with self.batch_transaction():
+            await self.conn.execute(
+                """
+                INSERT INTO portfolio_risk_settings (
+                    setting_id, max_single_weight_pct, max_sector_weight_pct, updated_at
+                ) VALUES ('default', ?, ?, ?)
+                ON CONFLICT(setting_id) DO UPDATE SET
+                    max_single_weight_pct = excluded.max_single_weight_pct,
+                    max_sector_weight_pct = excluded.max_sector_weight_pct,
+                    updated_at = excluded.updated_at;
+                """,
+                (max_single_weight_pct, max_sector_weight_pct, now_iso),
+            )
+        return {
+            "setting_id": "default",
+            "max_single_weight_pct": max_single_weight_pct,
+            "max_sector_weight_pct": max_sector_weight_pct,
+            "updated_at": now_iso,
+        }
+
+    async def upsert_portfolio_price_alert(
+        self,
+        *,
+        account_id: str,
+        symbol: str,
+        take_profit_price: str | None,
+        stop_loss_price: str | None,
+        notes: str = "",
+    ) -> dict[str, Any]:
+        """Insert or update per-symbol soft take-profit / stop-loss price alert."""
+        now_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        async with self.batch_transaction():
+            await self.conn.execute(
+                """
+                INSERT INTO portfolio_price_alerts (
+                    account_id, symbol, take_profit_price, stop_loss_price, notes, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(account_id, symbol) DO UPDATE SET
+                    take_profit_price = excluded.take_profit_price,
+                    stop_loss_price = excluded.stop_loss_price,
+                    notes = excluded.notes,
+                    updated_at = excluded.updated_at;
+                """,
+                (account_id, symbol, take_profit_price, stop_loss_price, notes, now_iso),
+            )
+        return {
+            "account_id": account_id,
+            "symbol": symbol,
+            "take_profit_price": take_profit_price,
+            "stop_loss_price": stop_loss_price,
+            "notes": notes,
+            "updated_at": now_iso,
+        }
+
+    async def delete_portfolio_price_alert(
+        self,
+        *,
+        account_id: str,
+        symbol: str,
+    ) -> bool:
+        """Delete per-symbol soft price alert if present."""
+        async with self.batch_transaction():
+            cur = await self.conn.execute(
+                "DELETE FROM portfolio_price_alerts WHERE account_id = ? AND symbol = ?;",
+                (account_id, symbol),
+            )
+            return int(cur.rowcount or 0) > 0
+
+    async def list_portfolio_price_alerts(
+        self,
+        *,
+        account_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """List saved per-symbol soft take-profit / stop-loss alerts."""
+        if account_id and account_id.strip():
+            sql = """
+            SELECT account_id, symbol, take_profit_price, stop_loss_price, notes, updated_at
+            FROM portfolio_price_alerts
+            WHERE account_id = ?
+            ORDER BY symbol ASC;
+            """
+            params: tuple[Any, ...] = (account_id.strip(),)
+        else:
+            sql = """
+            SELECT account_id, symbol, take_profit_price, stop_loss_price, notes, updated_at
+            FROM portfolio_price_alerts
+            ORDER BY account_id ASC, symbol ASC;
+            """
+            params = ()
+        async with self.conn.execute(sql, params) as cur:
+            rows = await cur.fetchall()
+        return [
+            {
+                "account_id": str(r[0]),
+                "symbol": str(r[1]),
+                "take_profit_price": str(r[2]) if r[2] is not None else None,
+                "stop_loss_price": str(r[3]) if r[3] is not None else None,
+                "notes": str(r[4] or ""),
+                "updated_at": str(r[5] or ""),
+            }
+            for r in rows
+        ]

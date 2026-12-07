@@ -409,6 +409,7 @@ class Settings(BaseSettings):
     ml_plugin_timeout_seconds: int = Field(default=30, ge=1, le=300)
     max_cpu_percent: float = Field(default=75.0, ge=10.0, le=100.0)
     enable_gpu: bool = False
+    news_retention_days: int = Field(default=90, ge=1, le=3650)
 
     # ------------------------------------------------------------------ #
     # Helpers

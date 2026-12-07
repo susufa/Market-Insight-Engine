@@ -53,6 +53,7 @@ from models.entities import (
 )
 from models.features import FEATURE_NAMES, FEATURE_SCHEMA_HASH, FeaturePipeline
 from models.ml.lgbm_predictor import LightGBMPredictor
+from models.predictors.base import build_horizon_band_curves
 from models.thresholds import ThresholdMode
 from models.validation.evaluator import WalkForwardEvaluator
 
@@ -816,6 +817,30 @@ class ModelRegistry:
         first_ts = bars[0].ts.isoformat() if bars else ""
         last_ts = as_of.isoformat()
 
+        pt_val = float(pred_dict["point_estimate"])
+        lo80 = float(pred_dict["lower_bound"])
+        hi80 = float(pred_dict["upper_bound"])
+        lo95_raw = pred_dict.get("lower_bound_95")
+        hi95_raw = pred_dict.get("upper_bound_95")
+        lo95 = (
+            float(lo95_raw)
+            if lo95_raw is not None
+            else min(lo80, pt_val - (pt_val - lo80) * 1.45)
+        )
+        hi95 = (
+            float(hi95_raw)
+            if hi95_raw is not None
+            else max(hi80, pt_val + (hi80 - pt_val) * 1.45)
+        )
+        curves = build_horizon_band_curves(
+            point_estimate=pt_val,
+            lo80=lo80,
+            up80=hi80,
+            lo95=lo95,
+            up95=hi95,
+            horizon=horizon,
+        )
+
         return PredictionResult(
             symbol=clean_symbol,
             as_of=as_of,
@@ -828,11 +853,16 @@ class ModelRegistry:
             threshold_policy=pred_dict.get("threshold_policy", {}),
             uncertainty_source=str(pred_dict.get("uncertainty_source", "uncalibrated")),
             loaded_from_artifact=loaded_from_artifact,
-            point_estimate=pred_dict["point_estimate"],
-            lower_bound=pred_dict["lower_bound"],
-            upper_bound=pred_dict["upper_bound"],
-            lower_bound_95=pred_dict.get("lower_bound_95"),
-            upper_bound_95=pred_dict.get("upper_bound_95"),
+            point_estimate=pt_val,
+            lower_bound=lo80,
+            upper_bound=hi80,
+            lower_bound_95=lo95,
+            upper_bound_95=hi95,
+            point_curve=curves["point_curve"],
+            band_80_lower=curves["band_80_lower"],
+            band_80_upper=curves["band_80_upper"],
+            band_95_lower=curves["band_95_lower"],
+            band_95_upper=curves["band_95_upper"],
             confidence=pred_dict.get("confidence", 0.80),
             probabilities=pred_dict.get("probabilities", {}),
             feature_importance=pred_dict.get("feature_importance", {}),

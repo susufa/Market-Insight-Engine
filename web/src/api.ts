@@ -1339,3 +1339,430 @@ export async function scanCustomPlugins(): Promise<import('./types').CustomPlugi
   if (!res.ok) await throwApiError(res);
   return await res.json();
 }
+
+// --------------------------------------------------------------------------- //
+// Authoritative Direct News & Cloud LLM Gateway (0.7.1 - 0.7.3)
+// --------------------------------------------------------------------------- //
+
+const NEWS_BASE = '/api/v1/news';
+const LLM_BASE = '/api/v1/llm';
+
+export async function fetchNewsConfig(): Promise<import('./types').NewsConfigResponse> {
+  const res = await apiFetch(`${NEWS_BASE}/config`);
+  if (!res.ok) await throwApiError(res);
+  return await res.json();
+}
+
+export async function updateNewsConfig(payload: {
+  providers?: Array<{
+    provider_id: string;
+    enabled?: boolean;
+    api_key?: string | null;
+    clear_api_key?: boolean;
+    enabled_subfeeds?: string[];
+  }>;
+  retention_days?: number;
+}): Promise<import('./types').NewsConfigResponse> {
+  const res = await apiFetch(`${NEWS_BASE}/config`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) await throwApiError(res);
+  return await res.json();
+}
+
+export async function testNewsSource(payload: {
+  provider_id: string;
+  api_key?: string;
+}): Promise<import('./types').NewsSourceTestResult> {
+  const res = await apiFetch(`${NEWS_BASE}/test-source`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) await throwApiError(res);
+  return await res.json();
+}
+
+export async function syncAuthoritativeNews(payload?: {
+  categories?: import('./types').NewsCategory[];
+  symbols?: string[];
+  provider_ids?: string[];
+  limit_per_provider?: number;
+  auto_prune?: boolean;
+}): Promise<import('./types').NewsSyncResponse> {
+  const res = await apiFetch(`${NEWS_BASE}/sync`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload ?? {}),
+  });
+  if (!res.ok) await throwApiError(res);
+  return await res.json();
+}
+
+export async function fetchNewsItems(params?: {
+  symbol?: string;
+  symbols?: string[];
+  category?: import('./types').NewsCategory;
+  since?: string;
+  until?: string;
+  q?: string;
+  source_tier?: string;
+  provider_id?: string;
+  limit?: number;
+  offset?: number;
+}): Promise<import('./types').NewsItemsResponse> {
+  const qs = new URLSearchParams();
+  if (params?.symbol) qs.set('symbol', params.symbol);
+  if (params?.symbols !== undefined) qs.set('symbols', params.symbols.join(','));
+  if (params?.category) qs.set('category', params.category);
+  if (params?.since) qs.set('since', params.since);
+  if (params?.until) qs.set('until', params.until);
+  if (params?.q) qs.set('q', params.q);
+  if (params?.source_tier) qs.set('source_tier', params.source_tier);
+  if (params?.provider_id) qs.set('provider_id', params.provider_id);
+  if (params?.limit !== undefined) qs.set('limit', String(params.limit));
+  if (params?.offset !== undefined) qs.set('offset', String(params.offset));
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  const res = await apiFetch(`${NEWS_BASE}/items${suffix}`);
+  if (!res.ok) await throwApiError(res);
+  return await res.json();
+}
+
+export async function fetchNewsStatus(): Promise<import('./types').NewsStatusSummary> {
+  const res = await apiFetch(`${NEWS_BASE}/status`);
+  if (!res.ok) await throwApiError(res);
+  return await res.json();
+}
+
+export async function fetchLlmConfig(): Promise<import('./types').LLMGatewayConfigSummary> {
+  const res = await apiFetch(`${LLM_BASE}/config`);
+  if (!res.ok) await throwApiError(res);
+  return await res.json();
+}
+
+export async function updateLlmConfig(payload: {
+  provider_type: 'cloud';
+  provider_preset?: import('./types').LLMProviderPreset;
+  base_url?: string;
+  model_name?: string;
+  timeout_seconds?: number;
+  max_concurrency?: number;
+  min_interval_seconds?: number;
+  enabled?: boolean;
+  api_key?: string | null;
+  clear_api_key?: boolean;
+  fallback_enabled?: boolean;
+  fallback_provider_preset?: import('./types').LLMProviderPreset;
+  fallback_base_url?: string;
+  fallback_model_name?: string;
+  fallback_api_key?: string | null;
+  clear_fallback_api_key?: boolean;
+  primary_failover_timeout_seconds?: number;
+}): Promise<import('./types').LLMGatewayConfigSummary> {
+  const res = await apiFetch(`${LLM_BASE}/config`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) await throwApiError(res);
+  return await res.json();
+}
+
+export async function clearLlmConfig(
+  slot: 'all' | 'primary' | 'fallback' = 'all',
+): Promise<import('./types').LLMGatewayConfigSummary> {
+  const res = await apiFetch(`${LLM_BASE}/config?slot=${encodeURIComponent(slot)}`, {
+    method: 'DELETE',
+  });
+  if (!res.ok) await throwApiError(res);
+  return await res.json();
+}
+
+export async function testLlmConnection(payload?: {
+  slot?: 'primary' | 'fallback';
+  provider_type?: 'cloud';
+  provider_preset?: import('./types').LLMProviderPreset;
+  base_url?: string;
+  model_name?: string;
+  api_key?: string;
+  timeout_seconds?: number;
+}): Promise<import('./types').LLMTestConnectionResult> {
+  const res = await apiFetch(`${LLM_BASE}/test-connection`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ provider_type: 'cloud', ...(payload ?? {}) }),
+  });
+  if (!res.ok) await throwApiError(res);
+  return await res.json();
+}
+
+// --------------------------------------------------------------------------- //
+// AI News Analysis, Watchlist Daily Brief & Chart Event Markers (0.7.4)
+// --------------------------------------------------------------------------- //
+
+export async function fetchNewsAnalysis(
+  newsId: string,
+): Promise<import('./types').NewsAnalysisLookupResponse> {
+  const res = await apiFetch(`${NEWS_BASE}/${encodeURIComponent(newsId)}/analysis`);
+  if (!res.ok) await throwApiError(res);
+  return await res.json();
+}
+
+export async function analyzeNewsItem(
+  newsId: string,
+  force = false,
+): Promise<import('./types').NewsAnalysisResult> {
+  const res = await apiFetch(`${NEWS_BASE}/${encodeURIComponent(newsId)}/analyze`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ force }),
+  });
+  if (!res.ok) await throwApiError(res);
+  return await res.json();
+}
+
+export async function generateNewsBrief(payload?: {
+  symbols?: string[];
+  hours?: number;
+  force?: boolean;
+  language?: string;
+}): Promise<import('./types').NewsBriefResult> {
+  const res = await apiFetch(`${NEWS_BASE}/brief`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload ?? {}),
+  });
+  if (!res.ok) await throwApiError(res);
+  return await res.json();
+}
+
+export async function fetchMajorNewsEvents(
+  symbol: string,
+  params?: {
+    start_date?: string;
+    end_date?: string;
+    min_importance?: import('./types').NewsImportanceLevel;
+  },
+): Promise<import('./types').MajorNewsEventsResponse> {
+  const qs = new URLSearchParams({ symbol });
+  if (params?.start_date) qs.set('start_date', params.start_date);
+  if (params?.end_date) qs.set('end_date', params.end_date);
+  if (params?.min_importance) qs.set('min_importance', params.min_importance);
+  const res = await apiFetch(`${NEWS_BASE}/events?${qs.toString()}`);
+  if (!res.ok) await throwApiError(res);
+  return await res.json();
+}
+
+// Local-only portfolio ledger REST wrappers (0.7.5 + 0.7.6)
+const PORTFOLIO_BASE = '/api/v1/portfolio';
+
+export async function fetchPortfolioAccounts(): Promise<import('./types').PortfolioAccount[]> {
+  const res = await apiFetch(`${PORTFOLIO_BASE}/accounts`);
+  if (!res.ok) await throwApiError(res);
+  return await res.json();
+}
+
+export async function createPortfolioAccount(payload: {
+  name: string;
+  base_currency: import('./types').PortfolioCurrencyCode;
+  initial_cash: string | number;
+  notes?: string;
+}): Promise<import('./types').PortfolioAccount> {
+  const res = await apiFetch(`${PORTFOLIO_BASE}/accounts`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) await throwApiError(res);
+  return await res.json();
+}
+
+export async function updatePortfolioAccount(
+  accountId: string,
+  payload: {
+    name?: string;
+    base_currency?: import('./types').PortfolioCurrencyCode;
+    initial_cash?: string | number;
+    notes?: string;
+  },
+): Promise<import('./types').PortfolioAccount> {
+  const res = await apiFetch(`${PORTFOLIO_BASE}/accounts/${encodeURIComponent(accountId)}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) await throwApiError(res);
+  return await res.json();
+}
+
+export async function deletePortfolioAccount(
+  accountId: string,
+): Promise<{ deleted: boolean; account_id: string }> {
+  const res = await apiFetch(`${PORTFOLIO_BASE}/accounts/${encodeURIComponent(accountId)}`, {
+    method: 'DELETE',
+  });
+  if (!res.ok) await throwApiError(res);
+  return await res.json();
+}
+
+export async function fetchPortfolioTrades(params?: {
+  account_id?: string;
+  symbol?: string;
+  trade_type?: string;
+}): Promise<import('./types').PortfolioTrade[]> {
+  const qs = new URLSearchParams();
+  if (params?.account_id) qs.set('account_id', params.account_id);
+  if (params?.symbol) qs.set('symbol', params.symbol);
+  if (params?.trade_type) qs.set('trade_type', params.trade_type);
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  const res = await apiFetch(`${PORTFOLIO_BASE}/trades${suffix}`);
+  if (!res.ok) await throwApiError(res);
+  return await res.json();
+}
+
+export async function createPortfolioTrade(payload: {
+  account_id: string;
+  trade_type: import('./types').PortfolioTradeType;
+  symbol: string;
+  currency?: import('./types').PortfolioCurrencyCode;
+  price: string | number;
+  quantity: string | number;
+  fee?: string | number;
+  fx_rate_override?: string | number | null;
+  trade_date: string;
+  notes?: string;
+}): Promise<import('./types').PortfolioTrade> {
+  const res = await apiFetch(`${PORTFOLIO_BASE}/trades`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) await throwApiError(res);
+  return await res.json();
+}
+
+export async function updatePortfolioTrade(
+  tradeId: string,
+  payload: {
+    trade_type?: import('./types').PortfolioTradeType;
+    symbol?: string;
+    currency?: import('./types').PortfolioCurrencyCode;
+    price?: string | number;
+    quantity?: string | number;
+    fee?: string | number;
+    fx_rate_override?: string | number | null;
+    clear_fx_override?: boolean;
+    trade_date?: string;
+    notes?: string;
+  },
+): Promise<import('./types').PortfolioTrade> {
+  const res = await apiFetch(`${PORTFOLIO_BASE}/trades/${encodeURIComponent(tradeId)}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) await throwApiError(res);
+  return await res.json();
+}
+
+export async function deletePortfolioTrade(
+  tradeId: string,
+): Promise<{ deleted: boolean; trade_id: string }> {
+  const res = await apiFetch(`${PORTFOLIO_BASE}/trades/${encodeURIComponent(tradeId)}`, {
+    method: 'DELETE',
+  });
+  if (!res.ok) await throwApiError(res);
+  return await res.json();
+}
+
+export async function fetchPortfolioSummary(params?: {
+  account_id?: string;
+  base_currency?: import('./types').PortfolioCurrencyCode;
+}): Promise<import('./types').PortfolioSummary> {
+  const qs = new URLSearchParams();
+  if (params?.account_id) qs.set('account_id', params.account_id);
+  if (params?.base_currency) qs.set('base_currency', params.base_currency);
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  const res = await apiFetch(`${PORTFOLIO_BASE}/summary${suffix}`);
+  if (!res.ok) await throwApiError(res);
+  return await res.json();
+}
+
+export async function exportPortfolioLedgerText(params: {
+  account_id?: string;
+  format: 'csv' | 'json';
+}): Promise<string> {
+  const qs = new URLSearchParams({ format: params.format });
+  if (params.account_id) qs.set('account_id', params.account_id);
+  const res = await apiFetch(`${PORTFOLIO_BASE}/export?${qs.toString()}`);
+  if (!res.ok) await throwApiError(res);
+  return await res.text();
+}
+
+export async function fetchPortfolioRiskConfig(): Promise<import('./types').PortfolioRiskConfig> {
+  const res = await apiFetch(`${PORTFOLIO_BASE}/risk-config`);
+  if (!res.ok) await throwApiError(res);
+  return await res.json();
+}
+
+export async function updatePortfolioRiskConfig(payload: {
+  max_single_weight_pct: string | number;
+  max_sector_weight_pct: string | number;
+}): Promise<import('./types').PortfolioRiskConfig> {
+  const res = await apiFetch(`${PORTFOLIO_BASE}/risk-config`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) await throwApiError(res);
+  return await res.json();
+}
+
+export async function upsertPortfolioPriceAlert(
+  symbol: string,
+  payload: {
+    account_id: string;
+    take_profit_price?: string | number | null;
+    stop_loss_price?: string | number | null;
+    notes?: string;
+  },
+): Promise<import('./types').PortfolioPriceAlert> {
+  const res = await apiFetch(`${PORTFOLIO_BASE}/alerts/${encodeURIComponent(symbol)}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) await throwApiError(res);
+  return await res.json();
+}
+
+export async function deletePortfolioPriceAlert(
+  symbol: string,
+  accountId: string,
+): Promise<{ deleted: boolean; account_id: string; symbol: string }> {
+  const qs = new URLSearchParams({ account_id: accountId });
+  const res = await apiFetch(
+    `${PORTFOLIO_BASE}/alerts/${encodeURIComponent(symbol)}?${qs.toString()}`,
+    { method: 'DELETE' },
+  );
+  if (!res.ok) await throwApiError(res);
+  return await res.json();
+}
+
+export async function generatePortfolioHealthBrief(payload?: {
+  account_id?: string | null;
+  base_currency?: import('./types').PortfolioCurrencyCode | null;
+  hours?: number;
+  force?: boolean;
+  language?: 'zh-CN' | 'zh-TW' | 'en-US';
+}): Promise<import('./types').PortfolioHealthBriefResponse> {
+  const res = await apiFetch(`${PORTFOLIO_BASE}/health-brief`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload ?? {}),
+  });
+  if (!res.ok) await throwApiError(res);
+  return await res.json();
+}

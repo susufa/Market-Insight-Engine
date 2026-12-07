@@ -236,6 +236,32 @@ const ERROR_SPEC_MAP: Record<string, CatalogKeySpec> = {
     actionKind: 'retry',
     actionKey: 'err.NETWORK_ERROR.action',
   },
+  LLM_NETWORK_PROXY_REQUIRED: {
+    titleKey: 'err.LLM_NETWORK_PROXY_REQUIRED.title',
+    messageKey: 'err.LLM_NETWORK_PROXY_REQUIRED.message',
+    hintKey: 'err.LLM_NETWORK_PROXY_REQUIRED.hint',
+    actionKind: 'open_provider_settings',
+    actionKey: 'err.LLM_NETWORK_PROXY_REQUIRED.action',
+  },
+  LLM_INVALID_API: {
+    titleKey: 'err.LLM_INVALID_API.title',
+    messageKey: 'err.LLM_INVALID_API.message',
+    hintKey: 'err.LLM_INVALID_API.hint',
+    actionKind: 'open_provider_settings',
+    actionKey: 'err.LLM_INVALID_API.action',
+  },
+  LLM_RATE_LIMITED: {
+    titleKey: 'err.LLM_RATE_LIMITED.title',
+    messageKey: 'err.LLM_RATE_LIMITED.message',
+    actionKind: 'wait_retry',
+    actionKey: 'err.LLM_RATE_LIMITED.action',
+  },
+  LLM_UPSTREAM_ERROR: {
+    titleKey: 'err.LLM_UPSTREAM_ERROR.title',
+    messageKey: 'err.LLM_UPSTREAM_ERROR.message',
+    actionKind: 'retry',
+    actionKey: 'err.LLM_UPSTREAM_ERROR.action',
+  },
 };
 
 function resolveCatalogEntry(code: string, locale: Locale): {
@@ -300,7 +326,9 @@ export function buildApiClientError(status: number, bodyText: string): ApiClient
         message?: unknown;
       };
       if (parsed && typeof parsed === 'object') {
-        if (typeof parsed.code === 'string' && parsed.code.trim()) {
+        if (typeof parsed.error_code === 'string' && parsed.error_code.trim()) {
+          code = parsed.error_code.trim().toUpperCase();
+        } else if (typeof parsed.code === 'string' && parsed.code.trim()) {
           code = parsed.code.trim().toUpperCase();
         }
         if (typeof parsed.detail === 'string') {
@@ -322,6 +350,7 @@ export function buildApiClientError(status: number, bodyText: string): ApiClient
 
   const friendly = parseApiError({
     code,
+    error_code: code,
     detail,
     meta,
     request_id: requestId,
@@ -342,7 +371,8 @@ function isBackendPayload(val: unknown): val is Partial<BackendErrorPayload> {
     Boolean(val) &&
     typeof val === 'object' &&
     !Array.isArray(val) &&
-    typeof (val as Partial<BackendErrorPayload>).code === 'string'
+    (typeof (val as Partial<BackendErrorPayload>).code === 'string' ||
+      typeof (val as Partial<BackendErrorPayload>).error_code === 'string')
   );
 }
 
@@ -361,7 +391,9 @@ export function parseApiError(err: unknown, localeOverride?: Locale): FriendlyEr
   }
 
   if (isBackendPayload(err)) {
-    const rawCode = String(err.code || 'INTERNAL_ERROR').trim().toUpperCase();
+    const rawCode = String(err.error_code || err.code || 'INTERNAL_ERROR')
+      .trim()
+      .toUpperCase();
     const mappedCode = rawCode.startsWith('HTTP_')
       ? normalizeHttpCode(Number(rawCode.slice(5)) || 500)
       : rawCode;

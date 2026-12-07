@@ -75,6 +75,18 @@ V7_INDEXES = {
     "idx_ml_arena_runs_lookup",
 }
 
+V8_TABLES = {
+    "news_items",
+    "news_analyses",
+}
+
+V8_INDEXES = {
+    "idx_news_items_published",
+    "idx_news_items_category_published",
+    "idx_news_items_provider_published",
+    "idx_news_analyses_news_id",
+}
+
 
 async def _fetch_sqlite_objects(conn: aiosqlite.Connection, obj_type: str) -> set[str]:
     async with conn.execute(
@@ -91,7 +103,7 @@ async def test_cold_start_initializes_latest_schema_and_all_tables(tmp_path: Pat
     await mgr.connect()
     try:
         assert await mgr.get_schema_version() == LATEST_SCHEMA_VERSION
-        assert LATEST_SCHEMA_VERSION == 7
+        assert LATEST_SCHEMA_VERSION == 10
 
         tables = await _fetch_sqlite_objects(mgr.conn, "table")
         indexes = await _fetch_sqlite_objects(mgr.conn, "index")
@@ -107,6 +119,8 @@ async def test_cold_start_initializes_latest_schema_and_all_tables(tmp_path: Pat
         assert V6_INDEXES.issubset(indexes)
         assert V7_TABLES.issubset(tables)
         assert V7_INDEXES.issubset(indexes)
+        assert V8_TABLES.issubset(tables)
+        assert V8_INDEXES.issubset(indexes)
     finally:
         await mgr.close()
 
@@ -174,6 +188,7 @@ async def test_upgrade_from_v1_and_idempotent_reinit(tmp_path: Path) -> None:
         assert V4_TABLES.issubset(tables)
         assert V6_TABLES.issubset(tables)
         assert V7_TABLES.issubset(tables)
+        assert V8_TABLES.issubset(tables)
 
         # Idempotent repeated calls must not fail or alter version
         await mgr._init_schema()

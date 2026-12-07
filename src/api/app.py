@@ -61,6 +61,14 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         log_dir=settings.data_root.parent / "logs",
     )
     settings.ensure_data_dirs()
+
+    # Hydrate saved local API secrets & env keys into log scrubber immediately at boot
+    with contextlib.suppress(Exception):
+        from llm.secret_store import hydrate_registered_llm_secrets  # noqa: PLC0415
+        from news.secret_store import list_news_provider_views  # noqa: PLC0415
+
+        hydrate_registered_llm_secrets(settings)
+        list_news_provider_views(settings)
     logger.info(
         "Market Insight Engine starting",
         extra={
@@ -323,14 +331,20 @@ def create_app() -> FastAPI:
         headers: dict[str, str] = {"X-Request-ID": rid}
         if isinstance(exc, DataSourceRateLimitError) and exc.retry_after:
             headers["Retry-After"] = str(max(1, math.ceil(exc.retry_after)))
+        elif exc.code == ErrorCode.LLM_RATE_LIMITED.value and meta.get("retry_after"):
+            with contextlib.suppress(TypeError, ValueError):
+                headers["Retry-After"] = str(max(1, math.ceil(float(meta["retry_after"]))))
+        payload: dict[str, Any] = {
+            "code": exc.code,
+            "detail": detail,
+            "meta": meta,
+            "request_id": rid,
+        }
+        if "error_code" in meta:
+            payload["error_code"] = meta["error_code"]
         return JSONResponse(
             status_code=exc.http_status or 500,
-            content={
-                "code": exc.code,
-                "detail": detail,
-                "meta": meta,
-                "request_id": rid,
-            },
+            content=payload,
             headers=headers,
         )
 
@@ -396,8 +410,11 @@ def create_app() -> FastAPI:
     # ── Routers ────────────────────────────────────────────────────────── #
     from api.v1.acquisition import router as acquisition_router  # noqa: PLC0415
     from api.v1.analysis import router as analysis_router  # noqa: PLC0415
+    from api.v1.llm import router as llm_router  # noqa: PLC0415
     from api.v1.market import router as market_router  # noqa: PLC0415
     from api.v1.ml import router as ml_router  # noqa: PLC0415
+    from api.v1.news import router as news_router  # noqa: PLC0415
+    from api.v1.portfolio import router as portfolio_router  # noqa: PLC0415
     from api.v1.prediction import router as prediction_router  # noqa: PLC0415
     from api.v1.system import router as system_router  # noqa: PLC0415
     from api.v1.system import storage_router as storage_router  # noqa: PLC0415
@@ -409,6 +426,9 @@ def create_app() -> FastAPI:
     app.include_router(prediction_router, prefix="/api/v1")
     app.include_router(acquisition_router, prefix="/api/v1")
     app.include_router(ml_router, prefix="/api/v1")
+    app.include_router(news_router, prefix="/api/v1")
+    app.include_router(llm_router, prefix="/api/v1")
+    app.include_router(portfolio_router, prefix="/api/v1")
 
     @app.get("/ui/custom-theme.css", include_in_schema=False)
     async def custom_theme_stylesheet() -> Response:

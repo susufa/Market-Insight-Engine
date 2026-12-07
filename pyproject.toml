@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "market-insight-engine"
-version = "0.6.8"
+version = "0.7.7"
 description = "Local-first, modular stock market data analysis and prediction platform"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -37,11 +37,12 @@ dependencies = [
     "lightgbm>=4.3",
     "xgboost>=2.1",
     "scipy>=1.12",
-    # Utilities
+    # Utilities & Desktop Shell
     "cachetools>=5.5",        # LRU in-memory cache
     "rich>=13.9",             # Pretty console output / logging
     "python-dotenv>=1.0",
     "tzdata>=2024.1",         # ZoneInfo IANA timezone database on Windows
+    "pywebview>=5.3",         # Embedded WebView2 desktop shell window
 ]
 
 [project.optional-dependencies]
@@ -63,6 +64,10 @@ onnx = [
 ]
 gpu = [
     "torch>=2.5",
+]
+build = [
+    "pyinstaller>=6.0",
+    "pillow>=10.0",
 ]
 desktop = [
     "pywebview>=5.3",
@@ -87,12 +92,16 @@ packages = [
     "api.v1",
     "core",
     "core.interfaces",
+    "llm",
     "models",
     "models.baselines",
     "models.calibration",
     "models.ml",
     "models.predictors",
     "models.validation",
+    "news",
+    "news.providers",
+    "portfolio",
     "quality",
     "storage",
 ]
@@ -140,7 +149,7 @@ markers = [
 filterwarnings = [
     "ignore:Using `httpx` with `starlette\\.testclient` is deprecated.*:DeprecationWarning",
 ]
-addopts = "--cov=acquisition --cov=analysis --cov=api --cov=config --cov=core --cov=models --cov=quality --cov=storage --cov-report=term-missing --cov-report=html:.cache/coverage/html"
+addopts = "--cov=acquisition --cov=analysis --cov=api --cov=config --cov=core --cov=llm --cov=models --cov=news --cov=quality --cov=storage --cov-report=term-missing --cov-report=html:.cache/coverage/html"
 
 [tool.coverage.run]
 source = [
@@ -149,7 +158,9 @@ source = [
     "api",
     "config",
     "core",
+    "llm",
     "models",
+    "news",
     "quality",
     "storage",
 ]

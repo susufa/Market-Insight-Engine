@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 import urllib.parse
 from datetime import UTC, datetime
 from pathlib import Path
@@ -21,6 +22,40 @@ from pathlib import Path
 from core.exceptions import InvalidRequestError
 
 _SEC_LOGGER = logging.getLogger("core.security")
+
+_DYNAMIC_SECRETS_LOCK = threading.RLock()
+_DYNAMIC_SECRETS: set[str] = set()
+_MIN_DYNAMIC_SECRET_LEN = 6
+
+
+def register_sensitive_secret(secret: str | None) -> None:
+    """Register a runtime secret so all error/log sanitizers scrub it unconditionally."""
+    clean = str(secret or "").strip()
+    if len(clean) < _MIN_DYNAMIC_SECRET_LEN:
+        return
+    with _DYNAMIC_SECRETS_LOCK:
+        _DYNAMIC_SECRETS.add(clean)
+
+
+def unregister_sensitive_secret(secret: str | None) -> None:
+    """Remove a retired runtime secret from the dynamic redaction set."""
+    clean = str(secret or "").strip()
+    if not clean:
+        return
+    with _DYNAMIC_SECRETS_LOCK:
+        _DYNAMIC_SECRETS.discard(clean)
+
+
+def clear_registered_secrets() -> None:
+    """Clear all dynamically registered runtime secrets (primarily for isolated tests)."""
+    with _DYNAMIC_SECRETS_LOCK:
+        _DYNAMIC_SECRETS.clear()
+
+
+def list_registered_secrets() -> tuple[str, ...]:
+    """Return length-descending snapshot of dynamically registered runtime secrets."""
+    with _DYNAMIC_SECRETS_LOCK:
+        return tuple(sorted(_DYNAMIC_SECRETS, key=len, reverse=True))
 
 # Canonical security ticker/symbol allowlist:
 # Must start and end with ASCII alphanumeric characters, total length 1..32,
@@ -163,7 +198,10 @@ _BEARER_RE = re.compile(
     r"[A-Za-z0-9._~+/=-]{6,}"
 )
 _KV_SECRET_RE = re.compile(
-    r"(?i)\b(token|api_token|access_token|password|secret|authorization)\b\s*([:=])\s*([^\s,;'\"]+)"
+    r"(?i)\b(token|apikey|api_key|api_token|access_token|password|secret|authorization|x-finnhub-token|x-api-key)\b\s*([:=])\s*([^\s,;&'\"]+)"
+)
+_PREF_KEY_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])(sk-(?:proj-|live-|ant-)?[A-Za-z0-9_-]{8,}|AIza[A-Za-z0-9_-]{16,})(?![A-Za-z0-9_-])"
 )
 _WIN_PATH_RE = re.compile(r"[A-Za-z]:\\[^\s'\",;\]\)]+")
 _UNIX_PATH_RE = re.compile(
@@ -217,9 +255,14 @@ def escape_sql_like(term: str) -> str:
 
 
 def redact_sensitive_text(text: str) -> str:
-    """Scrub Bearer tokens and credential key-value assignments from strings."""
-    masked = _BEARER_RE.sub(r"\1[REDACTED]", text)
-    return _KV_SECRET_RE.sub(r"\1\2[REDACTED]", masked)
+    """Scrub registered runtime secrets, Bearer tokens, cloud API keys, and kv secrets."""
+    masked = str(text or "")
+    for sec in list_registered_secrets():
+        if sec in masked:
+            masked = masked.replace(sec, "[REDACTED]")
+    masked = _BEARER_RE.sub(r"\1[REDACTED]", masked)
+    masked = _KV_SECRET_RE.sub(r"\1\2[REDACTED]", masked)
+    return _PREF_KEY_RE.sub("[REDACTED]", masked)
 
 
 def sanitize_public_error(text: str) -> str:

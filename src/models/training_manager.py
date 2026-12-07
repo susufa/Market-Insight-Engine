@@ -81,6 +81,12 @@ TRAINING_STAGES: tuple[str, ...] = (
 MIN_VALID_BARS_FOR_TRAINING: int = 95
 
 
+def _cleanup_stage_dir(stage_dir: Path) -> None:
+    """Best-effort removal of transient training staging directories."""
+    if stage_dir.exists():
+        shutil.rmtree(stage_dir, ignore_errors=True)
+
+
 class TrainingCancelledError(Exception):
     """Raised cooperatively when a queued or active training/arena task is cancelled."""
 
@@ -511,6 +517,7 @@ class TrainingTaskManager:
                     )
                     registered_results.append(res)
 
+                _cleanup_stage_dir(tmp_stage_dir)
                 state.status = "completed"
                 state.stage = "persist_and_register"
                 state.progress_pct = 100
@@ -518,19 +525,20 @@ class TrainingTaskManager:
                 state.finished_at = datetime.now(UTC).isoformat()
                 await self._persist_state(storage, state)
         except (TrainingCancelledError, asyncio.CancelledError):
+            _cleanup_stage_dir(tmp_stage_dir)
             state.status = "cancelled"
             state.error = "Cancelled by user request."
             state.finished_at = datetime.now(UTC).isoformat()
             await self._persist_state(storage, state)
         except Exception as exc:
+            _cleanup_stage_dir(tmp_stage_dir)
             state.status = "failed"
             state.error = str(exc)
             state.finished_at = datetime.now(UTC).isoformat()
             await self._persist_state(storage, state)
             logger.warning("Training task %s failed: %s", state.task_id, exc)
         finally:
-            if tmp_stage_dir.exists():
-                shutil.rmtree(tmp_stage_dir, ignore_errors=True)
+            _cleanup_stage_dir(tmp_stage_dir)
 
     async def _run_arena_task(
         self,
@@ -610,6 +618,7 @@ class TrainingTaskManager:
                 snapshot.pop("persisted_models", None)
                 await storage.sqlite.upsert_ml_arena_run(snapshot)
 
+                _cleanup_stage_dir(tmp_stage_dir)
                 state.status = "completed"
                 state.stage = "persist_and_register"
                 state.progress_pct = 100
@@ -618,19 +627,20 @@ class TrainingTaskManager:
                 state.finished_at = datetime.now(UTC).isoformat()
                 await self._persist_state(storage, state)
         except (TrainingCancelledError, asyncio.CancelledError):
+            _cleanup_stage_dir(tmp_stage_dir)
             state.status = "cancelled"
             state.error = "Cancelled by user request."
             state.finished_at = datetime.now(UTC).isoformat()
             await self._persist_state(storage, state)
         except Exception as exc:
+            _cleanup_stage_dir(tmp_stage_dir)
             state.status = "failed"
             state.error = str(exc)
             state.finished_at = datetime.now(UTC).isoformat()
             await self._persist_state(storage, state)
             logger.warning("Arena task %s failed: %s", state.task_id, exc)
         finally:
-            if tmp_stage_dir.exists():
-                shutil.rmtree(tmp_stage_dir, ignore_errors=True)
+            _cleanup_stage_dir(tmp_stage_dir)
 
     async def get_task(
         self, storage: CompositeStorageEngine, task_id: str

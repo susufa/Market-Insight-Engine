@@ -69,7 +69,7 @@ interface PredictionPanelCardProps {
   onExportArena?: (format: 'json' | 'markdown') => void;
 }
 
-const QUICK_HORIZONS = [5, 10, 20];
+export const QUICK_HORIZONS = [1, 5, 10, 20] as const;
 const MODEL_OPTIONS: Array<{ id: string; label: string }> = [
   { id: 'lightgbm_quant_model', label: 'LightGBM' },
   { id: 'ridge_linear_baseline', label: 'Ridge' },
@@ -389,13 +389,19 @@ export const PredictionPanelCard: React.FC<PredictionPanelCardProps> = ({
         </div>
 
         {/* 步长 + 模型快捷切换条 */}
-        <div className="flex flex-wrap items-center justify-between gap-1.5">
-          <div className="seg seg--compact" role="group" aria-label={t('pred.horizonGroup')}>
+        <div className="flex flex-wrap items-center justify-between gap-1">
+          <div
+            className="seg seg--compact shrink-0 whitespace-nowrap"
+            role="group"
+            aria-label={t('pred.horizonGroup')}
+            data-testid="pred-horizon-group"
+          >
             {QUICK_HORIZONS.map((h) => (
               <button
                 type="button"
                 key={h}
-                className="seg__item"
+                data-testid={`pred-horizon-${h}`}
+                className="seg__item whitespace-nowrap"
                 data-active={evalHorizon === h}
                 onClick={() => onEvalHorizonChange(h)}
               >
@@ -404,7 +410,7 @@ export const PredictionPanelCard: React.FC<PredictionPanelCardProps> = ({
             ))}
           </div>
 
-          <div className="seg seg--compact" role="group" aria-label={t('pred.modelGroup')}>
+          <div className="seg seg--compact shrink-0 whitespace-nowrap" role="group" aria-label={t('pred.modelGroup')}>
             {MODEL_OPTIONS.map((m) => (
               <button
                 type="button"

@@ -1,7 +1,7 @@
 """
 scripts/build_portable_release.py
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-One-command Windows portable release builder for Market Insight Engine (`0.6.8`).
+One-command Windows portable release builder for Market Insight Engine (`0.7.7`).
 
 Produces `dist_release/Market_Insight_Engine/` with:
 - Thin PyInstaller stub `MIE_Launcher.exe` (icon converted verbatim from favicon SVG)
@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import re
 import shutil
 import subprocess
@@ -27,14 +28,35 @@ import xml.etree.ElementTree as ET
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from PIL import Image, ImageDraw
+if TYPE_CHECKING:
+    from PIL import ImageDraw
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from core.version import APP_VERSION  # noqa: E402
+
+
+def _ensure_build_tools_installed(
+    *,
+    require_pyinstaller: bool = True,
+    require_pillow: bool = True,
+) -> None:
+    """Verify optional `.exe` build dependencies (`pyinstaller`, `pillow`) cleanly."""
+    missing: list[str] = []
+    if require_pillow and importlib.util.find_spec("PIL") is None:
+        missing.append("pillow")
+    if require_pyinstaller and importlib.util.find_spec("PyInstaller") is None:
+        missing.append("pyinstaller")
+    if missing:
+        pkg_list = ", ".join(missing)
+        raise RuntimeError(
+            f"Missing build dependencies ({pkg_list}). Install them via:\n"
+            '  .\\.cache\\.venv\\Scripts\\python.exe -m pip install -e ".[build]"'
+        )
 
 PYTHON_EMBED_VERSION = "3.11.9"
 PYTHON_EMBED_URL = (
@@ -85,6 +107,7 @@ _DEV_ONLY_SITE_PACKAGES_PREFIXES = (
     "cuda",
     "triton",
     "playwright",
+    "market_insight_engine",
 )
 
 UPGRADE_MD_TEMPLATE = """# Market Insight Engine 原地升级指南 (v{version})
@@ -203,6 +226,14 @@ def convert_svg_to_ico(
     sy = canvas_px / vb_h
     scale = (sx + sy) / 2.0
 
+    try:
+        from PIL import Image, ImageDraw
+    except ImportError as exc:
+        raise RuntimeError(
+            "Missing `pillow` for SVG->ICO generation. Install via:\n"
+            '  .\\.cache\\.venv\\Scripts\\python.exe -m pip install -e ".[build]"'
+        ) from exc
+
     img = Image.new("RGBA", (canvas_px, canvas_px), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
 
@@ -255,11 +286,22 @@ def validate_portable_purity(staging_dir: Path) -> list[str]:
     if not staging_dir.is_dir():
         return [f"Missing staging directory: {staging_dir}"]
 
+    site_pkg_root = staging_dir / "runtime" / "python-embed" / "Lib" / "site-packages"
     for item in staging_dir.rglob("*"):
         rel = item.relative_to(staging_dir)
         parts = set(rel.parts)
-        if parts & _FORBIDDEN_DIR_NAMES:
+        rel_posix = rel.as_posix().lower()
+        if parts & _FORBIDDEN_DIR_NAMES or rel.name.endswith(".egg-info"):
             violations.append(f"Forbidden directory/file path: {rel}")
+            continue
+        if rel_posix.startswith("data/config/"):
+            violations.append(f"Forbidden local config/secret artifact: {rel}")
+            continue
+        if item.parent == site_pkg_root and any(
+            item.name.lower().startswith(pfx)
+            for pfx in ("torch", "tensorflow", "nvidia", "cuda")
+        ):
+            violations.append(f"Forbidden heavy ML/CUDA package inside site-packages: {rel}")
             continue
         if item.is_file() and item.suffix.lower() in _FORBIDDEN_FILE_SUFFIXES:
             violations.append(f"Forbidden artifact file: {rel}")
@@ -276,8 +318,10 @@ def _ignore_dev_files(src_dir: str, names: list[str]) -> set[str]:
     ignored: set[str] = set()
     rel_src = Path(src_dir).name
     for name in names:
-        if name in _FORBIDDEN_DIR_NAMES or any(
-            name.endswith(sfx) for sfx in _FORBIDDEN_FILE_SUFFIXES
+        if (
+            name in _FORBIDDEN_DIR_NAMES
+            or name.endswith(".egg-info")
+            or any(name.endswith(sfx) for sfx in _FORBIDDEN_FILE_SUFFIXES)
         ):
             ignored.add(name)
         elif rel_src == "models" and name == "weights":
@@ -446,7 +490,10 @@ def _resolve_embed_zip(
     cache_build.mkdir(parents=True, exist_ok=True)
     tmp_dl = cached.with_suffix(".zip.part")
     try:
-        req = urllib.request.Request(PYTHON_EMBED_URL, headers={"User-Agent": "MIE-Builder/0.6.8"})
+        req = urllib.request.Request(
+            PYTHON_EMBED_URL,
+            headers={"User-Agent": f"MIE-Builder/{APP_VERSION}"},
+        )
         with urllib.request.urlopen(req, timeout=45.0) as resp, tmp_dl.open("wb") as fh:
             shutil.copyfileobj(resp, fh)
         tmp_dl.replace(cached)
@@ -517,12 +564,18 @@ def run_build(
     if not (repo_root / "config" / "custom_theme.css").is_file():
         raise FileNotFoundError("Missing config/custom_theme.css external theme template.")
 
+    if not dry_run:
+        _ensure_build_tools_installed(require_pyinstaller=True, require_pillow=True)
+
     svg_text, svg_src = resolve_favicon_svg_text(repo_root)
-    convert_svg_to_ico(svg_text, ico_path)
-    if ico_path != cache_build / "mie_icon.ico":
-        cache_build.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(ico_path, cache_build / "mie_icon.ico")
-    print(f"[ICON] Converted verbatim {svg_src.relative_to(repo_root)} -> {ico_path}")
+    if dry_run and importlib.util.find_spec("PIL") is None and ico_path.is_file():
+        print(f"[ICON] Existing ICO reused in --dry-run (pillow optional): {ico_path}")
+    else:
+        convert_svg_to_ico(svg_text, ico_path)
+        if ico_path != cache_build / "mie_icon.ico":
+            cache_build.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ico_path, cache_build / "mie_icon.ico")
+        print(f"[ICON] Converted verbatim {svg_src.relative_to(repo_root)} -> {ico_path}")
 
     embed_zip = _resolve_embed_zip(
         explicit_path=python_embed_zip,
@@ -553,6 +606,7 @@ def run_build(
         return plan
 
     if launcher_only:
+        # Builds `MIE_Launcher.exe` strictly in project root (never touches OS Desktop)
         root_exe = build_thin_launcher_exe(ico_path, repo_root, repo_root=repo_root)
         exe_mb = root_exe.stat().st_size / (1024.0 * 1024.0)
         print(f"LAUNCHER_ONLY_OK exe={root_exe} ({exe_mb:.2f} MB)")

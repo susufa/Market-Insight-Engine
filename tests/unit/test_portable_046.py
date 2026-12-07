@@ -236,7 +236,7 @@ async def test_reserved_05x_models_dir_schema_v4_and_ml_status(
     await mgr.connect()
     try:
         assert await mgr.get_schema_version() == LATEST_SCHEMA_VERSION
-        assert LATEST_SCHEMA_VERSION == 7
+        assert LATEST_SCHEMA_VERSION == 10
 
         rec = await mgr.upsert_model_registry(
             model_id="mdl_600519_lgbm_h5",

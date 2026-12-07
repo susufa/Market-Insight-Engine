@@ -18,17 +18,47 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 
+from core.security import (
+    clear_registered_secrets,
+    list_registered_secrets,
+    register_sensitive_secret,
+    unregister_sensitive_secret,
+)
+
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR"]
 LogModule = Literal["acquisition", "storage", "api", "system"]
+
+__all__ = [
+    "DailySanitizedFileHandler",
+    "LogEntry",
+    "LogLevel",
+    "LogModule",
+    "LogStreamBuffer",
+    "RingBufferLogHandler",
+    "classify_log_module",
+    "clear_registered_secrets",
+    "get_log_buffer",
+    "register_sensitive_secret",
+    "sanitize_log_text",
+    "unregister_sensitive_secret",
+]
 
 _BEARER_TOKEN_RE = re.compile(
     r"(?i)(Authorization\s*:\s*Bearer\s+|Bearer\s+)([A-Za-z0-9._~+/=-]{4,})"
 )
 _KV_SECRET_RE = re.compile(
     r"(?i)\b("
-    r"MIE_API_TOKEN|tushare_token|api_token|access_token|refresh_token|"
-    r"api_key|secret_key|password|passwd|secret|token|authorization"
-    r")\b(\s*[:=]\s*)([\"']?)([^\s,;\"']+)\3"
+    r"MIE_API_TOKEN|MIE_FINNHUB_API_KEY|MIE_ALPHAVANTAGE_API_KEY|MIE_MARKETAUX_API_KEY|"
+    r"MIE_LLM_API_KEY|"
+    r"tushare_token|api_token|access_token|refresh_token|apikey|"
+    r"api_key|secret_key|x-finnhub-token|x-api-key|password|passwd|secret|token|authorization"
+    r")\b(\s*[:=]\s*)([\"']?)([^\s,;&\"']+)\3"
+)
+_PREF_KEY_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])("
+    r"sk-(?:proj-|live-|ant-)?[A-Za-z0-9_-]{8,}|"
+    r"AIza[A-Za-z0-9_-]{16,}"
+    r")(?![A-Za-z0-9_-])"
 )
 _WIN_USER_PATH_RE = re.compile(r"([A-Za-z]:\\Users\\)([^\\/\s'\",;\]\)]+)", re.IGNORECASE)
 _UNIX_USER_PATH_RE = re.compile(r"(/(?:Users|home)/)([^/\s'\",;\]\)]+)")
@@ -37,13 +67,19 @@ _DAILY_LOG_FILE_RE = re.compile(r"^mie_(\d{8})\.log$")
 
 def sanitize_log_text(text: str) -> str:
     """
-    Scrub Bearer tokens, environment/API secrets, passwords, and local OS username paths.
+    Scrub registered dynamic secrets, Bearer tokens, cloud API keys (`sk-...`, `AIza...`),
+    environment/API credentials, and local OS username paths.
     Always replaces credentials with `***REDACTED***` and local user segments with `***`.
     """
     if not text:
         return ""
-    scrubbed = _BEARER_TOKEN_RE.sub(r"\1***REDACTED***", text)
+    scrubbed = str(text)
+    for sec in list_registered_secrets():
+        if sec in scrubbed:
+            scrubbed = scrubbed.replace(sec, "***REDACTED***")
+    scrubbed = _BEARER_TOKEN_RE.sub(r"\1***REDACTED***", scrubbed)
     scrubbed = _KV_SECRET_RE.sub(r"\1\2\3***REDACTED***\3", scrubbed)
+    scrubbed = _PREF_KEY_RE.sub("***REDACTED***", scrubbed)
     scrubbed = _WIN_USER_PATH_RE.sub(r"\1***", scrubbed)
     scrubbed = _UNIX_USER_PATH_RE.sub(r"\1***", scrubbed)
     return scrubbed
@@ -54,7 +90,15 @@ def classify_log_module(logger_name: str) -> LogModule:
     lower = logger_name.lower()
     if any(
         kw in lower
-        for kw in ("acquisition", "akshare", "baostock", "normalizer", "provider", "taskmanager")
+        for kw in (
+            "acquisition",
+            "akshare",
+            "baostock",
+            "normalizer",
+            "provider",
+            "taskmanager",
+            "news",
+        )
     ):
         return "acquisition"
     if any(
@@ -64,7 +108,7 @@ def classify_log_module(logger_name: str) -> LogModule:
         return "storage"
     if any(
         kw in lower
-        for kw in ("api", "uvicorn", "fastapi", "auth", "rate_limit", "starlette", "httpx")
+        for kw in ("api", "uvicorn", "fastapi", "auth", "rate_limit", "starlette", "httpx", "llm")
     ):
         return "api"
     return "system"

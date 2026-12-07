@@ -54,10 +54,10 @@ def test_step3_2_unified_version_across_ecosystem() -> None:
     pkg_json = json.loads((PROJECT_ROOT / "web" / "package.json").read_text(encoding="utf-8"))
     lock_json = json.loads((PROJECT_ROOT / "web" / "package-lock.json").read_text(encoding="utf-8"))
 
-    assert APP_VERSION == "0.6.8"
-    assert STEP_VERSION == "0.6.8"
-    assert PEP440_VERSION == "0.6.8"
-    assert SEMVER_VERSION == "0.6.8"
+    assert APP_VERSION == "0.7.7"
+    assert STEP_VERSION == "0.7.7"
+    assert PEP440_VERSION == "0.7.7"
+    assert SEMVER_VERSION == "0.7.7"
 
     assert pyproject["project"]["version"] == PEP440_VERSION
     assert pkg_json["version"] == SEMVER_VERSION

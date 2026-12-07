@@ -27,6 +27,7 @@ from core.entities import (
 )
 from core.exceptions import DataSourceUnavailableError
 from core.market_profile import infer_exchange_code, infer_listing_region
+from core.network_proxy import resolve_httpx_proxy_kwargs
 from core.security import validate_symbol
 
 logger = logging.getLogger("GlobalCatalogSync")
@@ -214,13 +215,13 @@ async def sync_region_exchange_catalog(
         for sec in load_global_catalog_seed()
         if infer_listing_region(sec.symbol, sec.market.value) == reg
     ]
-    client_kwargs: dict[str, Any] = {
+    base_client_kwargs: dict[str, Any] = {
         "timeout": float(timeout_seconds),
         "headers": _DEFAULT_HTTP_HEADERS,
         "follow_redirects": True,
     }
-    if proxy_url:
-        client_kwargs["proxy"] = proxy_url
+    us_proxy_kwargs = resolve_httpx_proxy_kwargs(_NASDAQ_LISTED_URL, proxy_url)
+    tw_proxy_kwargs = resolve_httpx_proxy_kwargs(_TWSE_LISTED_URL, proxy_url)
 
     synced_items: list[Security] = []
     source_used = "builtin_seed"
@@ -228,7 +229,7 @@ async def sync_region_exchange_catalog(
     if reg == "US":
         nasdaq_txt = ""
         other_txt = ""
-        async with httpx.AsyncClient(**client_kwargs) as client:
+        async with httpx.AsyncClient(**base_client_kwargs, **us_proxy_kwargs) as client:
             try:
                 r1 = await client.get(_NASDAQ_LISTED_URL)
                 if r1.status_code == 200 and "Symbol|" in r1.text:
@@ -262,7 +263,7 @@ async def sync_region_exchange_catalog(
     elif reg == "TW":
         twse_rows: list[dict[str, Any]] = []
         tpex_rows: list[dict[str, Any]] = []
-        async with httpx.AsyncClient(**client_kwargs) as client:
+        async with httpx.AsyncClient(**base_client_kwargs, **tw_proxy_kwargs) as client:
             try:
                 r_twse = await client.get(_TWSE_LISTED_URL)
                 if r_twse.status_code == 200:
