@@ -48,15 +48,14 @@ jobs:
       - name: Install backend and run offline quality checks
         run: |
           pip install -e ".[dev]"
-          ruff check src tests config scripts
-          mypy src
+          ruff check config src desktop tests scripts
+          mypy config src desktop
           pytest tests/ -m "not live" --no-cov
 
       - name: Run frontend checks and build assets
         working-directory: web
         run: |
-          npm install
-          npm ci
+          npm ci --no-audit --no-fund
           npx tsc --noEmit
           npm run test
           npm run build

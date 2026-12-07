@@ -29,6 +29,7 @@ from core.exceptions import DataSourceUnavailableError
 from core.market_profile import infer_exchange_code, infer_listing_region
 from core.network_proxy import resolve_httpx_proxy_kwargs
 from core.security import validate_symbol
+from core.version import APP_VERSION
 
 logger = logging.getLogger("GlobalCatalogSync")
 
@@ -40,7 +41,7 @@ _TWSE_LISTED_URL = "https://openapi.twse.com.tw/v1/opendata/t187ap03_L"
 _TPEX_LISTED_URL = "https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap03_O"
 
 _DEFAULT_HTTP_HEADERS = {
-    "User-Agent": "MarketInsightEngine/0.6.3 (desktop-quant-terminal)",
+    "User-Agent": f"MarketInsightEngine/{APP_VERSION} (desktop-quant-terminal)",
     "Accept": "text/plain, application/json, */*",
 }
 

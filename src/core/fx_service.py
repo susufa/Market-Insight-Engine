@@ -27,6 +27,7 @@ import httpx
 from config import get_settings
 from core.network_proxy import resolve_httpx_proxy_kwargs
 from core.security import restrict_local_owner_acl
+from core.version import APP_VERSION
 
 logger = logging.getLogger("core.fx_service")
 
@@ -200,7 +201,7 @@ class FxRateService:
         eff_proxy = proxy_url or self._proxy_url
         client_kwargs: dict[str, Any] = {
             "timeout": 10.0,
-            "headers": {"User-Agent": "MarketInsightEngine/0.7.5"},
+            "headers": {"User-Agent": f"MarketInsightEngine/{APP_VERSION}"},
             "follow_redirects": True,
             **resolve_httpx_proxy_kwargs(OPEN_ER_API_URL, eff_proxy),
         }

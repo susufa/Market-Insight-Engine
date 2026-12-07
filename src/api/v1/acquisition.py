@@ -48,6 +48,7 @@ from core.exceptions import (
 from core.market_profile import check_index_price_plausibility, is_index_symbol
 from core.provider_config import load_provider_secrets, validate_external_api_url
 from core.security import parse_iso_date, validate_date_range, validate_symbol, validate_task_id
+from core.version import APP_VERSION
 
 logger = logging.getLogger("AcquisitionAPI")
 
@@ -1048,7 +1049,7 @@ async def test_provider_connectivity(req: ProviderTestRequest) -> ProviderTestRe
     if proxy_target:
         client_kwargs["proxy"] = proxy_target
 
-    headers: dict[str, str] = {"User-Agent": "MarketInsightEngine-Probe/0.3"}
+    headers: dict[str, str] = {"User-Agent": f"MarketInsightEngine-Probe/{APP_VERSION}"}
     if pid == "custom" and secrets.custom.token:
         headers["Authorization"] = f"Bearer {secrets.custom.token}"
 

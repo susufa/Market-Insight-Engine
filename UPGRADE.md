@@ -27,9 +27,9 @@
    - `src/`（后端全栈源码）
    - `desktop/`（桌面窗体壳源码，含 `desktop/__main__.py`）
    - `web/dist/`（编译后前端静态资产）
-   - `docs/`（含 `docs/CUSTOM_MODEL_PLUGIN_SDK_CN.md`）
-   - `README.md`、`README_CN.md`、`UPGRADE.md`
-3. **同步升级 `runtime/` 与根目录 `MIE_Launcher.exe`**：确保包含完整 `0.7.7` 依赖栈（`tzdata`、`baostock`、`yfinance`、`xgboost`、`lightgbm`、`scikit-learn`、`scipy`、`polars`、`akshare`、`fastapi`、`uvicorn`、`httpx`、`pywebview`）。
+   - `docs/`（含 `docs/CUSTOM_MODEL_PLUGIN_SDK_CN.md` 与 `docs/assets/readme/*.png`）
+   - `README.md`、`README_CN.md`、`UPGRADE.md`、`LICENSE`
+3. **同步升级 `runtime/` 与根目录 `MIE_Launcher.exe`**：确保包含完整 `0.7.7` 依赖栈（`tzdata`、`baostock`、`yfinance`、`xgboost`、`lightgbm`、`scikit-learn`、`scipy`、`polars`、`akshare`、`fastapi`、`uvicorn`、`httpx`、`pywebview`）。如从源码重编前端 `web/dist/`，需准备 `Node.js ^20.19.0 || >= 22.12.0`（推荐 **Node 22 LTS**；Linux/macOS 从 Windows 源码克隆重建时，建议先移除锁文件再执行 `npm install` 以拉取对应平台原生二进制如 `@rolldown/binding-linux-x64-gnu`）。
 
 ### 2. 务必保留的用户资产与 SQLite V7 → V10 无损迁移保障
 - **切勿删除 `data/` 目录**：

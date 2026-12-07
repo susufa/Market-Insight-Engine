@@ -643,7 +643,7 @@ def run_build(
             UPGRADE_MD_TEMPLATE.format(version=APP_VERSION),
             encoding="utf-8",
         )
-    for doc_name in ("README.md", "README_CN.md", ".env.example"):
+    for doc_name in ("README.md", "README_CN.md", "LICENSE", ".env.example"):
         doc_src = repo_root / doc_name
         if doc_src.is_file():
             shutil.copy2(doc_src, staging_dir / doc_name)
@@ -652,6 +652,10 @@ def run_build(
     if sdk_doc_src.is_file():
         (staging_dir / "docs").mkdir(parents=True, exist_ok=True)
         shutil.copy2(sdk_doc_src, staging_dir / "docs" / sdk_doc_src.name)
+
+    readme_assets_src = repo_root / "docs" / "assets" / "readme"
+    if readme_assets_src.is_dir():
+        _copy_clean_tree(readme_assets_src, staging_dir / "docs" / "assets" / "readme")
 
     _copy_clean_tree(repo_root / "src", staging_dir / "src")
     _copy_clean_tree(repo_root / "desktop", staging_dir / "desktop")

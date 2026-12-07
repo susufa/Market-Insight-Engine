@@ -1,6 +1,6 @@
-# Market Insight Engine 自定义量化模型插件 SDK 开发指南（`0.6.7`）
+# Market Insight Engine 自定义量化模型插件 SDK 开发指南（`v0.7.7`）
 
-> 适用版本：`Market Insight Engine >= 0.6.8`  
+> 适用版本：`Market Insight Engine >= 0.6.8`（已针对 **`v0.7.7`** 完成校对）  
 > 插件扫描根目录：`data/models/custom/`  
 > 示例模板：`src/models/templates/example_momentum_plugin.py.template`（启动或扫描时自动同步至 `data/models/custom/example_momentum_plugin.py.template`）
 
@@ -48,8 +48,8 @@ from models.plugin_sdk import (
 
 | 类别 | 明确拦截 / 放行规则 |
 | :--- | :--- |
-| **高危系统/破坏调用** | 严禁 `os.system`、`os.popen`、`os.remove`、`os.unlink`、`os.rmdir`、`shutil.rmtree`、`subprocess`、`ctypes`、`winreg`、`socket`、`eval`、`exec`、`compile`、`__import__`、`importlib`、`open` |
-| **反射与反序列化逃逸** | 严禁 `pickle`、`marshal`、`dill`、`cloudpickle` 及 `__subclasses__`、`__globals__`、`__builtins__`、`__code__` 访问 |
+| **高危系统/破坏调用** | 严禁 `os`、`sys`、`subprocess`、`shutil`、`ctypes`、`winreg`、`socket`、`importlib`、`pty`、`fcntl`、`resource`、`builtins` 模块导入；严禁 `eval`、`exec`、`compile`、`__import__`、`open`、`breakpoint` 内建调用；严禁 `system`/`popen`/`remove`/`unlink`/`rmdir`/`removedirs`/`rmtree`/`execv`/`execl`/`execve`/`spawnl`/`spawnv`/`load_library`/`cdll`/`windll` 属性调用 |
+| **反射与反序列化逃逸** | 严禁 `pickle`、`marshal`、`shelve`、`dill`、`cloudpickle` 及 `__subclasses__`、`__globals__`、`__builtins__`、`__code__`、`__closure__`、`__import__`、`__loader__` 属性访问 |
 | **网络/进程库** | 严禁 `urllib`、`http`、`requests`、`httpx`、`multiprocessing`、`sys` |
 | **推荐允许的纯计算依赖** | `numpy`、`polars`、`pandas`、`scipy`、`sklearn`、`lightgbm`、`xgboost`、`math`、`statistics`、`json`、`typing`、`dataclasses`、`models.plugin_sdk` |
 

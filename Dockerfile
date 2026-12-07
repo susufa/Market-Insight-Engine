@@ -6,7 +6,7 @@ FROM node:22-alpine AS frontend-builder
 WORKDIR /build/web
 
 COPY web/package.json web/package-lock.json ./
-RUN npm install --no-audit --no-fund && npm ci --no-audit --no-fund
+RUN npm ci --no-audit --no-fund
 
 COPY web/ ./
 RUN npx tsc --noEmit && npm run build
@@ -33,6 +33,7 @@ RUN apt-get update \
 
 COPY pyproject.toml README.md LICENSE ./
 COPY config/ ./config/
+COPY desktop/ ./desktop/
 COPY src/ ./src/
 
 RUN pip install --no-cache-dir .
