@@ -2,7 +2,7 @@ import React, { Suspense, useCallback, useEffect, useRef, useState } from 'react
 import { TopBar } from './components/TopBar';
 import { shouldToggleDockOnKeydown } from './components/DockToggleBar';
 import type { DockTabId } from './components/InsightDock';
-import { LeftIconRail, type RailPageId } from './components/MossbeamLayout';
+import { LeftIconRail, type RailPageId } from './components/MossbeamLayout'; import { WindowResizeHandles } from './components/WindowResizeHandles';
 import { LogsPage } from './components/LogsPage';
 import { SmartProgressBar } from './components/SmartProgressBar';
 import { AppErrorBanner } from './components/AppErrorBanner';
@@ -245,6 +245,7 @@ const AppWorkspace: React.FC<{ desktop: UseDesktopWindowResult }> = ({ desktop }
 
   return (
     <div className={desktop.isMinimizing ? 'moss-shell moss-shell--minimizing' : 'moss-shell'}>
+      <WindowResizeHandles enabled={desktop.isDesktop && desktop.resizable && !desktop.isWindowMaximized} onStartResize={desktop.handleStartWindowResize} />
       <LeftIconRail activePage={activePage} onSelectPage={navigateToPage} onOpenLogs={handleOpenLogsPage} unreadLogErrors={unreadLogErrors} />
 
       <div className="moss-main">
@@ -372,8 +373,7 @@ const AppWorkspace: React.FC<{ desktop: UseDesktopWindowResult }> = ({ desktop }
 
 export const App: React.FC = () => {
   const desktop = useDesktopWindow();
-  if (!desktop.contextReady) return null;
-  return <AppWorkspace desktop={desktop} />;
+  return desktop.contextReady ? <AppWorkspace desktop={desktop} /> : null;
 };
 
 export default App;

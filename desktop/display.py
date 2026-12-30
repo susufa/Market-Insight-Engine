@@ -42,6 +42,10 @@ _SWP_NOACTIVATE = 0x0010
 _SWP_FRAMECHANGED = 0x0020
 _WM_NCLBUTTONDOWN = 0x00A1
 _HTCAPTION = 2
+_VK_LBUTTON = 0x01
+RESIZE_DIRECTIONS: frozenset[str] = frozenset(
+    {"n", "s", "e", "w", "ne", "nw", "se", "sw"}
+)
 _IMAGE_ICON = 1
 _LR_LOADFROMFILE = 0x0010
 _WM_SETICON = 0x0080
@@ -349,11 +353,90 @@ def compute_drag_restore_rect(
     return (new_x, new_y, rw, rh)
 
 
+def _configure_user32_signatures(user32: Any) -> None:
+    """Apply 64-bit-safe ctypes signatures only to real Win32 functions (skip test mocks)."""
+    specs: tuple[tuple[str, list[Any], Any], ...] = (
+        ("GetWindowRect", [wintypes.HWND, ctypes.POINTER(_RECT)], wintypes.BOOL),
+        (
+            "SetWindowPos",
+            [
+                wintypes.HWND,
+                wintypes.HWND,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                wintypes.UINT,
+            ],
+            wintypes.BOOL,
+        ),
+        ("GetCursorPos", [ctypes.POINTER(_POINT)], wintypes.BOOL),
+        ("IsZoomed", [wintypes.HWND], wintypes.BOOL),
+        ("GetAncestor", [wintypes.HWND, wintypes.UINT], wintypes.HWND),
+        ("GetWindowLongW", [wintypes.HWND, ctypes.c_int], ctypes.c_long),
+        ("SetWindowLongW", [wintypes.HWND, ctypes.c_int, ctypes.c_long], ctypes.c_long),
+        (
+            "PostMessageW",
+            [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM],
+            wintypes.BOOL,
+        ),
+        ("GetAsyncKeyState", [ctypes.c_int], ctypes.c_short),
+    )
+    for name, argtypes, restype in specs:
+        fn = getattr(user32, name, None)
+        if fn is not None and hasattr(fn, "argtypes"):
+            with contextlib.suppress(Exception):
+                fn.argtypes = argtypes
+                fn.restype = restype
+
+
+def compute_resized_rect(
+    start_rect: tuple[int, int, int, int],
+    start_cursor: tuple[int, int],
+    cur_cursor: tuple[int, int],
+    direction: str,
+    *,
+    min_width: int = 1024,
+    min_height: int = 640,
+) -> tuple[int, int, int, int]:
+    """Compute physical `(x, y, w, h)` while dragging an edge or corner resize handle."""
+    sx, sy, sw, sh = start_rect
+    dx = int(cur_cursor[0]) - int(start_cursor[0])
+    dy = int(cur_cursor[1]) - int(start_cursor[1])
+    eff_min_w = max(1, int(min_width))
+    eff_min_h = max(1, int(min_height))
+    left, top, right, bottom = sx, sy, sx + sw, sy + sh
+
+    if "e" in direction:
+        right = max(left + eff_min_w, right + dx)
+    if "w" in direction:
+        left = min(right - eff_min_w, left + dx)
+    if "s" in direction:
+        bottom = max(top + eff_min_h, bottom + dy)
+    if "n" in direction:
+        top = min(bottom - eff_min_h, top + dy)
+    return (left, top, right - left, bottom - top)
+
+
+def is_left_mouse_button_down() -> bool:
+    """Return True if the physical primary mouse button is currently held down."""
+    if sys.platform != "win32":
+        return False
+    user32 = ctypes.windll.user32
+    _configure_user32_signatures(user32)
+    with contextlib.suppress(Exception):
+        fn = getattr(user32, "GetAsyncKeyState", None)
+        if callable(fn):
+            return bool(int(fn(_VK_LBUTTON)) & 0x8000)
+    return False
+
+
 def get_window_rect_physical(hwnd: int) -> tuple[int, int, int, int] | None:
     """Read physical `(x, y, width, height)` for `hwnd` via Win32 `GetWindowRect`."""
     if sys.platform != "win32" or hwnd <= 0:
         return None
     user32 = ctypes.windll.user32
+    _configure_user32_signatures(user32)
     rect = _RECT()
     with contextlib.suppress(Exception):
         if bool(user32.GetWindowRect(hwnd, ctypes.byref(rect))):
@@ -368,6 +451,7 @@ def set_window_pos_physical(hwnd: int, x: int, y: int, w: int, h: int) -> bool:
     if sys.platform != "win32" or hwnd <= 0:
         return False
     user32 = ctypes.windll.user32
+    _configure_user32_signatures(user32)
     with contextlib.suppress(Exception):
         return bool(
             user32.SetWindowPos(
@@ -388,6 +472,7 @@ def get_cursor_pos_physical() -> tuple[int, int] | None:
     if sys.platform != "win32":
         return None
     user32 = ctypes.windll.user32
+    _configure_user32_signatures(user32)
     pt = _POINT()
     with contextlib.suppress(Exception):
         if bool(user32.GetCursorPos(ctypes.byref(pt))):
@@ -478,6 +563,7 @@ def begin_native_window_drag(hwnd: int) -> bool:
     if sys.platform != "win32" or hwnd <= 0:
         return False
     user32 = ctypes.windll.user32
+    _configure_user32_signatures(user32)
     with contextlib.suppress(Exception):
         target_hwnd = resolve_root_hwnd(hwnd)
         lparam = 0
@@ -687,6 +773,31 @@ def compute_frameless_window_style(style: int) -> int:
     return (style & ~(_WS_THICKFRAME | _WS_MAXIMIZEBOX)) | _WS_MINIMIZEBOX | _WS_SYSMENU
 
 
+def ensure_frameless_taskbar_style(window: Any) -> bool:
+    """Preserve `WS_MINIMIZEBOX | WS_SYSMENU` on frameless WinForms windows without thick border."""
+    if sys.platform != "win32" or window is None:
+        return False
+    hwnd = _extract_hwnd(window)
+    if not hwnd:
+        return False
+    user32 = ctypes.windll.user32
+    _configure_user32_signatures(user32)
+    style = int(user32.GetWindowLongW(hwnd, _GWL_STYLE))
+    new_style = style | _WS_MINIMIZEBOX | _WS_SYSMENU
+    if new_style != style:
+        user32.SetWindowLongW(hwnd, _GWL_STYLE, new_style)
+        user32.SetWindowPos(
+            hwnd,
+            0,
+            0,
+            0,
+            0,
+            0,
+            _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOZORDER | _SWP_NOACTIVATE | _SWP_FRAMECHANGED,
+        )
+    return True
+
+
 def strip_resizable_frame(window: Any) -> bool:
     """
     Verify and clear `WS_THICKFRAME | WS_MAXIMIZEBOX` while keeping `WS_MINIMIZEBOX | WS_SYSMENU`
@@ -700,6 +811,7 @@ def strip_resizable_frame(window: Any) -> bool:
         return False
 
     user32 = ctypes.windll.user32
+    _configure_user32_signatures(user32)
     style = int(user32.GetWindowLongW(hwnd, _GWL_STYLE))
     new_style = compute_frameless_window_style(style)
     if new_style != style:

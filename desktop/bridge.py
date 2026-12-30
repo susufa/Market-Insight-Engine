@@ -13,23 +13,27 @@ import logging
 import os
 import sys
 import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 from desktop.display import (
+    RESIZE_DIRECTIONS,
     WindowGeometry,
     _extract_hwnd,
     begin_native_window_drag,
     clamp_rect_to_monitors,
     clamp_window_to_visible_monitors,
     compute_drag_restore_rect,
+    compute_resized_rect,
     detect_monitor_metrics_for_hwnd,
     detect_primary_monitor_metrics,
     dispatch_window_ui_thread,
     enum_monitor_work_rects,
     get_cursor_pos_physical,
     get_window_rect_physical,
+    is_left_mouse_button_down,
     is_window_zoomed,
     resolve_root_hwnd,
     set_window_pos_physical,
@@ -96,6 +100,7 @@ class JsApi:
         self._state_lock = threading.RLock()
         self._closing = False
         self._shutdown_thread: threading.Thread | None = None
+        self._resize_stop: threading.Event | None = None
 
     def attach_window(self, window: Any) -> None:
         """Bind active pywebview Window handle after creation."""
@@ -325,6 +330,7 @@ class JsApi:
         work area of the monitor currently hosting the desktop window.
         """
         with self._state_lock:
+            self._cancel_active_resize_locked()
             win = self._window
             hwnd = _extract_hwnd(win)
             metrics = (
@@ -389,6 +395,76 @@ class JsApi:
                 "height": res_h,
             }
 
+    def _cancel_active_resize_locked(self) -> None:
+        if self._resize_stop is not None:
+            self._resize_stop.set()
+            self._resize_stop = None
+
+    def start_window_resize(self, direction: str) -> dict[str, Any]:
+        """Resize frameless window smoothly along any edge or corner using physical cursor delta."""
+        norm_dir = str(direction or "").strip().lower()
+        if norm_dir not in RESIZE_DIRECTIONS:
+            return {"ok": False, "reason": "invalid_direction"}
+        with self._state_lock:
+            if not self._persisted_state.resizable or self._is_maximized or self._closing:
+                return {"ok": False, "reason": "resize_disabled"}
+            win = self._window
+            hwnd = _extract_hwnd(win)
+            if hwnd <= 0:
+                return {"ok": False, "reason": "no_hwnd"}
+            start_rect = get_window_rect_physical(hwnd)
+            start_cursor = get_cursor_pos_physical()
+            if start_rect is None or start_cursor is None:
+                return {"ok": False, "reason": "geometry_unavailable"}
+            metrics = detect_monitor_metrics_for_hwnd(hwnd)
+            eff_dpi = max(0.75, float(metrics.dpi_scale))
+            min_w = max(640, int(round(MIN_WINDOW_WIDTH * eff_dpi)))
+            min_h = max(420, int(round(MIN_WINDOW_HEIGHT * eff_dpi)))
+            self._cancel_active_resize_locked()
+            stop_ev = threading.Event()
+            self._resize_stop = stop_ev
+
+        def _track_resize() -> None:
+            last_rect = start_rect
+            try:
+                while not stop_ev.is_set():
+                    if not is_left_mouse_button_down():
+                        break
+                    cur = get_cursor_pos_physical()
+                    if cur is not None:
+                        next_rect = compute_resized_rect(
+                            start_rect,
+                            start_cursor,
+                            cur,
+                            norm_dir,
+                            min_width=min_w,
+                            min_height=min_h,
+                        )
+                        if next_rect != last_rect:
+                            nx, ny, nw, nh = next_rect
+                            set_window_pos_physical(hwnd, nx, ny, nw, nh)
+                            last_rect = next_rect
+                    time.sleep(0.008)
+            finally:
+                with self._state_lock:
+                    if self._resize_stop is stop_ev:
+                        self._resize_stop = None
+                    if (
+                        not self._closing
+                        and not self._is_maximized
+                        and last_rect[0] > -16000
+                        and last_rect[1] > -16000
+                    ):
+                        self._restore_geometry = last_rect
+                        self._persist_locked()
+
+        threading.Thread(
+            target=_track_resize,
+            name="mie-window-resize",
+            daemon=True,
+        ).start()
+        return {"ok": True, "direction": norm_dir}
+
     def start_window_drag(
         self,
         cursor_ratio_x: float = 0.5,
@@ -399,6 +475,7 @@ class JsApi:
         if needed, then hand off native drag to Win32 via non-blocking `PostMessageW`.
         """
         with self._state_lock:
+            self._cancel_active_resize_locked()
             win = self._window
             hwnd = _extract_hwnd(win)
             if self._is_maximized:
@@ -542,6 +619,7 @@ class JsApi:
             if self._closing:
                 return {"ok": True}
             self._closing = True
+            self._cancel_active_resize_locked()
             win = self._window
             tray = self._tray
             if _extract_hwnd(win) > 0:

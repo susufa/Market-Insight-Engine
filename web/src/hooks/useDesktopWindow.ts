@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { setRuntimeApiToken } from '../api';
-import type { DesktopContextPayload, DesktopPreferences } from '../types';
+import type { DesktopContextPayload, DesktopPreferences, WindowResizeDirection } from '../types';
 
 export interface DesktopWindowBridge {
   getDesktopContext: () => Promise<DesktopContextPayload | null>;
@@ -8,6 +8,7 @@ export interface DesktopWindowBridge {
   minimizeToTray: () => Promise<boolean>;
   toggleMaximize: () => Promise<boolean | null>;
   startWindowDrag: (cursorRatioX: number, cursorOffsetY: number) => Promise<boolean | null>;
+  startWindowResize: (direction: WindowResizeDirection) => Promise<boolean>;
   syncWindowState: () => Promise<boolean | null>;
   updatePreferences: (prefs: DesktopPreferences) => Promise<{
     close_to_tray?: boolean;
@@ -33,6 +34,7 @@ export interface UseDesktopWindowResult {
   handleMinimizeToTray: () => void;
   handleToggleMaximize: () => void;
   handleStartWindowDrag: (cursorRatioX: number, cursorOffsetY: number) => void;
+  handleStartWindowResize: (direction: WindowResizeDirection) => void;
   handleCloseWindow: (force?: boolean) => void;
   updateDesktopPreferences: (prefs: DesktopPreferences) => Promise<void>;
   applyWindowPreset: (preset: 'compact' | 'standard' | 'large') => Promise<void>;
@@ -77,6 +79,12 @@ export const desktopWindowBridge: DesktopWindowBridge = {
     if (typeof dragFn !== 'function') return null;
     const res = await dragFn(cursorRatioX, cursorOffsetY);
     return typeof res?.is_maximized === 'boolean' ? res.is_maximized : null;
+  },
+  async startWindowResize(direction: WindowResizeDirection): Promise<boolean> {
+    const resizeFn = window.pywebview?.api?.start_window_resize;
+    if (typeof resizeFn !== 'function') return false;
+    const res = await resizeFn(direction);
+    return Boolean(res?.ok);
   },
   async syncWindowState(): Promise<boolean | null> {
     const syncFn = window.pywebview?.api?.sync_window_state;
@@ -319,6 +327,10 @@ export function useDesktopWindow(): UseDesktopWindowResult {
     });
   }, []);
 
+  const handleStartWindowResize = useCallback((direction: WindowResizeDirection) => {
+    void desktopWindowBridge.startWindowResize(direction);
+  }, []);
+
   const handleCloseWindow = useCallback((force = false) => {
     void desktopWindowBridge.closeWindow(force);
   }, []);
@@ -357,6 +369,7 @@ export function useDesktopWindow(): UseDesktopWindowResult {
     handleMinimizeToTray,
     handleToggleMaximize,
     handleStartWindowDrag,
+    handleStartWindowResize,
     handleCloseWindow,
     updateDesktopPreferences,
     applyWindowPreset,

@@ -16,4 +16,4 @@ export * from './types/eventStudy';
 export * from './types/alerts';
 export * from './types/fundamentals';
 export * from './types/metrics';
-import './types/desktop';
+export * from './types/desktop';

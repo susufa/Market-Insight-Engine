@@ -32,6 +32,7 @@ from desktop.display import (
     compute_window_geometry,
     detect_primary_monitor_metrics,
     enable_per_monitor_dpi_awareness,
+    ensure_frameless_taskbar_style,
     enum_monitor_work_rects,
     resolve_desktop_icon_path,
     set_process_app_user_model_id,
@@ -727,7 +728,9 @@ def main(argv: list[str] | None = None) -> int:
         js_api.attach_window(window)
 
         def _on_shown() -> None:
-            if not saved_state.resizable:
+            if saved_state.resizable:
+                ensure_frameless_taskbar_style(window)
+            else:
                 strip_resizable_frame(window)
             apply_window_icon(window, icon_path)
             if start_maximized and js_api is not None and not js_api._is_maximized:

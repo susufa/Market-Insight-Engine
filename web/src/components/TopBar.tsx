@@ -793,7 +793,7 @@ export const TopBar: React.FC<TopBarProps> = ({
         />
       </div>
 
-      <div className="moss-topbar__right" data-no-drag="true">
+      <div className="moss-topbar__right">
         <Tooltip content={t('top.colorSchemeTitle')} side="bottom">
           <button
             type="button"

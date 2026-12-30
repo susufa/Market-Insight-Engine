@@ -198,7 +198,6 @@ export const TopbarIndexStrip: React.FC<TopbarIndexStripProps> = ({
   return (
     <div
       className="moss-index-strip"
-      data-no-drag="true"
       data-testid="topbar-index-strip"
       role="region"
       aria-label={t('top.indicesAria')}
@@ -209,7 +208,7 @@ export const TopbarIndexStrip: React.FC<TopbarIndexStripProps> = ({
         data-testid="topbar-index-viewport"
       >
         {indices.length === 0 ? (
-          <div className="moss-index-strip__empty" data-testid="topbar-indices-empty">
+          <div className="moss-index-strip__empty" data-no-drag="true" data-testid="topbar-indices-empty">
             <span className="text-[length:var(--text-xs)] text-[var(--ink-faint)]">
               {t('top.indicesEmptyHint')}
             </span>
@@ -229,6 +228,7 @@ export const TopbarIndexStrip: React.FC<TopbarIndexStripProps> = ({
             <div
               key={item.symbol}
               className="moss-index-tab"
+              data-no-drag="true"
               data-testid="topbar-index-cell"
               data-symbol={item.symbol}
               data-active={selectedSymbol === item.symbol}
@@ -282,6 +282,7 @@ export const TopbarIndexStrip: React.FC<TopbarIndexStripProps> = ({
         ref={addBtnRef}
         type="button"
         className="moss-index-add"
+        data-no-drag="true"
         data-testid="topbar-index-add-btn"
         data-open={pickerOpen}
         aria-label={t('top.indexAddTitle')}

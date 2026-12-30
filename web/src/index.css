@@ -3007,6 +3007,21 @@
     cursor: grab;
   }
 
+  .window-resize-handle {
+    position: fixed;
+    z-index: 9999;
+    user-select: none;
+    touch-action: none;
+  }
+  .window-resize-handle--n { top: 0; left: 10px; right: 10px; height: 4px; cursor: ns-resize; }
+  .window-resize-handle--s { bottom: 0; left: 10px; right: 10px; height: 5px; cursor: ns-resize; }
+  .window-resize-handle--e { right: 0; top: 10px; bottom: 10px; width: 5px; cursor: ew-resize; }
+  .window-resize-handle--w { left: 0; top: 10px; bottom: 10px; width: 5px; cursor: ew-resize; }
+  .window-resize-handle--nw { top: 0; left: 0; width: 10px; height: 10px; cursor: nwse-resize; }
+  .window-resize-handle--ne { top: 0; right: 0; width: 10px; height: 10px; cursor: nesw-resize; }
+  .window-resize-handle--sw { bottom: 0; left: 0; width: 10px; height: 10px; cursor: nesw-resize; }
+  .window-resize-handle--se { bottom: 0; right: 0; width: 10px; height: 10px; cursor: nwse-resize; }
+
   .moss-topbar[data-desktop="true"]:active {
     cursor: grabbing;
   }

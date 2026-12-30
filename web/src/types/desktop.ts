@@ -1,6 +1,8 @@
 // Domain types split from web/src/types.ts (v0.11.5)
 import type { DesktopContextPayload, DesktopPreferences } from './system';
 
+export type WindowResizeDirection = 'n' | 's' | 'e' | 'w' | 'ne' | 'nw' | 'se' | 'sw';
+
 declare global {
   interface Window {
     pywebview?: {
@@ -16,6 +18,9 @@ declare global {
           cursorRatioX?: number,
           cursorOffsetY?: number,
         ) => Promise<{ ok?: boolean; is_maximized?: boolean }>;
+        start_window_resize?: (
+          direction: WindowResizeDirection,
+        ) => Promise<{ ok?: boolean; direction?: string; reason?: string }>;
         sync_window_state?: () => Promise<{ ok?: boolean; is_maximized?: boolean }>;
         update_desktop_preferences?: (
           prefs: DesktopPreferences,

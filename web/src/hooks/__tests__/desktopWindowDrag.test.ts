@@ -213,9 +213,12 @@ describe('TopBar native window drag & useDesktopWindow sync (v0.8.7)', () => {
     expect(classes.some((c) => c.includes('btn--icon'))).toBe(true);
     expect(classes.some((c) => c.includes('btn--primary'))).toBe(true);
 
-    // Also render full HTML to confirm TopbarIndexStrip & WatchlistPopover carry data-no-drag="true"
+    // Also render full HTML to confirm interactive controls inside TopbarIndexStrip & WatchlistPopover carry data-no-drag="true"
+    // while the outer strip container remains draggable across empty header space.
     const html = renderToStaticMarkup(tree);
-    expect(html).toContain('class="moss-index-strip" data-no-drag="true" data-testid="topbar-index-strip"');
+    expect(html).toContain('class="moss-index-strip" data-testid="topbar-index-strip"');
+    expect(html).toContain('data-no-drag="true" data-testid="topbar-index-add-btn"');
+    expect(html).toContain('data-no-drag="true" data-testid="topbar-indices-empty"');
     expect(html).toContain('data-testid="topbar-watchlist-btn" data-no-drag="true"');
     expect(html).not.toContain('pywebview-' + 'drag-region');
     expect(html).not.toContain('moss-topbar_' + '_drag');
