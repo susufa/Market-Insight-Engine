@@ -1,7 +1,8 @@
 # ==============================================================================
 # Stage 1: Frontend Asset Builder (Node 22 Alpine + Vite)
+# Refresh digest with: docker buildx imagetools inspect node:22-alpine
 # ==============================================================================
-FROM node:22-alpine AS frontend-builder
+FROM node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400 AS frontend-builder
 
 WORKDIR /build/web
 
@@ -13,8 +14,9 @@ RUN npx tsc --noEmit && npm run build
 
 # ==============================================================================
 # Stage 2: Minimal Python Runtime (FastAPI + LightGBM + DuckDB + Static UI)
+# Refresh digest with: docker buildx imagetools inspect python:3.11.9-slim
 # ==============================================================================
-FROM python:3.11-slim AS runtime
+FROM python:3.11.9-slim@sha256:8fb099199b9f2d70342674bd9dbccd3ed03a258f26bbd1d556822c6dfc60c317 AS runtime
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -33,6 +35,8 @@ RUN apt-get update \
 
 COPY pyproject.toml README.md LICENSE ./
 COPY config/ ./config/
+# desktop/ (pure-Python, ~163 KB) is copied only to satisfy pyproject.toml's package declaration;
+# pywebview stays excluded in this headless server image because .[desktop] is not installed.
 COPY desktop/ ./desktop/
 COPY src/ ./src/
 
@@ -42,8 +46,9 @@ COPY --from=frontend-builder /build/web/dist /app/web/dist
 
 RUN groupadd --gid 10001 mie \
     && useradd --uid 10001 --gid 10001 --shell /usr/sbin/nologin --create-home mie \
-    && mkdir -p /app/data /app/.cache/logs /app/.cache/runtime \
-    && chown -R mie:mie /app
+    && mkdir -p /app/data /app/.cache/runtime /app/logs \
+    && chmod -R a+rX /app \
+    && chown -R mie:mie /app/data /app/.cache /app/logs
 
 USER mie
 

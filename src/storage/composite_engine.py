@@ -9,11 +9,15 @@ HDD-tuned SQLite WAL metadata with atomic commits and crash recovery.
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
+import threading
+import time
 from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, date, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, TypeVar
 
 import polars as pl
 
@@ -23,23 +27,30 @@ from core.entities import (
     AdjustmentEvent,
     AdjustType,
     DataOrigin,
-    DataRevisionRecord,
     MarketBar,
-    RawResponseArchive,
     Security,
     Timeframe,
 )
 from core.exceptions import StorageError
+from core.executors import resolve_io_worker_count
 from core.interfaces.storage import BaseStorageEngine, MarketDatasetReader
 from core.security import validate_symbol
+from storage.composite_maintenance import CompositeMaintenanceMixin
 from storage.duckdb_engine import DuckDBEngine
 from storage.intraday_store import IntradayHotStore
-from storage.parquet_manager import BAR_SCHEMA, CompactionReport, ParquetStorageManager
-from storage.read_cache import CACHE_PREFIX_OVERVIEW, CACHE_PREFIX_STORAGE, ShortTTLCache
+from storage.parquet_manager import BAR_SCHEMA, ParquetStorageManager
+from storage.read_cache import (
+    CACHE_PREFIX_OVERVIEW,
+    CACHE_PREFIX_STORAGE,
+    EpochMaterializedCache,
+    ShortTTLCache,
+)
 from storage.sqlite_meta import SQLiteMetadataManager
 from storage.write_queue import SequentialWriteQueue
 
 logger = logging.getLogger(__name__)
+
+_T = TypeVar("_T")
 
 
 def _coerce_bound_datetime(value: date | datetime | str | None, *, is_end: bool) -> datetime | None:
@@ -62,7 +73,7 @@ def _coerce_bound_datetime(value: date | datetime | str | None, *, is_end: bool)
     return parsed_dt.replace(tzinfo=UTC) if parsed_dt.tzinfo is None else parsed_dt.astimezone(UTC)
 
 
-class CompositeStorageEngine(BaseStorageEngine, MarketDatasetReader):
+class CompositeStorageEngine(CompositeMaintenanceMixin, BaseStorageEngine, MarketDatasetReader):
     """
     Local storage engine orchestrator combining:
     - ParquetStorageManager: Hot/Cold tiered Parquet + legacy compatibility.
@@ -77,6 +88,7 @@ class CompositeStorageEngine(BaseStorageEngine, MarketDatasetReader):
         meta_db_path: Path | None = None,
         *,
         io_profile: Literal["hdd", "ssd", "auto"] | None = None,
+        io_executor: ThreadPoolExecutor | None = None,
     ) -> None:
         settings = get_settings()
         self.data_root = data_root or settings.data_root
@@ -96,6 +108,22 @@ class CompositeStorageEngine(BaseStorageEngine, MarketDatasetReader):
             else self.configured_io_profile
         )
         self.disk_quota_gb = settings.storage_disk_quota_gb
+        self._owns_io_executor: bool = io_executor is None
+        self._io_executor_workers: int = resolve_io_worker_count(
+            settings, effective_io_profile=self.effective_io_profile
+        )
+        self._io_executor: ThreadPoolExecutor | None = io_executor
+        self._write_epoch: int = 0
+        self._epoch_lock = threading.Lock()
+        self.epoch_cache = EpochMaterializedCache(
+            maxsize=settings.cache_max_size,
+            ttl_seconds=settings.cache_ttl_seconds,
+        )
+        self._quota_writes_since_check: int = 0
+        self._quota_bytes_delta: int = 0
+        self._quota_cached_bytes: int | None = None
+        self._quota_last_check_mono: float = 0.0
+        self._quota_refresh_running: bool = False
 
         self.parquet = ParquetStorageManager(
             production_dir=self.production_dir,
@@ -138,10 +166,36 @@ class CompositeStorageEngine(BaseStorageEngine, MarketDatasetReader):
 
     @property
     def read_cache(self) -> ShortTTLCache:
-        """Return shared thread-safe 30s short TTL metadata read cache."""
+        """Return shared thread-safe short-TTL metadata read cache."""
         return self.sqlite.read_cache
 
+    @property
+    def write_epoch(self) -> int:
+        """Monotonic counter incremented on every effective storage mutation."""
+        return self._write_epoch
+
+    def bump_write_epoch(self) -> int:
+        with self._epoch_lock:
+            self._write_epoch += 1
+            return self._write_epoch
+
+    def _ensure_io_executor(self) -> ThreadPoolExecutor:
+        if self._io_executor is None:
+            self._io_executor = ThreadPoolExecutor(
+                max_workers=self._io_executor_workers,
+                thread_name_prefix="mie-storage-io",
+            )
+            self._owns_io_executor = True
+        return self._io_executor
+
+    async def _run_io(self, fn: Callable[..., _T], *args: Any, **kwargs: Any) -> _T:
+        loop = asyncio.get_running_loop()
+        pool = self._ensure_io_executor()
+        call = functools.partial(fn, *args, **kwargs) if (args or kwargs) else fn
+        return await loop.run_in_executor(pool, call)
+
     def _notify_post_write(self, symbol: str, timeframe: Timeframe) -> None:
+        self.bump_write_epoch()
         self.sqlite.read_cache.invalidate_prefix(CACHE_PREFIX_OVERVIEW)
         self.sqlite.read_cache.invalidate_prefix(CACHE_PREFIX_STORAGE)
         for cb in self._post_write_callbacks:
@@ -174,8 +228,8 @@ class CompositeStorageEngine(BaseStorageEngine, MarketDatasetReader):
 
         await self.sqlite.connect()
         await self.sqlite.sync_securities_from_coverage()
-        self.duckdb.connect()
-        self.parquet.cleanup_temp_files()
+        await self._run_io(self.duckdb.connect)
+        await self._run_io(self.parquet.cleanup_temp_files)
         if self.effective_io_profile == "hdd":
             self.write_queue.start()
         self._initialised = True
@@ -200,6 +254,10 @@ class CompositeStorageEngine(BaseStorageEngine, MarketDatasetReader):
             try:
                 await self.sqlite.close()
             finally:
+                if self._owns_io_executor and self._io_executor is not None:
+                    self._io_executor.shutdown(wait=True, cancel_futures=False)
+                    self._io_executor = None
+                self.epoch_cache.clear()
                 self._initialised = False
 
     # ------------------------------------------------------------------ #
@@ -248,7 +306,7 @@ class CompositeStorageEngine(BaseStorageEngine, MarketDatasetReader):
                 overwrite_existing=overwrite_existing,
                 immediate=True,
             )
-            self._warn_if_quota_exceeded()
+            self._warn_if_quota_exceeded(approx_rows=written)
             return written
 
         if self.effective_io_profile == "hdd":
@@ -257,11 +315,12 @@ class CompositeStorageEngine(BaseStorageEngine, MarketDatasetReader):
                 overwrite_existing=overwrite_existing,
                 immediate=not deferred,
             )
-            self._warn_if_quota_exceeded()
+            self._warn_if_quota_exceeded(approx_rows=written)
             return written
 
-        # Direct SSD path
-        write_res = self.parquet.write_bars_atomic_with_revision(
+        # Direct SSD path offloaded cleanly off event loop without post-write full rescan
+        write_res = await self._run_io(
+            self.parquet.write_bars_atomic_with_revision,
             bars=bars,
             timeframe=timeframe,
             overwrite_existing=overwrite_existing,
@@ -278,43 +337,162 @@ class CompositeStorageEngine(BaseStorageEngine, MarketDatasetReader):
         )
         merged_end = max(existing_end, batch_end) if existing_end is not None else batch_end
 
-        try:
-            total_rows = len(self.parquet.read_bars(symbol, timeframe, merged_start, merged_end))
-        except Exception:
-            total_rows = new_rows_count
+        if overwrite_existing:
+            total_rows = int(getattr(write_res, "total_rows", 0) or new_rows_count)
+            if total_rows <= 0:
+                prior = await self.sqlite.get_coverage_row_count(symbol, timeframe)
+                total_rows = prior if prior > 0 else new_rows_count
+        else:
+            prior = await self.sqlite.get_coverage_row_count(symbol, timeframe)
+            total_rows = prior + new_rows_count if prior > 0 else new_rows_count
 
         async with self.sqlite.batch_transaction():
-            await self.sqlite.update_coverage(
-                symbol=symbol,
-                timeframe=timeframe,
-                start_date=merged_start,
-                end_date=merged_end,
-                row_count=total_rows,
-                file_path=file_path,
-                file_hash=file_hash,
-                quality_status="PASS",
-            )
+            if not getattr(write_res, "no_op", False) and file_hash:
+                await self.sqlite.update_coverage(
+                    symbol=symbol,
+                    timeframe=timeframe,
+                    start_date=merged_start,
+                    end_date=merged_end,
+                    row_count=total_rows,
+                    file_path=file_path,
+                    file_hash=file_hash,
+                    quality_status="PASS",
+                )
             if write_res.revision is not None:
                 await self.sqlite.insert_data_revision_record(write_res.revision)
 
         self._notify_post_write(symbol, timeframe)
-        self._warn_if_quota_exceeded()
-        return new_rows_count
+        self._warn_if_quota_exceeded(approx_rows=new_rows_count)
+        return int(new_rows_count)
 
-    def _warn_if_quota_exceeded(self) -> None:
-        """Emit non-fatal soft quota alert if total local storage exceeds disk_quota_gb."""
+    async def write_bars_batch(
+        self,
+        batches: list[list[MarketBar]],
+        *,
+        overwrite_existing: bool = False,
+        deferred: bool = False,
+    ) -> list[int | Exception]:
+        """Persist multiple single-symbol bar batches with per-batch receipts (B01)."""
+        if not batches:
+            return []
+        non_empty_indices: list[int] = []
+        valid_batches: list[list[MarketBar]] = []
+        results: list[int | Exception] = [0] * len(batches)
+        for idx, bars in enumerate(batches):
+            if not bars:
+                continue
+            try:
+                symbol = validate_symbol(bars[0].symbol)
+                timeframe = bars[0].timeframe
+                for b in bars:
+                    if validate_symbol(b.symbol) != symbol or b.timeframe != timeframe:
+                        raise StorageError(
+                            f"write_bars_batch requires uniform symbol/timeframe per item, "
+                            f"got {b.symbol} vs {symbol} and {b.timeframe} vs {timeframe}"
+                        )
+                non_empty_indices.append(idx)
+                valid_batches.append(bars)
+            except Exception as exc:
+                results[idx] = exc
+
+        if not valid_batches:
+            return results
+
+        use_queue = self.effective_io_profile == "hdd" or any(
+            b[0].timeframe.is_intraday() for b in valid_batches
+        )
+        if use_queue:
+            outcomes = await self.write_queue.enqueue_batch_async(
+                valid_batches,
+                overwrite_existing=overwrite_existing,
+                immediate=not deferred,
+            )
+            total_written = 0
+            for idx, outcome in zip(non_empty_indices, outcomes, strict=True):
+                results[idx] = outcome
+                if isinstance(outcome, int):
+                    total_written += outcome
+            if total_written > 0:
+                self._warn_if_quota_exceeded(approx_rows=total_written)
+            return results
+
+        for idx, bars in zip(non_empty_indices, valid_batches, strict=True):
+            try:
+                results[idx] = await self.write_bars(
+                    bars,
+                    overwrite_existing=overwrite_existing,
+                    deferred=deferred,
+                )
+            except Exception as exc:
+                results[idx] = exc
+        return results
+
+    def _warn_if_quota_exceeded(self, *, approx_rows: int = 0) -> None:
+        """
+        Check soft disk quota using incremental in-memory counters and throttled
+        background stats reconciliation (zero synchronous per-write `rglob` walks).
+        """
         try:
-            stats = self.parquet.get_storage_stats(meta_db_path=self.meta_db_path)
-            used_gb = float(stats["total_size_gb"])
-            if used_gb > self.disk_quota_gb:
+            self._quota_writes_since_check += 1
+            self._quota_bytes_delta += max(0, int(approx_rows)) * 96
+            quota_bytes = self.disk_quota_gb * (1024.0**3)
+            if (
+                self._quota_cached_bytes is not None
+                and (self._quota_cached_bytes + self._quota_bytes_delta) > quota_bytes
+            ):
+                used_gb = (self._quota_cached_bytes + self._quota_bytes_delta) / (1024.0**3)
                 logger.warning(
                     "Storage soft quota exceeded: %.3f GB used vs %.2f GB limit. "
                     "Consider running compaction or expanding MIE_STORAGE_DISK_QUOTA_GB.",
                     used_gb,
                     self.disk_quota_gb,
                 )
-        except Exception:
-            pass
+
+            now_mono = time.monotonic()
+            should_reconcile = (
+                self._quota_cached_bytes is None and self._quota_writes_since_check >= 64
+            ) or (
+                self._quota_writes_since_check >= 256
+                or self._quota_bytes_delta >= 64 * 1024 * 1024
+                or (
+                    (now_mono - self._quota_last_check_mono) >= 120.0
+                    and self._quota_writes_since_check >= 16
+                )
+            )
+            if not should_reconcile or self._quota_refresh_running:
+                return
+
+            self._quota_refresh_running = True
+            self._quota_last_check_mono = now_mono
+            self._quota_writes_since_check = 0
+            self._quota_bytes_delta = 0
+
+            async def _bg_reconcile() -> None:
+                try:
+                    stats = await self._run_io(
+                        self.parquet.get_storage_stats, meta_db_path=self.meta_db_path
+                    )
+                    used_gb = float(stats["total_size_gb"])
+                    self._quota_cached_bytes = int(used_gb * (1024.0**3))
+                    if used_gb > self.disk_quota_gb:
+                        logger.warning(
+                            "Storage soft quota exceeded: %.3f GB used vs %.2f GB limit. "
+                            "Consider running compaction or expanding MIE_STORAGE_DISK_QUOTA_GB.",
+                            used_gb,
+                            self.disk_quota_gb,
+                        )
+                except Exception as exc:
+                    logger.warning("Background storage quota reconcile failed: %s", exc)
+                finally:
+                    self._quota_refresh_running = False
+
+            try:
+                loop = asyncio.get_running_loop()
+                loop.create_task(_bg_reconcile())
+            except RuntimeError:
+                self._quota_refresh_running = False
+        except Exception as exc:
+            logger.debug("Quota reconcile scheduling skipped: %s", exc)
 
     async def read_bars(
         self,
@@ -323,21 +501,97 @@ class CompositeStorageEngine(BaseStorageEngine, MarketDatasetReader):
         start: datetime,
         end: datetime,
     ) -> pl.DataFrame:
-        """Read raw bars transparently merged across Cold + Hot + Legacy tiers."""
+        """Read raw bars off event loop merged across Cold + Hot + Legacy tiers."""
         clean_symbol = validate_symbol(symbol)
         if timeframe.is_intraday():
-            return await asyncio.to_thread(
+            return await self._run_io(
                 self.intraday_store.read_bars,
                 clean_symbol,
                 timeframe,
                 start,
                 end,
             )
-        return self.parquet.read_bars(
+        return await self._run_io(
+            self.parquet.read_bars,
             symbol=clean_symbol,
             timeframe=timeframe,
             start=start,
             end=end,
+        )
+
+    async def aread_tail(
+        self,
+        symbol: str,
+        timeframe: Timeframe,
+        n: int,
+        *,
+        columns: Sequence[str] | None = None,
+        end: datetime | None = None,
+    ) -> pl.DataFrame:
+        """Async projected tail reader offloaded to bounded `io_executor`."""
+        clean_symbol = validate_symbol(symbol)
+        if timeframe.is_intraday():
+            from datetime import timedelta
+
+            start_dt = (end or datetime.now(UTC)) - timedelta(days=90)
+            df = await self._run_io(
+                self.intraday_store.read_bars,
+                clean_symbol,
+                timeframe,
+                start_dt,
+                end or datetime.now(UTC),
+            )
+            if columns and not df.is_empty():
+                keep = [c for c in ("symbol", "ts", *columns) if c in df.columns]
+                if keep:
+                    df = df.select(list(dict.fromkeys(keep)))
+            return df.tail(max(1, int(n)))
+        return await self._run_io(
+            self.parquet.read_tail,
+            clean_symbol,
+            timeframe,
+            n,
+            columns=columns,
+            end=end,
+        )
+
+    async def aread_tail_batch(
+        self,
+        symbols: Sequence[str],
+        timeframe: Timeframe,
+        n: int,
+        *,
+        columns: Sequence[str] | None = None,
+        end: datetime | None = None,
+    ) -> dict[str, pl.DataFrame]:
+        """Async batch projected tail reader offloaded to bounded `io_executor`."""
+        return await self._run_io(
+            self.parquet.read_tail_batch,
+            symbols,
+            timeframe,
+            n,
+            columns=columns,
+            end=end,
+        )
+
+    async def aread_panel(
+        self,
+        symbols: Sequence[str],
+        start_date: date | str | None = None,
+        end_date: date | str | None = None,
+        fields: Sequence[str] | None = None,
+        timeframe: str = "1d",
+        adj_type: str = "none",
+    ) -> pl.DataFrame:
+        """Async non-blocking wrapper around `read_panel` via bounded `io_executor`."""
+        return await self._run_io(
+            self.read_panel,
+            symbols,
+            start_date=start_date,
+            end_date=end_date,
+            fields=fields,
+            timeframe=timeframe,
+            adj_type=adj_type,
         )
 
     # ------------------------------------------------------------------ #
@@ -455,77 +709,23 @@ class CompositeStorageEngine(BaseStorageEngine, MarketDatasetReader):
         return panel
 
     # ------------------------------------------------------------------ #
-    # Hot/Cold Compaction & Governance Stats
-    # ------------------------------------------------------------------ #
-
-    async def compact_storage(self, *, force: bool = False) -> CompactionReport:
-        """
-        Safely drain queued writes and compact aged Hot Tier + Legacy Parquet files
-        into Cold Tier buckets, followed by SQLite WAL checkpoint.
-        """
-        async with self._compact_lock:
-            await self.flush_writes()
-            report = await asyncio.to_thread(self.parquet.compact, force=force)
-            if report.migrated_legacy_files > 0 or report.compacted_hot_files > 0:
-                await self.sqlite.reconcile_with_disk(self.parquet)
-            await self.sqlite.checkpoint_wal("PASSIVE")
-            self._last_compacted_at = datetime.now(UTC).isoformat()
-            self.sqlite.read_cache.invalidate_prefix(CACHE_PREFIX_OVERVIEW)
-            self.sqlite.read_cache.invalidate_prefix(CACHE_PREFIX_STORAGE)
-            return report
-
-    def get_intraday_storage_summary(self) -> dict[str, Any]:
-        """Return rolling intraday hot-zone storage metrics."""
-        return self.intraday_store.get_stats()
-
-    async def prune_expired_intraday(
-        self,
-        *,
-        reference_day: date | None = None,
-        dry_run: bool = False,
-    ) -> dict[str, Any]:
-        """Prune expired intraday Parquet partitions outside retention/LRU quotas."""
-        report = await asyncio.to_thread(
-            self.intraday_store.prune_expired,
-            reference_day=reference_day,
-            dry_run=dry_run,
-        )
-        if (report["deleted_files"] > 0 or report["trimmed_files"] > 0) and not dry_run:
-            self.sqlite.read_cache.invalidate_prefix(CACHE_PREFIX_STORAGE)
-        return report
-
-    async def get_storage_stats(self) -> dict[str, Any]:
-        """Return tiered storage file counts, disk usage (MB), quota metrics, and queue state."""
-        stats = await asyncio.to_thread(
-            self.parquet.get_storage_stats, meta_db_path=self.meta_db_path
-        )
-        used_gb = float(stats["total_size_gb"])
-        quota_gb = float(self.disk_quota_gb)
-        quota_pct = round((used_gb / quota_gb) * 100.0, 2) if quota_gb > 0 else 0.0
-        stats.update(
-            {
-                "io_profile": self.configured_io_profile,
-                "effective_io_profile": self.effective_io_profile,
-                "disk_quota_gb": quota_gb,
-                "quota_usage_pct": quota_pct,
-                "quota_exceeded": used_gb > quota_gb,
-                "hot_retention_days": self.parquet.hot_retention_days,
-                "cold_bucket_count": self.parquet.cold_bucket_count,
-                "compression": self.parquet.compression,
-                "queue_depth": self.write_queue.pending_count,
-                "write_queue_running": self.write_queue.is_running,
-                "last_compacted_at": self._last_compacted_at,
-                "intraday": self.intraday_store.get_stats(),
-            }
-        )
-        return stats
-
-    # ------------------------------------------------------------------ #
     # Adjustment Events
     # ------------------------------------------------------------------ #
 
     async def write_adjustment_events(self, events: list[AdjustmentEvent]) -> int:
-        return await self.sqlite.upsert_adjustment_events(events)
+        count = await self.sqlite.upsert_adjustment_events(events)
+        if count > 0:
+            affected = {
+                str(ev.symbol).upper().strip()
+                for ev in events
+                if getattr(ev, "symbol", None)
+            }
+            if affected:
+                for sym in affected:
+                    self._notify_post_write(sym, Timeframe.D1)
+            else:
+                self.bump_write_epoch()
+        return count
 
     async def read_adjustment_events(
         self,
@@ -546,41 +746,3 @@ class CompositeStorageEngine(BaseStorageEngine, MarketDatasetReader):
 
     async def query(self, sql: str, params: dict[str, Any] | None = None) -> pl.DataFrame:
         return await self.duckdb.query(sql, params)
-
-    # ------------------------------------------------------------------ #
-    # Housekeeping & Verification
-    # ------------------------------------------------------------------ #
-
-    async def get_coverage(
-        self,
-        symbol: str,
-        timeframe: Timeframe,
-    ) -> tuple[datetime | None, datetime | None]:
-        return await self.sqlite.get_coverage(validate_symbol(symbol), timeframe)
-
-    async def verify_integrity(self, symbol: str, timeframe: Timeframe) -> bool:
-        return self.parquet.verify_file_integrity(validate_symbol(symbol), timeframe)
-
-    async def reconcile_recovery(self) -> dict[str, int]:
-        """Trigger automated reconciliation between SQLite metadata and physical Parquet files."""
-        return await self.sqlite.reconcile_with_disk(self.parquet)
-
-    # ------------------------------------------------------------------ #
-    # Provenance Archival & Data Revision Records
-    # ------------------------------------------------------------------ #
-
-    async def record_raw_archive(self, archive: RawResponseArchive) -> None:
-        """Persist a raw response provenance archive in SQLite."""
-        await self.sqlite.insert_raw_response_archive(archive)
-
-    async def get_raw_archives(self, symbol: str, limit: int = 50) -> list[RawResponseArchive]:
-        """Retrieve raw response provenance records for a symbol."""
-        return await self.sqlite.get_raw_response_archives(validate_symbol(symbol), limit)
-
-    async def record_data_revision(self, record: DataRevisionRecord) -> None:
-        """Persist a data revision record in SQLite."""
-        await self.sqlite.insert_data_revision_record(record)
-
-    async def get_data_revisions(self, symbol: str, limit: int = 50) -> list[DataRevisionRecord]:
-        """Retrieve historical data revision records for a symbol."""
-        return await self.sqlite.get_data_revision_records(validate_symbol(symbol), limit)

@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import os
 import re
 import threading
 from collections import deque
@@ -38,6 +39,7 @@ __all__ = [
     "classify_log_module",
     "clear_registered_secrets",
     "get_log_buffer",
+    "read_recent_log_file_tail",
     "register_sensitive_secret",
     "sanitize_log_text",
     "unregister_sensitive_secret",
@@ -49,7 +51,7 @@ _BEARER_TOKEN_RE = re.compile(
 _KV_SECRET_RE = re.compile(
     r"(?i)\b("
     r"MIE_API_TOKEN|MIE_FINNHUB_API_KEY|MIE_ALPHAVANTAGE_API_KEY|MIE_MARKETAUX_API_KEY|"
-    r"MIE_LLM_API_KEY|"
+    r"MIE_LLM_API_KEY|MIE_LLM_FALLBACK_API_KEY|"
     r"tushare_token|api_token|access_token|refresh_token|apikey|"
     r"api_key|secret_key|x-finnhub-token|x-api-key|password|passwd|secret|token|authorization"
     r")\b(\s*[:=]\s*)([\"']?)([^\s,;&\"']+)\3"
@@ -408,3 +410,151 @@ class DailySanitizedFileHandler(logging.Handler):
                     self._stream.close()
                 self._stream = None
         super().close()
+
+
+_LOG_LINE_RE = re.compile(
+    r"^(?P<ts>\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:\d{2})?)\s*"
+    r"\|\s*(?P<level>[A-Za-z]+)\s*\|\s*(?P<logger>[^|]+?)\s*\|\s*(?P<msg>.*)$"
+)
+
+
+def _read_tail_lines_from_file(
+    file_path: Path,
+    *,
+    max_lines: int = 500,
+    chunk_size: int = 32768,
+) -> list[str]:
+    """Read the last `max_lines` UTF-8 text lines from `file_path` by seeking from EOF in chunks."""
+    if max_lines <= 0 or not file_path.is_file():
+        return []
+    safe_chunk = max(1024, int(chunk_size))
+    chunks: list[bytes] = []
+    newline_count = 0
+    with file_path.open("rb") as fh:
+        fh.seek(0, os.SEEK_END)
+        remaining = fh.tell()
+        if remaining <= 0:
+            return []
+        while remaining > 0 and newline_count <= max_lines:
+            read_len = min(safe_chunk, remaining)
+            remaining -= read_len
+            fh.seek(remaining, os.SEEK_SET)
+            buf = fh.read(read_len)
+            newline_count += buf.count(b"\n")
+            chunks.append(buf)
+    raw_bytes = b"".join(reversed(chunks))
+    text = raw_bytes.decode("utf-8", errors="replace")
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    return lines[-max_lines:]
+
+
+def read_recent_log_file_tail(
+    log_dir: Path,
+    *,
+    level: str | None = None,
+    module: str | None = None,
+    q: str | None = None,
+    after_id: int | None = None,
+    limit: int = 200,
+    chunk_size: int = 32768,
+) -> dict[str, Any]:
+    """
+    Fast HDD-safe tail query reading only the trailing chunks of the latest `mie_YYYYMMDD.log`.
+    Avoids full-file linear scans on multi-megabyte log files.
+    """
+    capped_limit = max(1, min(int(limit), 2000))
+    empty_res: dict[str, Any] = {
+        "items": [],
+        "total": 0,
+        "latest_id": 0,
+        "error_count": 0,
+        "counts": {"ALL": 0, "DEBUG": 0, "INFO": 0, "WARNING": 0, "ERROR": 0},
+    }
+    if after_id is not None or not log_dir.is_dir():
+        return empty_res
+
+    candidates: list[tuple[str, Path]] = []
+    with contextlib.suppress(OSError):
+        for p in log_dir.iterdir():
+            if not p.is_file():
+                continue
+            m = _DAILY_LOG_FILE_RE.fullmatch(p.name)
+            if m:
+                candidates.append((m.group(1), p))
+    if not candidates:
+        return empty_res
+
+    candidates.sort(key=lambda pair: pair[0], reverse=True)
+    _, latest_file = candidates[0]
+    raw_lines = _read_tail_lines_from_file(
+        latest_file,
+        max_lines=max(capped_limit, 500),
+        chunk_size=chunk_size,
+    )
+    if not raw_lines:
+        return empty_res
+
+    entries: list[LogEntry] = []
+    for idx, line in enumerate(raw_lines, start=1):
+        match = _LOG_LINE_RE.match(line)
+        if match:
+            ts_str = match.group("ts").strip()
+            lvl = _normalize_level(match.group("level"))
+            lgr = sanitize_log_text(match.group("logger").strip())
+            msg = sanitize_log_text(match.group("msg").strip())
+        else:
+            ts_str = datetime.now(UTC).isoformat()
+            lvl = "INFO"
+            lgr = "mie.file"
+            msg = sanitize_log_text(line.strip())
+        entries.append(
+            LogEntry(
+                id=idx,
+                ts=ts_str,
+                level=lvl,
+                module=classify_log_module(lgr),
+                logger=lgr,
+                message=msg,
+            )
+        )
+
+    counts: dict[str, int] = {
+        "ALL": len(entries),
+        "DEBUG": 0,
+        "INFO": 0,
+        "WARNING": 0,
+        "ERROR": 0,
+    }
+    for entry in entries:
+        counts[entry.level] = counts.get(entry.level, 0) + 1
+
+    level_filter = level.upper().strip() if level else "ALL"
+    if level_filter == "WARN":
+        level_filter = "WARNING"
+    module_filter = module.lower().strip() if module else "all"
+    needle = sanitize_log_text(q).lower().strip() if q else ""
+
+    filtered: list[dict[str, Any]] = []
+    for entry in entries:
+        if level_filter != "ALL" and entry.level != level_filter:
+            continue
+        if module_filter != "all" and entry.module != module_filter:
+            continue
+        if needle and (
+            needle not in entry.message.lower()
+            and needle not in entry.logger.lower()
+            and needle not in entry.module.lower()
+        ):
+            continue
+        filtered.append(entry.to_dict())
+
+    if len(filtered) > capped_limit:
+        filtered = filtered[-capped_limit:]
+
+    return {
+        "items": filtered,
+        "total": len(filtered),
+        "latest_id": entries[-1].id,
+        "error_count": counts["ERROR"],
+        "counts": counts,
+    }

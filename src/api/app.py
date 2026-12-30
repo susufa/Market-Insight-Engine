@@ -27,6 +27,7 @@ from uuid import uuid4
 from fastapi import FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.trustedhost import TrustedHostMiddleware
@@ -41,10 +42,41 @@ from core.exceptions import (
     NotFoundError,
     StorageError,
 )
+from core.executors import get_runtime_executors
 from core.security import sanitize_public_error
 from core.version import APP_VERSION, STEP_VERSION
 
 logger = logging.getLogger(__name__)
+
+
+class SafeGZipMiddleware:
+    """
+    GZip response compression (>= 1 KiB) that strictly bypasses SSE streams
+    (`text/event-stream`, `/events`, `/stream`) so live task/log frames flush
+    immediately without buffering (`v0.9.2`).
+    """
+
+    def __init__(self, app: Any, minimum_size: int = 1024, compresslevel: int = 5) -> None:
+        self.app = app
+        self._gzip = GZipMiddleware(app, minimum_size=minimum_size, compresslevel=compresslevel)
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        path = str(scope.get("path", "") or "")
+        if path.endswith(("/events", "/stream")):
+            await self.app(scope, receive, send)
+            return
+
+        headers = scope.get("headers") or []
+        for raw_key, raw_val in headers:
+            if raw_key.lower() == b"accept" and b"text/event-stream" in raw_val.lower():
+                await self.app(scope, receive, send)
+                return
+
+        await self._gzip(scope, receive, send)
 
 
 # --------------------------------------------------------------------------- #
@@ -56,6 +88,7 @@ logger = logging.getLogger(__name__)
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     """Initialise resources on startup; clean up on shutdown."""
     settings = get_settings()
+    get_runtime_executors().ensure_initialized(settings)
     configure_logging(
         level=settings.log_level,
         log_dir=settings.data_root.parent / "logs",
@@ -69,32 +102,75 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 
         hydrate_registered_llm_secrets(settings)
         list_news_provider_views(settings)
+    from api.auth import resolve_auth_mode_summary  # noqa: PLC0415
+
     logger.info(
         "Market Insight Engine starting",
         extra={
             "env": settings.env,
             "data_root": settings.data_root.name,
-            "auth_mode": "open_local",
+            "auth_mode": resolve_auth_mode_summary(settings),
         },
     )
 
     from analysis.cache import warmup_storage_and_watchlist_caches  # noqa: PLC0415
+    from api.container import create_default_container  # noqa: PLC0415
     from api.v1 import analysis as analysis_api  # noqa: PLC0415
-    from api.v1 import market as market_api  # noqa: PLC0415
+
+    container = getattr(app.state, "container", None)
+    if container is None:
+        container = create_default_container(settings)
+        app.state.container = container
+
+    # Restore persisted read-only share mode immediately on startup (API-02)
+    try:
+        from api.auth import set_read_only_mode  # noqa: PLC0415
+
+        _boot_storage = await container.get_storage()
+        _ro_state = await _boot_storage.sqlite.get_security_state("read_only_mode")
+        if _ro_state is not None and "enabled" in _ro_state:
+            set_read_only_mode(bool(_ro_state.get("enabled")))
+    except Exception as _ro_exc:
+        logger.warning("Failed to restore persisted read_only_mode on startup: %s", _ro_exc)
+
+    # Run interrupted-task recovery once BEFORE yielding to accept new tasks (J01).
+    try:
+        _boot_storage = await container.get_storage()
+        await _boot_storage.sqlite.mark_interrupted_tasks()
+        app.state.interrupted_recovery_done = True
+        from api.v1 import prediction as _pred_api  # noqa: PLC0415
+
+        _pred_mgr = _pred_api.get_execution_manager()
+        _pred_mgr.bind_task_store(_boot_storage.sqlite)
+        _pred_mgr._startup_recovered = True  # type: ignore[attr-defined]
+    except Exception as _rec_exc:
+        logger.warning("Startup interrupted-task recovery failed: %s", _rec_exc)
+
+    scheduler = container.get_scheduler()
+    should_run_scheduler = bool(
+        settings.scheduler_enabled
+        and settings.env != "test"
+        and ("pytest" not in sys.modules or os.getenv("MIE_FORCE_SCHEDULER_LIFESPAN") == "1")
+    )
 
     async def _background_warmup() -> None:
         try:
             await asyncio.sleep(0)
-            storage = await market_api.get_storage()
-            if settings.env != "test" and (
+            storage = await container.get_storage()
+            allow_seed = settings.env != "test" and (
                 "pytest" not in sys.modules or os.getenv("MIE_AUTO_SEED_CATALOG") == "1"
-            ):
-                seeded = await storage.sqlite.seed_builtin_catalog_if_sparse(min_threshold=50)
-                if seeded:
-                    logger.info("Seeded %d full-market securities into SQLite catalog.", seeded)
-            repaired = await storage.sqlite.repair_placeholder_securities()
-            if repaired:
-                logger.info("Repaired %d placeholder security names.", repaired)
+            )
+            await storage.sqlite.ensure_catalog_bootstrapped(
+                allow_seed=allow_seed, min_threshold=50
+            )
+            if should_run_scheduler:
+                with contextlib.suppress(Exception):
+                    await scheduler.startup_catchup(
+                        skip_interrupted_recovery=bool(
+                            getattr(app.state, "interrupted_recovery_done", False)
+                        )
+                    )
+                scheduler.start()
             summary = await warmup_storage_and_watchlist_caches(
                 storage, analytics_cache=analysis_api._analytics_cache
             )
@@ -108,47 +184,17 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 
     yield  # ← application runs here
 
-    from api.v1 import acquisition as acquisition_api  # noqa: PLC0415
-    from api.v1 import prediction as prediction_api  # noqa: PLC0415
-
     if not warmup_task.done():
         warmup_task.cancel()
     with contextlib.suppress(asyncio.CancelledError, Exception):
         await warmup_task
 
-    try:
-        await acquisition_api.shutdown_task_manager()
-    except Exception as exc:
-        logger.warning("Acquisition task manager shutdown error: %s", exc)
+    with contextlib.suppress(Exception):
+        from api.v1.jobs import get_unified_jobs_hub  # noqa: PLC0415
 
-    try:
-        from models.training_manager import reset_training_manager  # noqa: PLC0415
+        await get_unified_jobs_hub().shutdown()
 
-        reset_training_manager()
-    except Exception as exc:
-        logger.warning("Training task manager shutdown error: %s", exc)
-
-    try:
-        if prediction_api._execution_manager is not None:
-            prediction_api._execution_manager.shutdown()
-            prediction_api._execution_manager = None
-        prediction_api._registries.clear()
-        prediction_api._eval_services.clear()
-    except Exception as exc:
-        logger.warning("Prediction execution shutdown error: %s", exc)
-
-    try:
-        market_api._bars_cache.clear()
-        analysis_api._analytics_cache.invalidate_all()
-    except Exception as exc:
-        logger.warning("API cache clear during shutdown error: %s", exc)
-
-    try:
-        if market_api._storage_engine is not None:
-            await market_api._storage_engine.close()
-            market_api._storage_engine = None
-    except Exception as exc:
-        logger.warning("Storage engine shutdown error: %s", exc)
+    await container.shutdown()
 
     logger.info("Market Insight Engine shutting down cleanly.")
     shutdown_logging()
@@ -174,7 +220,13 @@ def create_app() -> FastAPI:
         redoc_url="/redoc" if settings.is_development else None,
         lifespan=lifespan,
     )
+    from api.container import create_default_container  # noqa: PLC0415
+
     app.state.rate_limiter = SlidingWindowRateLimiter()
+    app.state.container = create_default_container(settings)
+
+    # ── Safe GZip compression (minimum 1024B; SSE bypassed) ───────────── #
+    app.add_middleware(SafeGZipMiddleware, minimum_size=1024, compresslevel=5)
 
     # ── Trusted Host protection (SEC-08) ───────────────────────────────── #
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=settings.allowed_hosts)
@@ -184,7 +236,7 @@ def create_app() -> FastAPI:
         CORSMiddleware,
         allow_origins=settings.cors_origins,
         allow_credentials=False,
-        allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=["Authorization", "Content-Type", "X-Request-ID"],
     )
 
@@ -200,22 +252,93 @@ def create_app() -> FastAPI:
         "base-uri 'self'"
     )
 
+    _RO_ALLOW_UNSAFE_PATHS = frozenset(
+        {
+            "/api/v1/system/security/read-only",
+            "/api/v1/system/security/pin/verify",
+            "/api/v1/system/auth/session",
+        }
+    )
+    _RO_BLOCKED_READ_PREFIXES = (
+        "/api/v1/system/provider-config",
+        "/api/v1/system/audit-logs",
+        "/api/v1/system/diagnostics/export",
+        "/api/v1/system/metrics",
+        "/api/v1/system/security/status",
+        "/api/v1/system/logs",
+        "/api/v1/portfolio",
+        "/api/v1/llm/config",
+        "/api/v1/news/config",
+    )
+
     @app.middleware("http")
     async def request_context_and_security_headers(
         request: Request,
         call_next: Callable[[Request], Any],
     ) -> Response:
+        import time  # noqa: PLC0415
+
+        from api.auth import is_read_only_mode  # noqa: PLC0415
+        from core.metrics import classify_api_route, get_metrics_registry  # noqa: PLC0415
+
+        t_req_start = time.perf_counter()
         incoming_id = request.headers.get("x-request-id", "").strip()
         req_id = incoming_id if _REQ_ID_RE.fullmatch(incoming_id) else uuid4().hex[:16]
         request.state.request_id = req_id
 
+        req_path = request.url.path.rstrip("/") or "/"
+        req_method = request.method.upper()
+        if is_read_only_mode(settings) and req_path.startswith("/api/"):
+            blocked_unsafe = (
+                req_method in ("POST", "PUT", "PATCH", "DELETE")
+                and req_path not in _RO_ALLOW_UNSAFE_PATHS
+            )
+            blocked_sensitive_read = req_method == "GET" and any(
+                req_path == p or req_path.startswith(p + "/")
+                for p in _RO_BLOCKED_READ_PREFIXES
+            )
+            if blocked_unsafe or blocked_sensitive_read:
+                return JSONResponse(
+                    status_code=403,
+                    content={
+                        "code": "READ_ONLY_MODE_ACTIVE",
+                        "detail": "Read-only share mode is active; operation blocked.",
+                        "meta": {},
+                        "request_id": req_id,
+                    },
+                    headers={"X-Request-ID": req_id, "Cache-Control": "no-store"},
+                )
+
         response: Response = await call_next(request)
+        if req_path.startswith("/api/"):
+            _reg = get_metrics_registry()
+            _sc = int(response.status_code)
+            if 200 <= _sc < 300:
+                _reg.inc_counter("http_2xx", 1)
+            elif 400 <= _sc < 500:
+                _reg.inc_counter("http_4xx", 1)
+                if _sc == 429:
+                    _reg.inc_counter("http_429", 1)
+            elif _sc >= 500:
+                _reg.inc_counter("http_5xx", 1)
+            _content_type = response.headers.get("content-type", "").lower()
+            _is_sse_stream = (
+                _content_type.startswith("text/event-stream")
+                or req_path.endswith("/stream")
+                or (req_path.endswith("/events") and req_path != "/api/v1/alerts/events")
+            )
+            if not _is_sse_stream:
+                _elapsed_ms = (time.perf_counter() - t_req_start) * 1000.0
+                _reg.observe_latency(classify_api_route(req_path), _elapsed_ms)
         response.headers["X-Request-ID"] = req_id
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["Referrer-Policy"] = "no-referrer"
         if request.url.path.startswith("/api/"):
-            response.headers["Cache-Control"] = "no-store"
+            if "etag" in response.headers:
+                response.headers.setdefault("Cache-Control", "no-cache")
+            else:
+                response.headers["Cache-Control"] = "no-store"
         else:
             response.headers["Content-Security-Policy"] = _UI_CSP
 
@@ -407,9 +530,89 @@ def create_app() -> FastAPI:
             headers={"X-Request-ID": rid},
         )
 
+    from core.exceptions import ModelIntegrityError  # noqa: PLC0415
+    from models.execution import (  # noqa: PLC0415
+        PredictionExecutionTimeoutError,
+        PredictionPoolExhaustedError,
+    )
+    from storage.parquet_manager import DiskQuotaExceededError  # noqa: PLC0415
+
+    @app.exception_handler(PredictionExecutionTimeoutError)
+    async def prediction_timeout_handler(
+        request: Request, exc: PredictionExecutionTimeoutError
+    ) -> JSONResponse:
+        rid = _req_id(request)
+        return JSONResponse(
+            status_code=504,
+            content={
+                "code": "PREDICTION_TIMEOUT",
+                "detail": sanitize_public_error(str(exc) or "Prediction execution timed out."),
+                "meta": {},
+                "request_id": rid,
+            },
+            headers={"X-Request-ID": rid},
+        )
+
+    @app.exception_handler(PredictionPoolExhaustedError)
+    async def prediction_pool_exhausted_handler(
+        request: Request, exc: PredictionPoolExhaustedError
+    ) -> JSONResponse:
+        rid = _req_id(request)
+        return JSONResponse(
+            status_code=503,
+            content={
+                "code": "PREDICTION_POOL_BUSY",
+                "detail": "Prediction worker pool is busy; retry shortly.",
+                "meta": {},
+                "request_id": rid,
+            },
+            headers={"X-Request-ID": rid, "Retry-After": "2"},
+        )
+
+    @app.exception_handler(ModelIntegrityError)
+    async def model_integrity_handler(
+        request: Request, exc: ModelIntegrityError
+    ) -> JSONResponse:
+        rid = _req_id(request)
+        return JSONResponse(
+            status_code=exc.http_status or 500,
+            content={
+                "code": exc.code,
+                "detail": sanitize_public_error(str(exc)),
+                "meta": _sanitize_meta(exc.meta),
+                "request_id": rid,
+            },
+            headers={"X-Request-ID": rid},
+        )
+
+    @app.exception_handler(DiskQuotaExceededError)
+    async def disk_quota_handler(request: Request, exc: DiskQuotaExceededError) -> JSONResponse:
+        rid = getattr(request.state, "request_id", uuid4().hex[:16])
+        return JSONResponse(
+            status_code=507,
+            content={
+                "code": "INSUFFICIENT_STORAGE",
+                "detail": str(exc),
+                "meta": {
+                    "used_pct": exc.used_pct,
+                    "hard_pct": exc.hard_pct,
+                    "free_mb": exc.free_mb,
+                    "quota_gb": exc.quota_gb,
+                },
+                "request_id": rid,
+            },
+            headers={"X-Request-ID": rid},
+        )
+
     # ── Routers ────────────────────────────────────────────────────────── #
+    _src_dir = str(Path(__file__).resolve().parent.parent)
+    if _src_dir not in sys.path:
+        sys.path.insert(0, _src_dir)
     from api.v1.acquisition import router as acquisition_router  # noqa: PLC0415
+    from api.v1.alerts import router as alerts_router  # noqa: PLC0415
     from api.v1.analysis import router as analysis_router  # noqa: PLC0415
+    from api.v1.fundamentals import router as fundamentals_router  # noqa: PLC0415
+    from api.v1.jobs import router as jobs_router  # noqa: PLC0415
     from api.v1.llm import router as llm_router  # noqa: PLC0415
     from api.v1.market import router as market_router  # noqa: PLC0415
     from api.v1.ml import router as ml_router  # noqa: PLC0415
@@ -429,9 +632,12 @@ def create_app() -> FastAPI:
     app.include_router(news_router, prefix="/api/v1")
     app.include_router(llm_router, prefix="/api/v1")
     app.include_router(portfolio_router, prefix="/api/v1")
+    app.include_router(alerts_router, prefix="/api/v1")
+    app.include_router(fundamentals_router, prefix="/api/v1")
+    app.include_router(jobs_router, prefix="/api/v1")
 
     @app.get("/ui/custom-theme.css", include_in_schema=False)
-    async def custom_theme_stylesheet() -> Response:
+    def custom_theme_stylesheet() -> Response:
         """
         Serve editable external CSS theme overrides (`config/custom_theme.css`)
         without requiring Node.js rebuild or launcher recompilation.
@@ -451,7 +657,7 @@ def create_app() -> FastAPI:
     web_dist = _resolve_web_dist_dir()
 
     @app.get("/", include_in_schema=False, response_model=None)
-    async def root() -> Response | dict[str, str]:
+    def root() -> Response | dict[str, str]:
         if web_dist is not None:
             from fastapi.responses import RedirectResponse
 

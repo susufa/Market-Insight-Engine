@@ -266,3 +266,136 @@ export function reconcilePoolPreflightSymbols(
     selectedSymbols: dedupeUpperSymbols(resolvedSymbols),
   };
 }
+
+export type PreflightStatus = 'idle' | 'loading' | 'ready' | 'unavailable';
+
+export interface SelectionBreakdown {
+  matchedCount: number;
+  selectedInMatchedCount: number;
+  crossRegionRetainedCount: number;
+  finalTargetCount: number;
+  scope: AcquisitionScope;
+}
+
+/**
+ * Pure summary separating current visible matches, cross-region retained symbols,
+ * and final deduplicated target count so users never confuse scope before dispatch.
+ */
+export function computeSelectionSummary(params: {
+  selection: SelectionState;
+  visibleSymbols: string[];
+  resolvedAllCount?: number | null;
+}): SelectionBreakdown {
+  const { selection, visibleSymbols, resolvedAllCount } = params;
+  const dedupedSelected = dedupeUpperSymbols(selection.selectedSymbols);
+  const dedupedVisible = dedupeUpperSymbols(visibleSymbols);
+  const visibleSet = new Set(dedupedVisible);
+  let selectedInMatchedCount = 0;
+  for (const sym of dedupedSelected) {
+    if (visibleSet.has(sym)) selectedInMatchedCount += 1;
+  }
+  const crossRegionRetainedCount =
+    selection.scope === 'all' ? 0 : Math.max(0, dedupedSelected.length - selectedInMatchedCount);
+  const finalTargetCount =
+    selection.scope === 'all'
+      ? (typeof resolvedAllCount === 'number' && resolvedAllCount >= 0
+          ? resolvedAllCount
+          : dedupedSelected.length)
+      : dedupedSelected.length;
+  return {
+    matchedCount: dedupedVisible.length,
+    selectedInMatchedCount,
+    crossRegionRetainedCount,
+    finalTargetCount,
+    scope: selection.scope,
+  };
+}
+
+/** Stable preflight request signature binding target set, date window, source & force flag. */
+export function buildPreflightRequestKey(params: {
+  scope: AcquisitionScope;
+  poolName?: AcquisitionPoolName;
+  symbols: string[];
+  timeframe: string;
+  dateMode: string;
+  presetRange?: string;
+  startDate?: string;
+  endDate?: string;
+  provider?: string;
+  forceRefresh?: boolean;
+}): string {
+  const sortedSymbols = params.scope === 'symbols' ? dedupeUpperSymbols(params.symbols).sort() : [];
+  return JSON.stringify({
+    s: params.scope,
+    p: params.scope === 'pool' || params.scope === 'watchlist' ? (params.poolName ?? '') : '',
+    y: sortedSymbols,
+    tf: params.timeframe,
+    dm: params.dateMode,
+    pr: params.dateMode === 'preset' ? (params.presetRange ?? '') : '',
+    sd: params.dateMode === 'custom' ? (params.startDate ?? '') : '',
+    ed: params.dateMode === 'custom' ? (params.endDate ?? '') : '',
+    pv: params.provider ?? 'auto',
+    fr: Boolean(params.forceRefresh),
+  });
+}
+
+export type AcquisitionDispatchState =
+  | 'ready'
+  | 'ready_no_eta'
+  | 'blocked_empty'
+  | 'blocked_unconfirmed';
+
+/**
+ * Separates target confirmation from ETA availability:
+ * - Explicit symbol lists with preflight unavailable may proceed (no ETA shown as 0).
+ * - Broad scopes (`all`/`pool`/`watchlist`) require confirmed preflight target count.
+ */
+export function evaluateAcquisitionDispatch(params: {
+  scope: AcquisitionScope;
+  selectedCount: number;
+  preflightStatus: PreflightStatus;
+  preflightKeyMatches: boolean;
+  preflightResolvedCount?: number | null;
+}): AcquisitionDispatchState {
+  const { scope, selectedCount, preflightStatus, preflightKeyMatches, preflightResolvedCount } =
+    params;
+  if (scope === 'symbols') {
+    if (selectedCount <= 0) return 'blocked_empty';
+    if (preflightStatus === 'ready' && preflightKeyMatches) return 'ready';
+    if (preflightStatus === 'unavailable') return 'ready_no_eta';
+    return 'ready_no_eta';
+  }
+  if (scope === 'watchlist' && selectedCount <= 0 && preflightStatus !== 'ready') {
+    return 'blocked_empty';
+  }
+  if (
+    preflightStatus === 'ready' &&
+    preflightKeyMatches &&
+    typeof preflightResolvedCount === 'number' &&
+    preflightResolvedCount > 0
+  ) {
+    return 'ready';
+  }
+  return 'blocked_unconfirmed';
+}
+
+/** Explicit clearing helper so users can reset all selected symbols unambiguously. */
+export function clearAllSelection(): SelectionState {
+  return {
+    scope: 'symbols',
+    poolName: undefined,
+    allSecuritiesFlag: false,
+    selectedSymbols: [],
+  };
+}
+
+/** Explicit region-level selection replacement/addition helper. */
+export function selectRegionSymbols(prev: SelectionState, regionSymbols: string[]): SelectionState {
+  const next = dedupeUpperSymbols([...prev.selectedSymbols, ...regionSymbols]);
+  return {
+    scope: 'symbols',
+    poolName: undefined,
+    allSecuritiesFlag: false,
+    selectedSymbols: next,
+  };
+}

@@ -25,7 +25,7 @@ from typing import Any
 import httpx
 
 from config import get_settings
-from core.network_proxy import resolve_httpx_proxy_kwargs
+from core.network_proxy import resolve_httpx_proxy_kwargs, send_with_pinned_ssrf_guard
 from core.security import restrict_local_owner_acl
 from core.version import APP_VERSION
 
@@ -207,7 +207,13 @@ class FxRateService:
         }
         try:
             async with httpx.AsyncClient(**client_kwargs) as client:
-                resp = await client.get(OPEN_ER_API_URL)
+                resp = await send_with_pinned_ssrf_guard(
+                    "GET",
+                    OPEN_ER_API_URL,
+                    client=client,
+                    configured_proxy=eff_proxy,
+                    timeout_seconds=10.0,
+                )
                 resp.raise_for_status()
                 body = resp.json()
             if isinstance(body, dict):

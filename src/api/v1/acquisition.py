@@ -1,54 +1,66 @@
 """
 src/api/v1/acquisition.py
 ~~~~~~~~~~~~~~~~~~~~~~~~~
-FastAPI endpoints for data acquisition task orchestration and monitoring:
-- Trigger asynchronous acquisition tasks
-- Query task progress and detailed item states
-- Cancel or resume tasks
-- Sweep zombie tasks
-- Provider health diagnostics
+FastAPI endpoints for data acquisition task orchestration, SSE progress streaming,
+and Facade re-exporting `acquisition_schemas` and `acquisition_providers`.
 """
 
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
-import ssl
-import time
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
-import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field
 
-from acquisition.providers.akshare_provider import AKShareProvider
-from acquisition.providers.baostock_provider import BaoStockProvider
-from acquisition.providers.mock_provider import MockProvider
-from acquisition.providers.yahoo_provider import YahooFinanceProvider
+from acquisition.factory import build_provider_registry, compute_effective_concurrency
 from acquisition.registry import ProviderRegistry
 from acquisition.service import AcquisitionService
 from acquisition.task_manager import AcquisitionTaskManager
 from api.auth import require_auth
 from api.rate_limit import rate_limit_read, rate_limit_write
+from api.sse import (
+    create_sse_response,
+    format_sse_error,
+    format_sse_event,
+    is_client_disconnected,
+)
+from api.v1 import acquisition_providers as _providers_mod
+from api.v1.acquisition_providers import (
+    MetadataSyncRequest,
+    MetadataSyncResponse,
+    ProviderTestRequest,
+    ProviderTestResponse,
+    _classify_probe_exception,
+    get_providers_health,
+    sync_metadata,
+    test_provider_connectivity,
+)
+from api.v1.acquisition_schemas import (
+    _ALLOWED_TASK_STATUSES,
+    _DEFAULT_POOL_MEMBERS,
+    _PRESET_DAYS,
+    _TERMINAL_TASK_STATUSES,
+    AcquisitionPoolsResponse,
+    BaseAcquisitionTargetRequest,
+    CreateTaskRequest,
+    PreflightRequest,
+    PreflightResponse,
+    TaskCancelResponse,
+    TaskCreatedResponse,
+    _resolve_date_window,
+    _resolve_target_symbols,
+)
 from api.v1.market import get_storage
 from config import get_settings
-from core.entities import AdjustmentEvent, Market, Timeframe
-from core.exceptions import (
-    DataSourceRateLimitError,
-    DataSourceSSLError,
-    DataSourceUnavailableError,
-    ErrorCode,
-    InvalidRequestError,
-    NotFoundError,
-)
+from core.entities import Timeframe
+from core.exceptions import NotFoundError
 from core.market_profile import check_index_price_plausibility, is_index_symbol
-from core.provider_config import load_provider_secrets, validate_external_api_url
-from core.security import parse_iso_date, validate_date_range, validate_symbol, validate_task_id
-from core.version import APP_VERSION
+from core.provider_config import load_provider_secrets
+from core.security import validate_task_id
 
 logger = logging.getLogger("AcquisitionAPI")
 
@@ -57,8 +69,14 @@ router = APIRouter(
     tags=["Data Acquisition"],
     dependencies=[Depends(require_auth)],
 )
+router.include_router(_providers_mod.router)
 
 _task_manager: AcquisitionTaskManager | None = None
+
+
+def _build_provider_registry(settings: Any) -> ProviderRegistry:
+    """Backward-compatible wrapper around `acquisition.factory.build_provider_registry`."""
+    return build_provider_registry(settings)
 
 
 async def get_task_manager() -> AcquisitionTaskManager:
@@ -75,72 +93,26 @@ async def get_task_manager() -> AcquisitionTaskManager:
     ):
         storage = await get_storage()
         secrets = load_provider_secrets(settings)
-        acq_cfg = settings.acquisition
-        eff_qps = min(float(acq_cfg.provider_qps), float(secrets.governance.provider_qps))
-        eff_min_interval = max(
-            float(acq_cfg.min_request_interval_seconds),
-            float(secrets.governance.min_request_interval_seconds),
-        )
-        eff_concurrency = min(
-            int(acq_cfg.fetch_concurrency),
-            int(secrets.governance.fetch_concurrency),
-        )
-
-        registry = ProviderRegistry(
-            environment=env_name,
-            allow_mock=allow_mock,
-        )
-        registry.register(
-            AKShareProvider(
-                requests_per_second=eff_qps,
-                min_request_interval_seconds=eff_min_interval,
-                max_retries=acq_cfg.max_retries,
-                request_timeout=acq_cfg.request_timeout_seconds,
-            )
-        )
-        if secrets.baostock.enabled:
-            registry.register(
-                BaoStockProvider(
-                    requests_per_second=max(0.5, eff_qps * 0.75),
-                    min_request_interval_seconds=eff_min_interval,
-                    max_retries=acq_cfg.max_retries,
-                    request_timeout=max(15.0, acq_cfg.request_timeout_seconds),
-                )
-            )
-        if secrets.yahoo.enabled:
-            eff_proxy = (
-                secrets.yahoo.proxy_url
-                or secrets.network.https_proxy
-                or secrets.network.http_proxy
-                or settings.proxy_url
-            )
-            registry.register(
-                YahooFinanceProvider(
-                    requests_per_second=max(0.5, eff_qps * 0.75),
-                    min_request_interval_seconds=eff_min_interval,
-                    max_retries=acq_cfg.max_retries,
-                    request_timeout=max(15.0, acq_cfg.request_timeout_seconds),
-                    proxy_url=eff_proxy,
-                )
-            )
-
-        if allow_mock:
-            registry.register(MockProvider())
-
+        registry = build_provider_registry(settings, secrets=secrets)
+        eff_concurrency = compute_effective_concurrency(settings, secrets=secrets)
         service = AcquisitionService(registry=registry, storage=storage)
         _task_manager = AcquisitionTaskManager(
             service=service,
             storage=storage,
-            concurrency=max(1, eff_concurrency),
+            concurrency=eff_concurrency,
         )
-
-        # On manager startup, clean up any zombie tasks left from ungraceful shutdown
         try:
             await _task_manager.cleanup_zombies()
         except Exception as sweep_err:
             logger.warning("Initial zombie sweep failed: %s", sweep_err)
 
     return _task_manager
+
+
+def reload_task_manager_providers() -> None:
+    """Hot-reload registered providers on the active task manager without interrupting jobs."""
+    if _task_manager is not None:
+        _task_manager.service.registry = build_provider_registry(get_settings())
 
 
 async def shutdown_task_manager() -> None:
@@ -151,310 +123,6 @@ async def shutdown_task_manager() -> None:
             await _task_manager.shutdown()
         finally:
             _task_manager = None
-
-
-# --------------------------------------------------------------------------- #
-# Request & Response Schemas
-# --------------------------------------------------------------------------- #
-
-
-_DEFAULT_POOL_MEMBERS: dict[str, list[str]] = {
-    "hs300": [
-        "600519.SH",
-        "601318.SH",
-        "600036.SH",
-        "600900.SH",
-        "601166.SH",
-        "000333.SZ",
-        "000858.SZ",
-        "002594.SZ",
-        "300750.SZ",
-        "601899.SH",
-    ],
-    "zz500": [
-        "000001.SZ",
-        "000002.SZ",
-        "002230.SZ",
-        "600030.SH",
-        "600276.SH",
-        "600585.SH",
-        "600887.SH",
-        "002415.SZ",
-    ],
-    "cyb50": [
-        "300750.SZ",
-        "300059.SZ",
-        "300015.SZ",
-        "300124.SZ",
-        "300274.SZ",
-        "300760.SZ",
-        "300308.SZ",
-        "300122.SZ",
-    ],
-    "hk_core": [
-        "00700.HK",
-        "09988.HK",
-        "03690.HK",
-        "01810.HK",
-        "09618.HK",
-        "09999.HK",
-        "00981.HK",
-        "01211.HK",
-        "00388.HK",
-        "01299.HK",
-        "HSI.HK",
-        "HSTECH.HK",
-    ],
-    "us_tech": [
-        "AAPL.US",
-        "NVDA.US",
-        "MSFT.US",
-        "AMZN.US",
-        "TSLA.US",
-        "GOOGL.US",
-        "META.US",
-        "AVGO.US",
-        "BABA.US",
-        "PDD.US",
-        "JD.US",
-        "BIDU.US",
-    ],
-    "tw_core": [
-        "2330.TW",
-        "2454.TW",
-        "2317.TW",
-        "2308.TW",
-        "2881.TW",
-        "2303.TW",
-        "3711.TW",
-        "0050.TW",
-        "TWII.TW",
-    ],
-    "jp_core": [
-        "7203.T",
-        "6758.T",
-        "7974.T",
-        "9984.T",
-        "8035.T",
-        "6861.T",
-        "9983.T",
-        "8306.T",
-        "N225.JP",
-    ],
-    "kr_core": [
-        "005930.KS",
-        "000660.KS",
-        "005380.KS",
-        "035420.KS",
-        "373220.KS",
-        "000270.KS",
-        "247540.KQ",
-        "KS11.KR",
-    ],
-    "global_indices": [
-        "000001.SH",
-        "399001.SZ",
-        "HSI.HK",
-        "SPX.US",
-        "NDX.US",
-        "DJI.US",
-    ],
-}
-
-_PRESET_DAYS: dict[str, int] = {
-    "3m": 92,
-    "1y": 365,
-    "3y": 1095,
-    "5y": 1825,
-}
-
-
-class PreflightRequest(BaseModel):
-    symbols: list[str] = Field(default_factory=list, max_length=10000)
-    scope: Literal["symbols", "watchlist", "pool", "all"] = "symbols"
-    pool_name: (
-        Literal[
-            "hs300",
-            "zz500",
-            "cyb50",
-            "hk_core",
-            "us_tech",
-            "tw_core",
-            "jp_core",
-            "kr_core",
-            "global_indices",
-            "watchlist",
-        ]
-        | None
-    ) = None
-    timeframe: str = Field("1d")
-    date_mode: Literal["smart_incremental", "all_history", "preset", "custom"] = "smart_incremental"
-    preset_range: Literal["3m", "1y", "3y", "5y"] | None = None
-    start_date: str | None = None
-    end_date: str | None = None
-
-
-class PreflightResponse(BaseModel):
-    scope: str
-    date_mode: str
-    timeframe: str
-    resolved_symbol_count: int
-    symbols_needing_update: int
-    already_up_to_date_count: int
-    estimated_batches: int
-    recommended_lane: Literal["fast_snapshot", "slow_history_lane", "standard"]
-    estimated_minutes: float
-    start_date: str
-    end_date: str
-    sample_symbols: list[str]
-    resolved_symbols: list[str] = Field(default_factory=list)
-
-
-class AcquisitionPoolsResponse(BaseModel):
-    pools: dict[str, list[str]]
-    counts: dict[str, int]
-
-
-class CreateTaskRequest(BaseModel):
-    symbols: list[str] = Field(
-        default_factory=list,
-        max_length=10000,
-        description="List of canonical stock symbols, e.g. ['600519.SH']",
-    )
-    scope: Literal["symbols", "watchlist", "pool", "all"] = Field(
-        "symbols", description="Target symbol resolution scope"
-    )
-    pool_name: (
-        Literal[
-            "hs300",
-            "zz500",
-            "cyb50",
-            "hk_core",
-            "us_tech",
-            "tw_core",
-            "jp_core",
-            "kr_core",
-            "global_indices",
-            "watchlist",
-        ]
-        | None
-    ) = Field(
-        None, description="Index/watchlist pool identifier when scope='pool'"
-    )
-    timeframe: str = Field("1d", description="Target timeframe (1d, 1h, etc.)")
-    date_mode: Literal["smart_incremental", "all_history", "preset", "custom"] = Field(
-        "custom", description="Date range resolution mode"
-    )
-    preset_range: Literal["3m", "1y", "3y", "5y"] | None = Field(
-        None, description="Preset lookback window when date_mode='preset'"
-    )
-    start_date: str | None = Field(None, description="Start date (YYYY-MM-DD)")
-    end_date: str | None = Field(None, description="End date (YYYY-MM-DD)")
-    provider_preference: str | None = Field(
-        "auto", description="Preferred provider ID ('auto', 'akshare', 'baostock', 'yahoo', 'mock')"
-    )
-    force_refresh: bool = Field(False, description="Whether to overwrite existing local data")
-    task_type: Literal["acquisition", "training", "evaluation", "backtest"] = Field(
-        "acquisition", description="Workflow task type tag"
-    )
-    compute_device: Literal["cpu", "gpu", "auto"] = Field(
-        "auto", description="Compute device affinity tag"
-    )
-
-
-class TaskCreatedResponse(BaseModel):
-    task_id: str
-    status: str
-    symbols_count: int
-    created_at: str
-
-
-class TaskCancelResponse(BaseModel):
-    task_id: str
-    status: str
-    message: str
-
-
-async def _resolve_target_symbols(
-    storage: Any,
-    scope: str,
-    raw_symbols: list[str],
-    pool_name: str | None,
-) -> list[str]:
-    """Resolve canonical symbols from explicit list, watchlist, pool, or ALL catalog."""
-    if scope == "watchlist" or (scope == "pool" and pool_name == "watchlist"):
-        wl = await storage.sqlite.list_watchlist()
-        syms = [validate_symbol(str(item["symbol"])) for item in wl]
-        return list(dict.fromkeys(syms))
-
-    if scope == "pool":
-        pname = (pool_name or "hs300").lower()
-        sql_pool = (
-            "SELECT symbol FROM sector_constituents "
-            "WHERE LOWER(sector_name) = ? ORDER BY symbol ASC;"
-        )
-        async with storage.sqlite.conn.execute(sql_pool, (pname,)) as cur:
-            rows = await cur.fetchall()
-        if rows:
-            return list(dict.fromkeys(validate_symbol(str(r[0])) for r in rows))
-        fallback = _DEFAULT_POOL_MEMBERS.get(pname, _DEFAULT_POOL_MEMBERS["hs300"])
-        return [validate_symbol(s) for s in fallback]
-
-    if scope == "all":
-        all_secs = await storage.sqlite.list_all_securities()
-        if all_secs:
-            return [validate_symbol(str(s["symbol"])) for s in all_secs]
-        return [validate_symbol(s) for s in raw_symbols]
-
-    return list(dict.fromkeys(validate_symbol(s) for s in raw_symbols))
-
-
-def _resolve_date_window(
-    date_mode: str,
-    preset_range: str | None,
-    start_date: str | None,
-    end_date: str | None,
-    max_history_range_days: int,
-) -> tuple[datetime, datetime]:
-    now = datetime.now(UTC)
-    end_dt = parse_iso_date(end_date, field_name="end_date") if end_date else now
-
-    if date_mode == "all_history":
-        start_dt = (
-            parse_iso_date(start_date, field_name="start_date")
-            if start_date
-            else datetime(1990, 12, 19, tzinfo=UTC)
-        )
-        max_days = max(max_history_range_days, 15000)
-    elif date_mode == "preset":
-        days = _PRESET_DAYS.get((preset_range or "1y").lower(), 365)
-        start_dt = (
-            parse_iso_date(start_date, field_name="start_date")
-            if start_date
-            else (end_dt - timedelta(days=days))
-        )
-        max_days = max(max_history_range_days, 3660)
-    elif date_mode == "smart_incremental":
-        start_dt = (
-            parse_iso_date(start_date, field_name="start_date")
-            if start_date
-            else (end_dt - timedelta(days=365))
-        )
-        max_days = max_history_range_days
-    else:
-        start_dt = (
-            parse_iso_date(start_date, field_name="start_date")
-            if start_date
-            else datetime(now.year - 1, 1, 1, tzinfo=UTC)
-        )
-        max_days = max_history_range_days
-
-    return validate_date_range(start_dt, end_dt, max_days=max_days)
-
-
-# --------------------------------------------------------------------------- #
-# Endpoints
-# --------------------------------------------------------------------------- #
 
 
 @router.get(
@@ -536,11 +204,18 @@ async def preflight_acquisition(req: PreflightRequest) -> PreflightResponse:
             if cov and str(cov.get("end_date") or "")[:10] >= target_end_str:
                 if is_index_symbol(sym):
                     try:
-                        ex_df = await storage.read_bars(
-                            symbol=sym,
-                            timeframe=tf,
-                            start=datetime(2010, 1, 1, tzinfo=UTC),
-                            end=end_dt + timedelta(days=1),
+                        ex_df = (
+                            await storage.aread_tail(
+                                sym, tf, 5, columns=("symbol", "ts", "close"),
+                                end=end_dt + timedelta(days=1),
+                            )
+                            if hasattr(storage, "aread_tail")
+                            else await storage.read_bars(
+                                symbol=sym,
+                                timeframe=tf,
+                                start=datetime(2010, 1, 1, tzinfo=UTC),
+                                end=end_dt + timedelta(days=1),
+                            )
                         )
                         if not ex_df.is_empty():
                             rc = [
@@ -550,8 +225,13 @@ async def preflight_acquisition(req: PreflightRequest) -> PreflightResponse:
                             ]
                             if rc and not check_index_price_plausibility(sym, rc):
                                 continue
-                    except Exception:
-                        pass
+                    except Exception as idx_err:
+                        logger.warning(
+                            "Preflight plausibility check failed for %s: %s",
+                            sym,
+                            idx_err,
+                            exc_info=True,
+                        )
                 up_to_date += 1
 
     needing = max(0, len(resolved) - up_to_date)
@@ -609,12 +289,13 @@ async def create_acquisition_task(req: CreateTaskRequest) -> dict[str, Any]:
             )
 
     pref = (req.provider_preference or "auto").strip().lower()
-    if pref not in ("auto", "akshare", "baostock", "yahoo", "mock"):
+    allowed_prefs = ("auto", "akshare", "baostock", "yahoo", "stooq", "tushare", "custom", "mock")
+    if pref not in allowed_prefs:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=(
                 "Unsupported provider_preference. "
-                "Must be one of ['auto', 'akshare', 'baostock', 'yahoo', 'mock']."
+                f"Must be one of {list(allowed_prefs)}."
             ),
         )
     if pref == "mock" and not settings.mock_data_allowed:
@@ -677,10 +358,7 @@ async def create_acquisition_task(req: CreateTaskRequest) -> dict[str, Any]:
         task_type=req.task_type,
         compute_device=req.compute_device,
     )
-
-    # Launch background worker
     manager.start_background_task(task_id)
-
     task_status = await manager.get_task_status(task_id)
     return {
         "task_id": task_id,
@@ -688,11 +366,6 @@ async def create_acquisition_task(req: CreateTaskRequest) -> dict[str, Any]:
         "symbols_count": len(validated_symbols),
         "created_at": task_status.get("created_at", "") if task_status else "",
     }
-
-
-_ALLOWED_TASK_STATUSES = frozenset(
-    {"PENDING", "RUNNING", "PAUSED", "SUCCESS", "PARTIAL_SUCCESS", "FAILED", "CANCELLED"}
-)
 
 
 @router.get(
@@ -719,9 +392,7 @@ async def list_acquisition_tasks(
     if hit:
         return dict(cached)
     tasks = await storage.sqlite.list_acquisition_tasks(
-        limit=limit,
-        offset=offset,
-        status=clean_status,
+        limit=limit, offset=offset, status=clean_status
     )
     payload = {"tasks": tasks, "limit": limit, "offset": offset, "count": len(tasks)}
     storage.sqlite.read_cache.set(cache_key, payload)
@@ -754,13 +425,11 @@ async def get_acquisition_task_detail(task_id: str) -> dict[str, Any]:
 async def cancel_acquisition_task(task_id: str) -> dict[str, str]:
     clean_task_id = validate_task_id(task_id)
     manager = await get_task_manager()
-    status_rec = await manager.get_task_status(clean_task_id)
-    if not status_rec:
+    if not await manager.get_task_status(clean_task_id):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Acquisition task '{clean_task_id}' not found.",
         )
-
     await manager.cancel_task(clean_task_id)
     return {
         "task_id": clean_task_id,
@@ -778,13 +447,11 @@ async def cancel_acquisition_task(task_id: str) -> dict[str, str]:
 async def pause_acquisition_task(task_id: str) -> dict[str, str]:
     clean_task_id = validate_task_id(task_id)
     manager = await get_task_manager()
-    status_rec = await manager.get_task_status(clean_task_id)
-    if not status_rec:
+    if not await manager.get_task_status(clean_task_id):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Acquisition task '{clean_task_id}' not found.",
         )
-
     await manager.pause_task(clean_task_id)
     return {
         "task_id": clean_task_id,
@@ -801,22 +468,16 @@ async def pause_acquisition_task(task_id: str) -> dict[str, str]:
 async def resume_acquisition_task(task_id: str) -> dict[str, Any]:
     clean_task_id = validate_task_id(task_id)
     manager = await get_task_manager()
-    status_rec = await manager.get_task_status(clean_task_id)
-    if not status_rec:
+    if not await manager.get_task_status(clean_task_id):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Acquisition task '{clean_task_id}' not found.",
         )
-
     resumed = await manager.resume_task(clean_task_id, background=True)
     msg = (
         "Task resumption initiated in background." if resumed else "Task already in SUCCESS state."
     )
-    return {
-        "task_id": clean_task_id,
-        "resumed": resumed,
-        "message": msg,
-    }
+    return {"task_id": clean_task_id, "resumed": resumed, "message": msg}
 
 
 @router.post(
@@ -827,13 +488,11 @@ async def resume_acquisition_task(task_id: str) -> dict[str, Any]:
 async def retry_failed_acquisition_task(task_id: str) -> dict[str, Any]:
     clean_task_id = validate_task_id(task_id)
     manager = await get_task_manager()
-    status_rec = await manager.get_task_status(clean_task_id)
-    if not status_rec:
+    if not await manager.get_task_status(clean_task_id):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Acquisition task '{clean_task_id}' not found.",
         )
-
     retried = await manager.retry_failed_task(clean_task_id, background=True)
     return {
         "task_id": clean_task_id,
@@ -859,276 +518,6 @@ async def cleanup_zombie_tasks() -> dict[str, Any]:
 
 
 @router.get(
-    "/providers/health",
-    summary="Probe connectivity of all registered data providers",
-    dependencies=[Depends(rate_limit_read)],
-)
-async def get_providers_health() -> dict[str, Any]:
-    manager = await get_task_manager()
-    results = {}
-    for pid in manager.service.registry.list_providers():
-        p = manager.service.registry.get_provider(pid)
-        try:
-            ok = await p.check_health()
-            results[pid] = {"status": "UP" if ok else "DOWN"}
-        except Exception as e:
-            logger.warning("Provider health check failed for %s: %s", pid, e)
-            results[pid] = {"status": "ERROR", "detail": "Provider health check failed."}
-    return {"providers": results}
-
-
-class ProviderTestRequest(BaseModel):
-    provider_id: str = Field(
-        "akshare",
-        description="Target provider identifier: akshare, tushare, or custom",
-    )
-    base_url: str | None = Field(
-        None,
-        description="Optional HTTPS URL override for custom/tushare probe (SSRF validated)",
-    )
-    timeout_seconds: float = Field(5.0, ge=0.5, le=30.0)
-
-
-class ProviderTestResponse(BaseModel):
-    provider_id: str
-    ok: bool
-    latency_ms: float | None = None
-    error_code: str | None = None
-    detail: str
-    checked_at: str
-
-
-_TERMINAL_TASK_STATUSES = frozenset(
-    {"SUCCESS", "FAILED", "CANCELLED", "PARTIAL_SUCCESS", "INTERRUPTED", "PAUSED"}
-)
-
-
-def _classify_probe_exception(exc: Exception) -> tuple[str, str]:
-    """Map upstream network/SSL/rate-limit exceptions to safe ErrorCode & public message."""
-    if isinstance(exc, (DataSourceSSLError, ssl.SSLError)):
-        return (
-            ErrorCode.DATA_SOURCE_SSL_ERROR.value,
-            "TLS/SSL certificate verification failed during connectivity probe.",
-        )
-    cause = exc.__cause__
-    context = exc.__context__
-    if isinstance(cause, ssl.SSLError) or isinstance(context, ssl.SSLError):
-        return (
-            ErrorCode.DATA_SOURCE_SSL_ERROR.value,
-            "TLS/SSL certificate verification failed during connectivity probe.",
-        )
-    exc_text = f"{type(exc).__name__} {exc}".lower()
-    if "ssl" in exc_text or "certificate" in exc_text or "tls" in exc_text:
-        return (
-            ErrorCode.DATA_SOURCE_SSL_ERROR.value,
-            "TLS/SSL certificate verification failed during connectivity probe.",
-        )
-    if isinstance(exc, DataSourceRateLimitError):
-        return (
-            ErrorCode.DATA_SOURCE_RATE_LIMITED.value,
-            "Upstream data provider rate-limited the probe request.",
-        )
-    if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 429:
-        return (
-            ErrorCode.DATA_SOURCE_RATE_LIMITED.value,
-            "Upstream data provider returned HTTP 429 (rate limited).",
-        )
-    if isinstance(exc, (httpx.TimeoutException, TimeoutError)):
-        return (
-            ErrorCode.DATA_SOURCE_UNAVAILABLE.value,
-            "Connectivity probe timed out waiting for upstream response.",
-        )
-    if isinstance(exc, DataSourceUnavailableError):
-        return (
-            ErrorCode.DATA_SOURCE_UNAVAILABLE.value,
-            "Upstream data provider is currently unavailable.",
-        )
-    return (
-        ErrorCode.DATA_SOURCE_UNAVAILABLE.value,
-        "Upstream data provider connectivity probe failed.",
-    )
-
-
-@router.post(
-    "/providers/test",
-    response_model=ProviderTestResponse,
-    summary="Actively test connectivity to a configured data provider",
-    dependencies=[Depends(rate_limit_write)],
-)
-async def test_provider_connectivity(req: ProviderTestRequest) -> ProviderTestResponse:
-    """Probe AKShare, BaoStock, Tushare, or custom HTTPS URL with SSRF & SSL error mapping."""
-    pid = req.provider_id.strip().lower()
-    if pid not in {"akshare", "baostock", "yahoo", "tushare", "custom"}:
-        raise InvalidRequestError(
-            "Unsupported provider_id. "
-            "Must be one of ['akshare', 'baostock', 'yahoo', 'tushare', 'custom']."
-        )
-
-    settings = get_settings()
-    secrets = load_provider_secrets(settings)
-    checked_at = datetime.now(UTC).isoformat()
-
-    if pid in ("akshare", "baostock", "yahoo"):
-        if pid == "akshare":
-            provider: AKShareProvider | BaoStockProvider | YahooFinanceProvider = AKShareProvider()
-            label = "AKShare"
-        elif pid == "baostock":
-            provider = BaoStockProvider()
-            label = "BaoStock"
-        else:
-            eff_proxy = (
-                secrets.yahoo.proxy_url
-                or secrets.network.https_proxy
-                or secrets.network.http_proxy
-                or settings.proxy_url
-            )
-            provider = YahooFinanceProvider(proxy_url=eff_proxy)
-            label = "Yahoo Finance"
-        started = time.perf_counter()
-        try:
-            healthy = await asyncio.wait_for(
-                provider.check_health(),
-                timeout=req.timeout_seconds,
-            )
-        except Exception as exc:
-            err_code, detail = _classify_probe_exception(exc)
-            logger.warning("%s connectivity test raised error (%s)", label, type(exc).__name__)
-            return ProviderTestResponse(
-                provider_id=pid,
-                ok=False,
-                latency_ms=round((time.perf_counter() - started) * 1000.0, 2),
-                error_code=err_code,
-                detail=detail,
-                checked_at=checked_at,
-            )
-
-        latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
-        if healthy:
-            return ProviderTestResponse(
-                provider_id=pid,
-                ok=True,
-                latency_ms=latency_ms,
-                error_code=None,
-                detail=f"{label} upstream reachable.",
-                checked_at=checked_at,
-            )
-        return ProviderTestResponse(
-            provider_id=pid,
-            ok=False,
-            latency_ms=latency_ms,
-            error_code=ErrorCode.DATA_SOURCE_UNAVAILABLE.value,
-            detail=f"{label} upstream health probe returned unhealthy.",
-            checked_at=checked_at,
-        )
-
-    if pid == "tushare":
-        target_raw = req.base_url if req.base_url is not None else "https://api.tushare.pro"
-        target_url = validate_external_api_url(target_raw)
-        if not secrets.tushare.token:
-            return ProviderTestResponse(
-                provider_id=pid,
-                ok=False,
-                latency_ms=None,
-                error_code=ErrorCode.INVALID_REQUEST.value,
-                detail="Tushare token is not configured.",
-                checked_at=checked_at,
-            )
-    else:
-        target_raw_opt = req.base_url if req.base_url is not None else secrets.custom.base_url
-        if not target_raw_opt:
-            raise InvalidRequestError("Custom provider base_url is required.")
-        target_url = validate_external_api_url(target_raw_opt)
-
-    verify_target: bool | str = secrets.network.ca_bundle_path or True
-    proxy_target = secrets.network.https_proxy or secrets.network.http_proxy
-    client_kwargs: dict[str, Any] = {
-        "timeout": req.timeout_seconds,
-        "follow_redirects": False,
-        "verify": verify_target,
-    }
-    if proxy_target:
-        client_kwargs["proxy"] = proxy_target
-
-    headers: dict[str, str] = {"User-Agent": f"MarketInsightEngine-Probe/{APP_VERSION}"}
-    if pid == "custom" and secrets.custom.token:
-        headers["Authorization"] = f"Bearer {secrets.custom.token}"
-
-    started = time.perf_counter()
-    try:
-        async with httpx.AsyncClient(**client_kwargs) as client:
-            if pid == "tushare":
-                resp = await client.post(
-                    target_url,
-                    json={
-                        "api_name": "trade_cal",
-                        "token": secrets.tushare.token,
-                        "params": {"exchange": "SSE"},
-                    },
-                    headers=headers,
-                )
-            else:
-                resp = await client.get(target_url, headers=headers)
-    except Exception as exc:
-        err_code, detail = _classify_probe_exception(exc)
-        logger.warning("Connectivity probe failed for %s (%s)", pid, type(exc).__name__)
-        return ProviderTestResponse(
-            provider_id=pid,
-            ok=False,
-            latency_ms=round((time.perf_counter() - started) * 1000.0, 2),
-            error_code=err_code,
-            detail=detail,
-            checked_at=checked_at,
-        )
-
-    latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
-    if resp.status_code == 429:
-        return ProviderTestResponse(
-            provider_id=pid,
-            ok=False,
-            latency_ms=latency_ms,
-            error_code=ErrorCode.DATA_SOURCE_RATE_LIMITED.value,
-            detail="Upstream provider returned HTTP 429 (rate limited).",
-            checked_at=checked_at,
-        )
-    if 300 <= resp.status_code < 400:
-        return ProviderTestResponse(
-            provider_id=pid,
-            ok=False,
-            latency_ms=latency_ms,
-            error_code=ErrorCode.DATA_SOURCE_UNAVAILABLE.value,
-            detail="Upstream provider returned an unfollowed HTTP redirect.",
-            checked_at=checked_at,
-        )
-    if resp.status_code in (401, 403):
-        return ProviderTestResponse(
-            provider_id=pid,
-            ok=False,
-            latency_ms=latency_ms,
-            error_code=ErrorCode.AUTH_INVALID_TOKEN.value,
-            detail=f"Upstream rejected credentials with HTTP {resp.status_code}.",
-            checked_at=checked_at,
-        )
-    if resp.status_code >= 400:
-        return ProviderTestResponse(
-            provider_id=pid,
-            ok=False,
-            latency_ms=latency_ms,
-            error_code=ErrorCode.DATA_SOURCE_UNAVAILABLE.value,
-            detail=f"Upstream provider responded with HTTP {resp.status_code}.",
-            checked_at=checked_at,
-        )
-
-    return ProviderTestResponse(
-        provider_id=pid,
-        ok=True,
-        latency_ms=latency_ms,
-        error_code=None,
-        detail=f"Upstream probe succeeded (HTTP {resp.status_code}).",
-        checked_at=checked_at,
-    )
-
-
-@router.get(
     "/tasks/{task_id}/events",
     summary="Stream acquisition task progress updates over SSE",
     dependencies=[Depends(rate_limit_read)],
@@ -1144,12 +533,11 @@ async def stream_acquisition_task_events(task_id: str, request: Request) -> Stre
     async def _event_stream() -> AsyncIterator[str]:
         max_ticks = 7200
         for tick in range(max_ticks):
-            if await request.is_disconnected():
+            if await is_client_disconnected(request):
                 break
             rec = initial if tick == 0 else await manager.get_task_status(clean_task_id)
             if rec is None:
-                err_payload = json.dumps({"task_id": clean_task_id, "error": "NOT_FOUND"})
-                yield f"event: error\ndata: {err_payload}\n\n"
+                yield format_sse_error({"task_id": clean_task_id, "error": "NOT_FOUND"})
                 break
 
             snapshot = {
@@ -1171,91 +559,51 @@ async def stream_acquisition_task_events(task_id: str, request: Request) -> Stre
                 "task_type": rec.get("task_type", "acquisition"),
                 "compute_device": rec.get("compute_device", "auto"),
             }
-            yield f"data: {json.dumps(snapshot)}\n\n"
-
+            yield format_sse_event(snapshot)
             if str(rec.get("status", "")).upper() in _TERMINAL_TASK_STATUSES:
                 break
             await asyncio.sleep(0.5)
 
-    return StreamingResponse(
-        _event_stream(),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "X-Accel-Buffering": "no",
-        },
-    )
+    return create_sse_response(_event_stream())
 
 
-class MetadataSyncRequest(BaseModel):
-    target: Literal["securities", "trading_calendar", "sectors", "adjustments"]
-    market: Market = Market.CN_A
-    symbol: str | None = Field(
-        default=None,
-        description="Required canonical symbol when target='adjustments'.",
-    )
-    records: list[dict[str, Any]] = Field(
-        default_factory=list,
-        max_length=5000,
-        description="Optional structured records for calendar/sector/adjustment sync.",
-    )
-
-
-class MetadataSyncResponse(BaseModel):
-    target: str
-    synced_count: int
-    source: str
-    synced_at: datetime
-
-
-@router.post(
-    "/metadata/sync",
-    response_model=MetadataSyncResponse,
-    summary="Synchronize securities, trading calendar, sector constituents, or adjustment events",
-    dependencies=[Depends(rate_limit_write), Depends(require_auth)],
-)
-async def sync_metadata(req: MetadataSyncRequest) -> MetadataSyncResponse:
-    """Trigger lightweight SQLite metadata synchronization for Step 10 tables."""
-    manager = await get_task_manager()
-    service = manager.service
-
-    try:
-        if req.target == "securities":
-            result = await service.sync_securities(market=req.market)
-        elif req.target == "trading_calendar":
-            result = await service.sync_trading_calendar(
-                market=req.market,
-                entries=req.records if req.records else None,
-            )
-        elif req.target == "sectors":
-            result = await service.sync_sector_constituents(req.records)
-        else:
-            if not req.symbol:
-                raise InvalidRequestError("'symbol' is required when target='adjustments'.")
-            clean_symbol = validate_symbol(req.symbol)
-            events: list[AdjustmentEvent] = []
-            for row in req.records:
-                if not isinstance(row, dict) or "ex_date" not in row:
-                    raise InvalidRequestError("Adjustment record requires 'ex_date'.")
-                raw_dt = row["ex_date"]
-                ex_dt = (
-                    raw_dt
-                    if isinstance(raw_dt, datetime)
-                    else parse_iso_date(str(raw_dt).strip())
-                )
-                events.append(
-                    AdjustmentEvent(
-                        symbol=clean_symbol,
-                        ex_date=ex_dt,
-                        cash_dividend=float(row.get("cash_dividend", 0.0)),
-                        bonus_ratio=float(row.get("bonus_ratio", 0.0)),
-                        rights_ratio=float(row.get("rights_ratio", 0.0)),
-                        rights_price=float(row.get("rights_price", 0.0)),
-                        source_id=str(row.get("source_id", "manual_sync")),
-                    )
-                )
-            result = await service.sync_adjustment_events(clean_symbol, events)
-    except ValueError as exc:
-        raise InvalidRequestError(str(exc)) from exc
-
-    return MetadataSyncResponse(**result)
+__all__ = [
+    "_ALLOWED_TASK_STATUSES",
+    "_DEFAULT_POOL_MEMBERS",
+    "_PRESET_DAYS",
+    "_TERMINAL_TASK_STATUSES",
+    "_build_provider_registry",
+    "_classify_probe_exception",
+    "_resolve_date_window",
+    "_resolve_target_symbols",
+    "_task_manager",
+    "AcquisitionPoolsResponse",
+    "BaseAcquisitionTargetRequest",
+    "CreateTaskRequest",
+    "MetadataSyncRequest",
+    "MetadataSyncResponse",
+    "PreflightRequest",
+    "PreflightResponse",
+    "ProviderTestRequest",
+    "ProviderTestResponse",
+    "TaskCancelResponse",
+    "TaskCreatedResponse",
+    "cancel_acquisition_task",
+    "cleanup_zombie_tasks",
+    "create_acquisition_task",
+    "get_acquisition_task_detail",
+    "get_providers_health",
+    "get_task_manager",
+    "list_acquisition_pools",
+    "list_acquisition_tasks",
+    "pause_acquisition_task",
+    "preflight_acquisition",
+    "reload_task_manager_providers",
+    "resume_acquisition_task",
+    "retry_failed_acquisition_task",
+    "router",
+    "shutdown_task_manager",
+    "stream_acquisition_task_events",
+    "sync_metadata",
+    "test_provider_connectivity",
+]

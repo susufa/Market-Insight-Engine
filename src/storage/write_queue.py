@@ -68,6 +68,7 @@ class SequentialWriteQueue:
         self._thread: threading.Thread | None = None
         self._state_lock = threading.Lock()
         self._running = False
+        self._stop_requested = threading.Event()
         self._total_flushed_batches = 0
         self._total_flushed_rows = 0
 
@@ -85,6 +86,7 @@ class SequentialWriteQueue:
             if self.is_running:
                 return
             self._running = True
+            self._stop_requested.clear()
             self._thread = threading.Thread(
                 target=self._consumer_loop,
                 name="mie-hdd-seq-writer",
@@ -144,6 +146,54 @@ class SequentialWriteQueue:
         )
         return await asyncio.wrap_future(fut)
 
+    async def enqueue_batch_async(
+        self,
+        batches: list[list[MarketBar]],
+        *,
+        overwrite_existing: bool = False,
+        immediate: bool = False,
+    ) -> list[int | Exception]:
+        """Submit all batches to the single writer before awaiting per-batch receipts (B01)."""
+        if not batches:
+            return []
+
+        def _submit_all() -> list[concurrent.futures.Future[int] | int | Exception]:
+            submitted: list[concurrent.futures.Future[int] | int | Exception] = []
+            for bars in batches:
+                if not bars:
+                    submitted.append(0)
+                    continue
+                try:
+                    fut = self.submit(
+                        bars,
+                        overwrite_existing=overwrite_existing,
+                        immediate=immediate,
+                        block=True,
+                    )
+                    submitted.append(fut)
+                except Exception as exc:
+                    submitted.append(exc)
+            return submitted
+
+        submitted = await asyncio.to_thread(_submit_all)
+        wait_indices: list[int] = []
+        wait_futs: list[asyncio.Future[int]] = []
+        results: list[int | Exception] = [0] * len(submitted)
+        for idx, item in enumerate(submitted):
+            if isinstance(item, concurrent.futures.Future):
+                wait_indices.append(idx)
+                wait_futs.append(asyncio.wrap_future(item))
+            else:
+                results[idx] = item
+
+        if wait_futs:
+            outcomes = await asyncio.gather(*wait_futs, return_exceptions=True)
+            for idx, outcome in zip(wait_indices, outcomes, strict=True):
+                if isinstance(outcome, BaseException) and not isinstance(outcome, Exception):
+                    raise outcome
+                results[idx] = int(outcome) if not isinstance(outcome, Exception) else outcome
+        return results
+
     def flush(self, timeout: float = 30.0) -> None:
         """Wait until all currently queued write requests are safely flushed to disk."""
         if not self.is_running:
@@ -166,13 +216,18 @@ class SequentialWriteQueue:
             if not self._running and self._thread is None:
                 return
             self._running = False
+            self._stop_requested.set()
             thread = self._thread
 
         if thread is not None and thread.is_alive():
             fut: concurrent.futures.Future[None] = concurrent.futures.Future()
             try:
-                self._queue.put(_WriteRequest(kind="shutdown", future=fut), timeout=5.0)
+                self._queue.put(_WriteRequest(kind="shutdown", future=fut), timeout=2.0)
                 fut.result(timeout=max(1.0, timeout))
+            except queue.Full:
+                logger.warning(
+                    "Write queue full during shutdown; falling back to stop event drain."
+                )
             except Exception as exc:
                 logger.warning("Write queue shutdown signal timed out: %s", exc)
             thread.join(timeout=max(1.0, timeout))
@@ -204,7 +259,12 @@ class SequentialWriteQueue:
                     flush_now = True
                     req = None
             else:
-                req = self._queue.get()
+                try:
+                    req = self._queue.get(timeout=0.1)
+                except queue.Empty:
+                    if self._stop_requested.is_set():
+                        break
+                    continue
 
             if req is not None:
                 if req.kind == "write":
@@ -261,7 +321,8 @@ class SequentialWriteQueue:
         ]
 
         notified_pairs: list[tuple[str, Timeframe]] = []
-        pending_resolutions: list[tuple[_WriteRequest, int]] = []
+        intraday_resolutions: list[tuple[_WriteRequest, int]] = []
+        daily_resolutions: list[tuple[_WriteRequest, int]] = []
 
         for req in intraday_reqs:
             if not req.bars:
@@ -273,7 +334,7 @@ class SequentialWriteQueue:
                 sym = req.bars[0].symbol.upper().strip()
                 tf = req.bars[0].timeframe
                 notified_pairs.append((sym, tf))
-                pending_resolutions.append((req, written))
+                intraday_resolutions.append((req, written))
             except Exception as exc:
                 if req.future is not None and not req.future.done():
                     req.future.set_exception(exc)
@@ -302,7 +363,7 @@ class SequentialWriteQueue:
 
             for req in reqs:
                 if not req.bars:
-                    pending_resolutions.append((req, 0))
+                    daily_resolutions.append((req, 0))
                     continue
                 sym = req.bars[0].symbol.upper().strip()
                 tf = req.bars[0].timeframe
@@ -310,21 +371,32 @@ class SequentialWriteQueue:
                 written = res.new_rows_count if res is not None else 0
                 if res is not None and res.revision is not None:
                     revisions.append(res.revision)
-                if res is not None:
+                is_noop = bool(
+                    res is not None
+                    and (getattr(res, "no_op", False) or (written == 0 and not res.sha256_hash))
+                )
+                if res is not None and not is_noop:
+                    is_delta = (not overwrite_flag) and written > 0
                     coverage_entries.append(
                         {
                             "symbol": sym,
                             "timeframe": tf,
                             "start_date": res.start_date,
                             "end_date": res.end_date,
-                            "row_count": max(written, res.total_rows),
+                            "row_count": written if is_delta else max(written, res.total_rows),
+                            "row_count_is_delta": is_delta,
                             "file_path": res.final_path,
                             "file_hash": res.sha256_hash,
                             "quality_status": "PASS",
                         }
                     )
                 notified_pairs.append((sym, tf))
-                pending_resolutions.append((req, written))
+                daily_resolutions.append((req, written))
+
+        # Intraday Parquet writes succeeded independently of daily SQLite batch commits (STG-09).
+        for req, written in intraday_resolutions:
+            if req.future is not None and not req.future.done():
+                req.future.set_result(written)
 
         if coverage_entries or revisions:
             try:
@@ -335,7 +407,7 @@ class SequentialWriteQueue:
                 )
             except Exception as sql_err:
                 logger.error("Batched SQLite commit failed in write queue: %s", sql_err)
-                for req, _ in pending_resolutions:
+                for req, _ in daily_resolutions:
                     if req.future is not None and not req.future.done():
                         req.future.set_exception(sql_err)
                 return
@@ -350,6 +422,6 @@ class SequentialWriteQueue:
                 except Exception as cb_err:
                     logger.warning("Post-write callback error for %s: %s", sym, cb_err)
 
-        for req, written in pending_resolutions:
+        for req, written in daily_resolutions:
             if req.future is not None and not req.future.done():
                 req.future.set_result(written)

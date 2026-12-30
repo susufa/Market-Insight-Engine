@@ -1,19 +1,18 @@
 """
 models/ml/lgbm_predictor.py
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
-Gradient Boosted Decision Trees (LightGBM) quantitative predictor.
+LEGACY COMPATIBILITY ADAPTER (v0.6.5 artifact deserialization & registry baseline).
 
-Features:
-- Point estimate for expected N-day forward return.
-- Uncertainty bands and empirical quantile bounds.
-- Categorical state probability distribution (Up / Flat / Down).
-- Tree feature importance attribution.
-- Out-of-sample Sharpe and directional accuracy evaluation.
+Retained exclusively so pre-`predictors/` LightGBM artifacts saved under
+`lightgbm_quant_model` remain loadable and comparable in `ModelRegistry` /
+`models/artifact_cache.py`. New multi-family predictor development should use
+`models/predictors/tree_predictors.py` (`LightGBMAdapter`).
 """
 
 from __future__ import annotations
 
 import json
+import logging
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -39,6 +38,8 @@ from models.thresholds import (
     compute_state_probabilities,
 )
 from models.validation.oof import compute_purged_oof_scale
+
+logger = logging.getLogger(__name__)
 
 
 class LightGBMPredictor(BasePredictor):
@@ -190,8 +191,8 @@ class LightGBMPredictor(BasePredictor):
                 )
                 if len(imp) > 0:
                     return imp
-            except Exception:
-                pass
+            except (AttributeError, TypeError, ValueError) as exc:
+                logger.debug("LightGBM booster importance fallback: %s", exc)
         if hasattr(self._model, "_Booster") and self._model._Booster is not None:
             return np.asarray(self._model.feature_importances_, dtype=float)
         return np.ones(max(1, len(self._feature_names)), dtype=float)
@@ -268,6 +269,38 @@ class LightGBMPredictor(BasePredictor):
             "model_version": self.model_version,
             "as_of": as_of,
         }
+
+    def predict_batch(
+        self,
+        features: pl.DataFrame | np.ndarray,
+        *,
+        horizon: int | None = None,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Vectorized batch predictions parity-matched to row-by-row `predict`."""
+        _ = horizon
+        if not self._fitted:
+            raise RuntimeError("Model has not been fitted yet.")
+        X = (
+            features.to_numpy()
+            if isinstance(features, pl.DataFrame)
+            else np.asarray(features, dtype=float)
+        )
+        if X.ndim == 1:
+            X = X.reshape(1, -1)
+        raw = (
+            self._booster.predict(X)
+            if self._booster is not None
+            else self._model.predict(X)
+        )
+        y_raw = np.asarray(raw, dtype=float)
+        z80 = 1.2816
+        z95 = 1.960
+        lo80 = np.round(y_raw - z80 * self._residual_std, 5)
+        hi80 = np.round(y_raw + z80 * self._residual_std, 5)
+        lo95 = np.round(y_raw - z95 * self._residual_std, 5)
+        hi95 = np.round(y_raw + z95 * self._residual_std, 5)
+        y_preds = np.round(y_raw, 5)
+        return y_preds, lo80, hi80, lo95, hi95
 
     def evaluate(
         self,

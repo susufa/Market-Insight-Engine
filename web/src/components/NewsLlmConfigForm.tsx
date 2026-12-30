@@ -1,13 +1,12 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
-  ChevronDown,
-  ChevronUp,
   Cpu,
   KeyRound,
   Newspaper,
   PlugZap,
   RefreshCw,
+  RotateCcw,
   Save,
   ShieldCheck,
   Trash2,
@@ -24,7 +23,9 @@ import {
 import { parseApiError, type FriendlyError } from '../lib/errorMessages';
 import { hasConfiguredCloudLlm, isPresetApiConfigured } from '../lib/newsUtils';
 import type { TranslationKey } from '../i18n/types';
+import { emitToast } from '../hooks/useToast';
 import { useI18n } from '../i18n/I18nContext';
+import { LlmFallbackExtension } from './LlmFallbackExtension';
 import type {
   LLMGatewayConfigSummary,
   LLMPresetInfo,
@@ -94,13 +95,16 @@ function providerGuideKey(providerId: string): TranslationKey | null {
 }
 
 interface NewsLlmConfigFormProps {
-  mode: 'onboarding' | 'modal';
+  mode: 'onboarding' | 'modal' | 'page';
   activeTab?: 'news' | 'llm';
   newsConfig: NewsConfigResponse | null;
   llmConfig: LLMGatewayConfigSummary | null;
+  configError?: FriendlyError | null;
+  onRetryConfig?: () => void;
   onConfigUpdated: (nextNews: NewsConfigResponse, nextLlm: LLMGatewayConfigSummary) => void;
   onSaveAndSyncComplete?: (nextNews: NewsConfigResponse, nextLlm: LLMGatewayConfigSummary) => void;
   onSkipOnboarding?: () => void;
+  onDirtyChange?: (dirty: boolean) => void;
 }
 
 export const NewsLlmConfigForm: React.FC<NewsLlmConfigFormProps> = ({
@@ -108,9 +112,12 @@ export const NewsLlmConfigForm: React.FC<NewsLlmConfigFormProps> = ({
   activeTab = 'news',
   newsConfig,
   llmConfig,
+  configError = null,
+  onRetryConfig,
   onConfigUpdated,
   onSaveAndSyncComplete,
   onSkipOnboarding,
+  onDirtyChange,
 }) => {
   const { locale, t } = useI18n();
 
@@ -149,15 +156,19 @@ export const NewsLlmConfigForm: React.FC<NewsLlmConfigFormProps> = ({
   const [saving, setSaving] = useState(false);
   const [saveNotice, setSaveNotice] = useState<string | null>(null);
   const [error, setError] = useState<FriendlyError | null>(null);
+  const [initialSnap, setInitialSnap] = useState('');
+  const hydratedOnceRef = useRef(false);
+  const dirtyRef = useRef(false);
 
   const hydrateFromServer = useCallback(
     (nc: NewsConfigResponse | null, lc: LLMGatewayConfigSummary | null) => {
+      const nextEn: Record<string, boolean> = {};
       if (nc) {
-        const nextEn: Record<string, boolean> = {};
         for (const p of nc.providers) nextEn[p.provider_id] = p.enabled;
         setProviderEnabled(nextEn);
         setRetentionDays(nc.retention_days || 90);
       }
+      const nextRet = nc?.retention_days || 90;
       const activeLlm = lc ?? nc?.llm_gateway ?? null;
       if (activeLlm) {
         setLlmPreset(activeLlm.provider_preset);
@@ -183,20 +194,111 @@ export const NewsLlmConfigForm: React.FC<NewsLlmConfigFormProps> = ({
       setFallbackKeyInput('');
       setClearFallbackKey(false);
       setConfirmClearFallback(false);
+      setInitialSnap(
+        JSON.stringify([
+          nextEn,
+          nextRet,
+          activeLlm?.provider_preset ?? 'deepseek',
+          activeLlm?.base_url ?? 'https://api.deepseek.com/v1',
+          activeLlm?.model_name ?? 'deepseek-chat',
+          activeLlm?.enabled ?? false,
+          Boolean(activeLlm?.fallback_enabled),
+          activeLlm?.fallback_provider_preset ?? 'deepseek',
+          activeLlm?.fallback_base_url ?? 'https://api.deepseek.com/v1',
+          activeLlm?.fallback_model_name ?? 'deepseek-chat',
+          Math.max(1, Number(activeLlm?.primary_failover_timeout_seconds ?? 15)),
+        ]),
+      );
     },
     [],
   );
 
   useEffect(() => {
-    hydrateFromServer(newsConfig, llmConfig);
+    // Late server config refreshes must never wipe unsaved user edits or secret key drafts.
+    if (!hydratedOnceRef.current || !dirtyRef.current) {
+      hydrateFromServer(newsConfig, llmConfig);
+      if (newsConfig || llmConfig) {
+        hydratedOnceRef.current = true;
+      }
+    }
   }, [newsConfig, llmConfig, hydrateFromServer]);
 
-  const presets: LLMPresetInfo[] =
+  const newsSnap = JSON.stringify([providerEnabled, retentionDays]);
+  const llmSnap = JSON.stringify([
+    llmPreset,
+    llmBaseUrl,
+    llmModelName,
+    llmEnabled,
+    fallbackEnabled,
+    fallbackPreset,
+    fallbackBaseUrl,
+    fallbackModelName,
+    failoverTimeoutSec,
+  ]);
+  const currentSnap = JSON.stringify([
+    providerEnabled,
+    retentionDays,
+    llmPreset,
+    llmBaseUrl,
+    llmModelName,
+    llmEnabled,
+    fallbackEnabled,
+    fallbackPreset,
+    fallbackBaseUrl,
+    fallbackModelName,
+    failoverTimeoutSec,
+  ]);
+  const hasNewsSecretEdits =
+    Object.values(providerKeyInputs).some((v) => v.trim() !== '') ||
+    Object.values(providerClearKeys).some(Boolean);
+  const hasLlmSecretEdits =
+    llmKeyInput.trim() !== '' ||
+    clearLlmKey ||
+    fallbackKeyInput.trim() !== '' ||
+    clearFallbackKey;
+  const hasSecretEdits = hasNewsSecretEdits || hasLlmSecretEdits;
+  const parsedInit = (() => {
+    try {
+      const arr = JSON.parse(initialSnap || '[]') as unknown[];
+      if (Array.isArray(arr) && arr.length === 11) {
+        return {
+          news: JSON.stringify(arr.slice(0, 2)),
+          llm: JSON.stringify(arr.slice(2)),
+        };
+      }
+    } catch { /* ignore */ }
+    return null;
+  })();
+  const newsDirty = Boolean(parsedInit && (newsSnap !== parsedInit.news || hasNewsSecretEdits));
+  const llmDirty = Boolean(parsedInit && (llmSnap !== parsedInit.llm || hasLlmSecretEdits));
+  const isDirty = Boolean(initialSnap && (currentSnap !== initialSnap || hasSecretEdits));
+  dirtyRef.current = isDirty;
+
+  useEffect(() => {
+    onDirtyChange?.(isDirty);
+    return () => onDirtyChange?.(false);
+  }, [isDirty, onDirtyChange]);
+
+  const presetNoteKeyMap: Record<string, TranslationKey> = {
+    deepseek: 'news.presetNoteDeepseek',
+    dashscope: 'news.presetNoteDashscope',
+    gemini_compat: 'news.presetNoteGemini',
+    openai: 'news.presetNoteOpenai',
+    zhipu: 'news.presetNoteZhipu',
+    custom: 'news.presetNoteCustom',
+  };
+
+  const rawPresets: LLMPresetInfo[] =
     llmConfig?.presets && llmConfig.presets.length > 0
       ? llmConfig.presets
       : newsConfig?.llm_gateway?.presets && newsConfig.llm_gateway.presets.length > 0
         ? newsConfig.llm_gateway.presets
         : FALLBACK_PRESETS;
+
+  const presets: LLMPresetInfo[] = rawPresets.map((p) => {
+    const key = presetNoteKeyMap[p.preset_id];
+    return key ? { ...p, notes: t(key) } : p;
+  });
 
   const providers: NewsProviderInfo[] = newsConfig?.providers ?? [];
   const keylessProviders = providers.filter((p) => !p.requires_api_key);
@@ -310,7 +412,7 @@ export const NewsLlmConfigForm: React.FC<NewsLlmConfigFormProps> = ({
     }
   };
 
-  const persistAll = async (triggerComplete: boolean) => {
+  const persistAll = async (triggerComplete: boolean, forceEnableAllKeyless = false) => {
     setSaving(true);
     setSaveNotice(null);
     setError(null);
@@ -319,7 +421,11 @@ export const NewsLlmConfigForm: React.FC<NewsLlmConfigFormProps> = ({
         const draftKey = (providerKeyInputs[p.provider_id] ?? '').trim();
         const shouldClear = Boolean(providerClearKeys[p.provider_id]);
         const nextEn =
-          draftKey && !shouldClear ? true : (providerEnabled[p.provider_id] ?? p.enabled);
+          forceEnableAllKeyless && !p.requires_api_key
+            ? true
+            : draftKey && !shouldClear
+              ? true
+              : (providerEnabled[p.provider_id] ?? p.enabled);
         return {
           provider_id: p.provider_id,
           enabled: nextEn,
@@ -362,6 +468,7 @@ export const NewsLlmConfigForm: React.FC<NewsLlmConfigFormProps> = ({
       hydrateFromServer(syncedNews, savedLlm);
       onConfigUpdated(syncedNews, savedLlm);
       setSaveNotice(t('news.cfgSavedOk'));
+      emitToast({ message: t('news.cfgSavedOk'), variant: 'success' });
       if (triggerComplete && onSaveAndSyncComplete) {
         onSaveAndSyncComplete(syncedNews, savedLlm);
       }
@@ -372,21 +479,124 @@ export const NewsLlmConfigForm: React.FC<NewsLlmConfigFormProps> = ({
     }
   };
 
-  const showNewsSection = mode === 'onboarding' || activeTab === 'news';
-  const showLlmSection = mode === 'onboarding' || activeTab === 'llm';
+  const persistNewsOnly = async () => {
+    setSaving(true);
+    setSaveNotice(null);
+    setError(null);
+    try {
+      const newsUpdates = providers.map((p) => {
+        const draftKey = (providerKeyInputs[p.provider_id] ?? '').trim();
+        const shouldClear = Boolean(providerClearKeys[p.provider_id]);
+        const nextEn =
+          draftKey && !shouldClear ? true : (providerEnabled[p.provider_id] ?? p.enabled);
+        return {
+          provider_id: p.provider_id,
+          enabled: nextEn,
+          ...(draftKey && !shouldClear ? { api_key: draftKey } : {}),
+          ...(shouldClear ? { clear_api_key: true } : {}),
+        };
+      });
+      const savedNews = await updateNewsConfig({
+        providers: newsUpdates,
+        retention_days: Math.max(1, Math.min(3650, Math.round(retentionDays || 90))),
+      });
+      const mergedLlm = llmConfig ?? savedNews.llm_gateway;
+      const syncedNews: NewsConfigResponse = {
+        ...savedNews,
+        llm_gateway: mergedLlm,
+        has_cloud_llm_ready: hasConfiguredCloudLlm(mergedLlm),
+      };
+      hydrateFromServer(syncedNews, mergedLlm);
+      onConfigUpdated(syncedNews, mergedLlm);
+      setSaveNotice(t('news.cfgSavedOk'));
+      emitToast({ message: t('news.cfgSavedOk'), variant: 'success' });
+    } catch (err) {
+      setError(parseApiError(err, locale));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const persistLlmOnly = async () => {
+    setSaving(true);
+    setSaveNotice(null);
+    setError(null);
+    try {
+      const draftLlmKey = llmKeyInput.trim();
+      const draftFbKey = fallbackKeyInput.trim();
+      const clampedTimeout = Math.max(1, Math.min(120, Number(failoverTimeoutSec || 15)));
+      const savedLlm = await updateLlmConfig({
+        provider_type: 'cloud',
+        provider_preset: llmPreset,
+        base_url: llmBaseUrl.trim(),
+        model_name: llmModelName.trim(),
+        enabled: clearLlmKey ? false : draftLlmKey ? true : llmEnabled,
+        ...(draftLlmKey && !clearLlmKey ? { api_key: draftLlmKey } : {}),
+        ...(clearLlmKey ? { clear_api_key: true } : {}),
+        fallback_enabled: clearFallbackKey ? false : draftFbKey ? true : fallbackEnabled,
+        fallback_provider_preset: fallbackPreset,
+        fallback_base_url: fallbackBaseUrl.trim(),
+        fallback_model_name: fallbackModelName.trim(),
+        primary_failover_timeout_seconds: clampedTimeout,
+        ...(draftFbKey && !clearFallbackKey ? { fallback_api_key: draftFbKey } : {}),
+        ...(clearFallbackKey ? { clear_fallback_api_key: true } : {}),
+      });
+      const syncedNews: NewsConfigResponse = {
+        providers: newsConfig?.providers ?? providers,
+        retention_days: newsConfig?.retention_days ?? retentionDays,
+        has_authoritative_news_ready: newsConfig?.has_authoritative_news_ready ?? false,
+        has_keyed_news_ready: newsConfig?.has_keyed_news_ready ?? false,
+        onboarding_required: newsConfig?.onboarding_required ?? false,
+        llm_gateway: savedLlm,
+        has_cloud_llm_ready: hasConfiguredCloudLlm(savedLlm),
+      };
+      hydrateFromServer(syncedNews, savedLlm);
+      onConfigUpdated(syncedNews, savedLlm);
+      setSaveNotice(t('news.cfgSavedOk'));
+      emitToast({ message: t('news.cfgSavedOk'), variant: 'success' });
+    } catch (err) {
+      setError(parseApiError(err, locale));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const showNewsSection = mode === 'onboarding' || mode === 'page' || activeTab === 'news';
+  const showLlmSection = mode === 'onboarding' || mode === 'page' || activeTab === 'llm';
 
   const renderNewsBlock = () => (
     <div className="flex flex-col gap-3" data-testid="news-config-section">
-      <div className="flex items-start gap-2 rounded-md border border-[var(--line)] bg-[var(--surface-sunk)] px-3 py-2 text-[0.7rem] text-[var(--ink-soft)]">
+      <div className="flex items-start gap-2 rounded-md border border-[var(--line)] bg-[var(--surface-sunk)] px-3 py-2 text-[length:var(--text-xs)] text-[var(--ink-soft)]">
         <ShieldCheck size={14} className="mt-0.5 shrink-0" style={{ color: 'var(--ok-ink)' }} />
         <span>{t('news.cfgNewsPolicyNote')}</span>
       </div>
 
-      {/* Keyless direct channels: crisp 3-column horizontal alignment */}
+      {/* Keyless direct channels: spacious full-width horizontal cards (#11) */}
       <div className="flex flex-col gap-1.5">
         <span className="eyebrow">{t('news.cfgKeylessGroup')}</span>
+        {providers.length === 0 ? (
+          <div
+            className="flex flex-wrap items-center justify-between gap-2.5 rounded-md border border-[var(--line)] bg-[var(--surface-sunk)] px-3 py-3 text-[length:var(--text-xs)]"
+            data-testid="news-providers-empty-retry"
+          >
+            <span className="text-[var(--ink-soft)]">
+              {configError ? `${configError.title}: ${configError.message}` : t('news.providersLoadError')}
+            </span>
+            {onRetryConfig && (
+              <button
+                type="button"
+                className="btn btn--primary h-7 px-3 text-[length:var(--text-xs)]"
+                data-testid="news-retry-providers-btn"
+                onClick={onRetryConfig}
+              >
+                <RefreshCw size={11} />
+                <span>{t('news.retryConfigBtn')}</span>
+              </button>
+            )}
+          </div>
+        ) : (
         <div
-          className="grid grid-cols-1 gap-2.5 md:grid-cols-3"
+          className="flex flex-col gap-2.5"
           data-testid="news-keyless-grid"
         >
           {keylessProviders.map((p) => {
@@ -395,26 +605,19 @@ export const NewsLlmConfigForm: React.FC<NewsLlmConfigFormProps> = ({
             return (
               <div
                 key={p.provider_id}
-                className="flex h-full flex-col justify-between gap-2 rounded-md border border-[var(--line)] bg-[var(--surface-sunk)] p-2.5"
+                className="flex w-full flex-col gap-2 rounded-md border border-[var(--line)] bg-[var(--surface-sunk)] px-3 py-2.5"
                 data-testid={`news-keyless-card-${p.provider_id}`}
               >
-                <div className="flex items-start justify-between gap-2">
-                  <div className="min-w-0">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="text-[0.76rem] font-semibold text-[var(--ink)]">
-                        {p.provider_id === 'aihot'
-                          ? t('news.cfgProviderAihotTitle')
-                          : p.display_name}
-                      </span>
-                      <span className="chip chip--ok">{t('news.cfgKeylessReady')}</span>
-                    </div>
-                    <p className="mt-1 text-[0.66rem] leading-relaxed text-[var(--ink-soft)]">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex min-w-0 flex-wrap items-center gap-2">
+                    <span className="text-[length:var(--text-sm)] font-semibold text-[var(--ink)]">
                       {p.provider_id === 'aihot'
-                        ? t('news.cfgProviderAihotDesc')
-                        : p.description}
-                    </p>
+                        ? t('news.cfgProviderAihotTitle')
+                        : p.display_name}
+                    </span>
+                    <span className="chip chip--ok">{t('news.cfgKeylessReady')}</span>
                   </div>
-                  <label className="flex shrink-0 cursor-pointer items-center gap-1.5 text-[0.68rem] text-[var(--ink)]">
+                  <label className="flex shrink-0 cursor-pointer items-center gap-1.5 text-[length:var(--text-xs)] text-[var(--ink)]">
                     <input
                       type="checkbox"
                       className="checkbox"
@@ -430,11 +633,17 @@ export const NewsLlmConfigForm: React.FC<NewsLlmConfigFormProps> = ({
                   </label>
                 </div>
 
-                <div className="flex items-center justify-between gap-2">
+                <p className="text-[length:var(--text-xs)] leading-relaxed text-[var(--ink-soft)]">
+                  {p.provider_id === 'aihot'
+                    ? t('news.cfgProviderAihotDesc')
+                    : p.description}
+                </p>
+
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <button
                     type="button"
                     data-testid={`test-news-${p.provider_id}`}
-                    className="btn btn--ghost h-7 px-2.5 text-[0.66rem]"
+                    className="btn btn--ghost h-7 px-2.5 text-[length:var(--text-xs)]"
                     onClick={() => void handleTestNewsSource(p.provider_id)}
                     disabled={testingNewsId === p.provider_id}
                   >
@@ -447,8 +656,8 @@ export const NewsLlmConfigForm: React.FC<NewsLlmConfigFormProps> = ({
                   </button>
                   {probe && (
                     <span
-                      className={`inline-flex items-center gap-1 text-[0.66rem] ${
-                        probe.ok ? 'text-[var(--ok-ink)]' : 'text-[var(--err-ink)]'
+                      className={`inline-flex items-center gap-1 text-[length:var(--text-xs)] ${
+                        probe.ok ? 'text-[var(--info-ink)]' : 'text-[var(--err-ink)]'
                       }`}
                     >
                       {probe.ok ? <CheckCircle2 size={11} /> : <XCircle size={11} />}
@@ -467,6 +676,7 @@ export const NewsLlmConfigForm: React.FC<NewsLlmConfigFormProps> = ({
             );
           })}
         </div>
+        )}
       </div>
 
       {/* Free-tier keyed providers */}
@@ -494,7 +704,7 @@ export const NewsLlmConfigForm: React.FC<NewsLlmConfigFormProps> = ({
                       </span>
                     )}
                   </div>
-                  <label className="flex cursor-pointer items-center gap-1.5 text-[0.68rem] text-[var(--ink)]">
+                  <label className="flex cursor-pointer items-center gap-1.5 text-[length:var(--text-xs)] text-[var(--ink)]">
                     <input
                       type="checkbox"
                       className="checkbox"
@@ -511,7 +721,7 @@ export const NewsLlmConfigForm: React.FC<NewsLlmConfigFormProps> = ({
                 </div>
 
                 {guideKey && (
-                  <p className="text-[0.66rem] text-[var(--ink-soft)]">{t(guideKey)}</p>
+                  <p className="text-[length:var(--text-xs)] text-[var(--ink-soft)]">{t(guideKey)}</p>
                 )}
 
                 <div className="flex flex-wrap items-center gap-2">
@@ -519,7 +729,7 @@ export const NewsLlmConfigForm: React.FC<NewsLlmConfigFormProps> = ({
                     type="password"
                     autoComplete="off"
                     data-testid={`news-key-input-${p.provider_id}`}
-                    className="input h-8 min-w-[14rem] flex-1 font-mono text-[0.72rem]"
+                    className="input h-8 min-w-[14rem] flex-1 font-mono text-[length:var(--text-xs)]"
                     placeholder={t('news.cfgApiKeyPlaceholder')}
                     value={providerKeyInputs[p.provider_id] ?? ''}
                     onChange={(e) => {
@@ -533,7 +743,7 @@ export const NewsLlmConfigForm: React.FC<NewsLlmConfigFormProps> = ({
                   <button
                     type="button"
                     data-testid={`test-news-${p.provider_id}`}
-                    className="btn btn--ghost h-8 px-2.5 text-[0.68rem]"
+                    className="btn btn--ghost h-8 px-2.5 text-[length:var(--text-xs)]"
                     onClick={() => void handleTestNewsSource(p.provider_id)}
                     disabled={testingNewsId === p.provider_id}
                   >
@@ -547,7 +757,7 @@ export const NewsLlmConfigForm: React.FC<NewsLlmConfigFormProps> = ({
                   {p.has_api_key && (
                     <button
                       type="button"
-                      className="btn btn--quiet h-8 px-2 text-[0.66rem]"
+                      className="btn btn--quiet h-8 px-2 text-[length:var(--text-xs)]"
                       onClick={() => {
                         setProviderKeyInputs((prev) => ({ ...prev, [p.provider_id]: '' }));
                         setProviderClearKeys((prev) => ({ ...prev, [p.provider_id]: !isClearing }));
@@ -561,8 +771,8 @@ export const NewsLlmConfigForm: React.FC<NewsLlmConfigFormProps> = ({
 
                 {probe && (
                   <div
-                    className={`flex items-center gap-1.5 text-[0.68rem] ${
-                      probe.ok ? 'text-[var(--ok-ink)]' : 'text-[var(--err-ink)]'
+                    className={`flex items-center gap-1.5 text-[length:var(--text-xs)] ${
+                      probe.ok ? 'text-[var(--info-ink)]' : 'text-[var(--err-ink)]'
                     }`}
                   >
                     {probe.ok ? <CheckCircle2 size={12} /> : <XCircle size={12} />}
@@ -582,14 +792,14 @@ export const NewsLlmConfigForm: React.FC<NewsLlmConfigFormProps> = ({
         </div>
       </div>
 
-      {/* Retention days setting in modal mode */}
-      {mode === 'modal' && (
+      {/* Retention days setting in modal or settings-page mode */}
+      {(mode === 'modal' || mode === 'page') && (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[var(--line)] bg-[var(--surface-sunk)] px-3 py-2">
           <div>
-            <div className="text-[0.74rem] font-medium text-[var(--ink)]">
+            <div className="text-[length:var(--text-xs)] font-medium text-[var(--ink)]">
               {t('news.cfgRetentionLabel')}
             </div>
-            <div className="text-[0.64rem] text-[var(--ink-soft)]">
+            <div className="text-[length:var(--text-xs)] text-[var(--ink-soft)]">
               {t('news.cfgRetentionHint')}
             </div>
           </div>
@@ -597,7 +807,7 @@ export const NewsLlmConfigForm: React.FC<NewsLlmConfigFormProps> = ({
             type="number"
             min={1}
             max={3650}
-            className="input h-8 w-24 num text-right text-[0.74rem]"
+            className="input h-8 w-24 num text-right text-[length:var(--text-xs)]"
             value={retentionDays}
             onChange={(e) => setRetentionDays(Number(e.target.value) || 90)}
           />
@@ -626,7 +836,7 @@ export const NewsLlmConfigForm: React.FC<NewsLlmConfigFormProps> = ({
                 ? `llm-fallback-preset-${preset.preset_id}`
                 : `llm-preset-${preset.preset_id}`
             }
-            className="mode-chip flex-wrap justify-between gap-1 px-2.5 py-1.5 text-[0.68rem]"
+            className="mode-chip flex-wrap justify-between gap-1 px-2.5 py-1.5 text-[length:var(--text-xs)]"
             data-active={selectedPreset === preset.preset_id}
             onClick={() => onSelect(preset)}
           >
@@ -638,7 +848,7 @@ export const NewsLlmConfigForm: React.FC<NewsLlmConfigFormProps> = ({
                     ? `llm-fallback-preset-configured-${preset.preset_id}`
                     : `llm-preset-configured-${preset.preset_id}`
                 }
-                className="rounded px-1.5 py-0.5 text-[0.58rem] font-semibold leading-none"
+                className="rounded px-1.5 py-0.5 text-[0.75rem] font-semibold leading-none"
                 style={{
                   border: '1px solid var(--accent)',
                   background: 'var(--accent-soft)',
@@ -663,7 +873,7 @@ export const NewsLlmConfigForm: React.FC<NewsLlmConfigFormProps> = ({
       <div className="flex flex-col gap-3" data-testid="llm-config-section">
         {/* Cloud-only notice banner — local models strictly excluded in UI */}
         <div
-          className="flex items-start gap-2 rounded-md border border-[var(--line)] bg-[var(--surface-sunk)] px-3 py-2 text-[0.7rem] text-[var(--ink-soft)]"
+          className="flex items-start gap-2 rounded-md border border-[var(--line)] bg-[var(--surface-sunk)] px-3 py-2 text-[length:var(--text-xs)] text-[var(--ink-soft)]"
           data-testid="llm-cloud-only-notice"
         >
           <Cpu size={14} className="mt-0.5 shrink-0" style={{ color: 'var(--accent)' }} />
@@ -681,7 +891,7 @@ export const NewsLlmConfigForm: React.FC<NewsLlmConfigFormProps> = ({
                 <button
                   type="button"
                   data-testid="llm-clear-all-btn"
-                  className="btn btn--quiet h-6 px-2 text-[0.64rem]"
+                  className="btn btn--quiet h-6 px-2 text-[length:var(--text-xs)]"
                   disabled={saving}
                   onClick={() => setConfirmClearAll(true)}
                 >
@@ -693,7 +903,7 @@ export const NewsLlmConfigForm: React.FC<NewsLlmConfigFormProps> = ({
                   <button
                     type="button"
                     data-testid="llm-clear-all-confirm-btn"
-                    className="btn btn--ghost h-6 border-[var(--err-ink)] px-2 text-[0.64rem] text-[var(--err-ink)]"
+                    className="btn btn--ghost h-6 border-[var(--err-ink)] px-2 text-[length:var(--text-xs)] text-[var(--err-ink)]"
                     disabled={saving}
                     onClick={() => void handleClearLlmSlot('all')}
                   >
@@ -702,7 +912,7 @@ export const NewsLlmConfigForm: React.FC<NewsLlmConfigFormProps> = ({
                   </button>
                   <button
                     type="button"
-                    className="btn btn--quiet h-6 px-2 text-[0.64rem]"
+                    className="btn btn--quiet h-6 px-2 text-[length:var(--text-xs)]"
                     onClick={() => setConfirmClearAll(false)}
                   >
                     <span>{t('news.cfgLlmClearCancelBtn')}</span>
@@ -720,7 +930,7 @@ export const NewsLlmConfigForm: React.FC<NewsLlmConfigFormProps> = ({
             <input
               type="text"
               data-testid="llm-base-url-input"
-              className="input h-8 font-mono text-[0.72rem]"
+              className="input h-8 font-mono text-[length:var(--text-xs)]"
               value={llmBaseUrl}
               onChange={(e) => setLlmBaseUrl(e.target.value)}
             />
@@ -730,7 +940,7 @@ export const NewsLlmConfigForm: React.FC<NewsLlmConfigFormProps> = ({
             <input
               type="text"
               data-testid="llm-model-name-input"
-              className="input h-8 font-mono text-[0.72rem]"
+              className="input h-8 font-mono text-[length:var(--text-xs)]"
               value={llmModelName}
               onChange={(e) => setLlmModelName(e.target.value)}
             />
@@ -751,7 +961,7 @@ export const NewsLlmConfigForm: React.FC<NewsLlmConfigFormProps> = ({
               type="password"
               autoComplete="off"
               data-testid="llm-api-key-input"
-              className="input h-8 min-w-[14rem] flex-1 font-mono text-[0.72rem]"
+              className="input h-8 min-w-[14rem] flex-1 font-mono text-[length:var(--text-xs)]"
               placeholder={t('news.cfgApiKeyPlaceholder')}
               value={llmKeyInput}
               onChange={(e) => {
@@ -765,7 +975,7 @@ export const NewsLlmConfigForm: React.FC<NewsLlmConfigFormProps> = ({
             <button
               type="button"
               data-testid="test-llm-btn"
-              className="btn btn--ghost h-8 px-3 text-[0.68rem]"
+              className="btn btn--ghost h-8 px-3 text-[length:var(--text-xs)]"
               onClick={() => void handleTestLlm('primary')}
               disabled={testingLlm}
             >
@@ -775,7 +985,7 @@ export const NewsLlmConfigForm: React.FC<NewsLlmConfigFormProps> = ({
             {activeLlm?.has_api_key && (
               <button
                 type="button"
-                className="btn btn--quiet h-8 px-2 text-[0.66rem]"
+                className="btn btn--quiet h-8 px-2 text-[length:var(--text-xs)]"
                 onClick={() => {
                   setLlmKeyInput('');
                   setClearLlmKey((prev) => !prev);
@@ -788,7 +998,7 @@ export const NewsLlmConfigForm: React.FC<NewsLlmConfigFormProps> = ({
           </div>
         </div>
 
-        <label className="flex cursor-pointer items-center gap-2 text-[0.72rem] text-[var(--ink-soft)]">
+        <label className="flex cursor-pointer items-center gap-2 text-[length:var(--text-xs)] text-[var(--ink-soft)]">
           <input
             type="checkbox"
             className="checkbox"
@@ -800,9 +1010,9 @@ export const NewsLlmConfigForm: React.FC<NewsLlmConfigFormProps> = ({
 
         {llmTestResult && (
           <div
-            className={`flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-[0.7rem] ${
+            className={`flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-[length:var(--text-xs)] ${
               llmTestResult.ok
-                ? 'border-[var(--ok-ink)]/40 bg-[var(--surface-sunk)] text-[var(--ok-ink)]'
+                ? 'border-[var(--ok-ink)]/40 bg-[var(--surface-sunk)] text-[var(--info-ink)]'
                 : 'border-[var(--err-ink)]/40 bg-[var(--surface-sunk)] text-[var(--err-ink)]'
             }`}
             data-testid="llm-test-result"
@@ -820,203 +1030,40 @@ export const NewsLlmConfigForm: React.FC<NewsLlmConfigFormProps> = ({
           </div>
         )}
 
-        {/* Dual Cloud LLM Inline Extension Box (extends inside SAME container below primary) */}
-        <div
-          className="rounded-md border border-[var(--line)] bg-[var(--surface-sunk)]"
-          data-testid="llm-fallback-box"
-        >
-          <button
-            type="button"
-            data-testid="llm-fallback-toggle-box"
-            className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left transition-colors hover:bg-[var(--surface)]"
-            aria-expanded={fallbackExpanded}
-            onClick={() => setFallbackExpanded((prev) => !prev)}
-          >
-            <span className="text-[0.72rem] font-medium text-[var(--ink)]">
-              {t('news.cfgFallbackTriggerLabel')}
-            </span>
-            <div className="flex items-center gap-2">
-              {activeLlm?.fallback_enabled && activeLlm?.fallback_has_api_key && (
-                <span className="chip chip--ok" data-testid="llm-fallback-ready-pill">
-                  {t('news.cfgFallbackReadyStatus', { preset: fbPresetLabel })}
-                </span>
-              )}
-              {fallbackExpanded ? (
-                <ChevronUp size={13} className="text-[var(--ink-soft)]" />
-              ) : (
-                <ChevronDown size={13} className="text-[var(--ink-soft)]" />
-              )}
-            </div>
-          </button>
-
-          {fallbackExpanded && (
-            <div
-              className="flex flex-col gap-3 border-t border-[var(--line)] px-3 py-3"
-              data-testid="llm-fallback-extension"
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <label className="flex cursor-pointer items-center gap-2 text-[0.72rem] font-medium text-[var(--ink)]">
-                  <input
-                    type="checkbox"
-                    className="checkbox"
-                    data-testid="llm-fallback-enable-checkbox"
-                    checked={fallbackEnabled}
-                    onChange={(e) => setFallbackEnabled(e.target.checked)}
-                  />
-                  <span>{t('news.cfgFallbackEnableToggle')}</span>
-                </label>
-
-                <div className="flex items-center gap-1.5">
-                  {!confirmClearFallback ? (
-                    <button
-                      type="button"
-                      data-testid="llm-clear-fallback-btn"
-                      className="btn btn--quiet h-6 px-2 text-[0.64rem]"
-                      disabled={saving}
-                      onClick={() => setConfirmClearFallback(true)}
-                    >
-                      <Trash2 size={11} />
-                      <span>{t('news.cfgFallbackClearBtn')}</span>
-                    </button>
-                  ) : (
-                    <>
-                      <button
-                        type="button"
-                        data-testid="llm-clear-fallback-confirm-btn"
-                        className="btn btn--ghost h-6 border-[var(--err-ink)] px-2 text-[0.64rem] text-[var(--err-ink)]"
-                        disabled={saving}
-                        onClick={() => void handleClearLlmSlot('fallback')}
-                      >
-                        <Trash2 size={11} />
-                        <span>{t('news.cfgFallbackClearConfirmBtn')}</span>
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn--quiet h-6 px-2 text-[0.64rem]"
-                        onClick={() => setConfirmClearFallback(false)}
-                      >
-                        <span>{t('news.cfgLlmClearCancelBtn')}</span>
-                      </button>
-                    </>
-                  )}
-                </div>
-              </div>
-
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-[var(--line)] bg-[var(--surface)] px-2.5 py-2">
-                <div className="min-w-0">
-                  <div className="text-[0.7rem] font-medium text-[var(--ink)]">
-                    {t('news.cfgFallbackTimeoutLabel')}
-                  </div>
-                  <div className="text-[0.62rem] text-[var(--ink-soft)]">
-                    {t('news.cfgFallbackTimeoutHint')}
-                  </div>
-                </div>
-                <input
-                  type="number"
-                  min={1}
-                  max={120}
-                  step={1}
-                  data-testid="llm-failover-timeout-input"
-                  className="input h-7 w-20 num text-right text-[0.72rem]"
-                  value={failoverTimeoutSec}
-                  onChange={(e) => setFailoverTimeoutSec(Math.max(1, Number(e.target.value) || 15))}
-                />
-              </div>
-
-              <div className="flex flex-col gap-1.5">
-                <span className="eyebrow">{t('news.cfgFallbackPresetsLabel')}</span>
-                {renderPresetGrid('fallback', fallbackPreset, handleSelectFallbackPreset)}
-              </div>
-
-              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-                <label className="flex flex-col gap-1">
-                  <span className="eyebrow">{t('news.cfgFallbackBaseUrlLabel')}</span>
-                  <input
-                    type="text"
-                    data-testid="llm-fallback-base-url-input"
-                    className="input h-8 font-mono text-[0.72rem]"
-                    value={fallbackBaseUrl}
-                    onChange={(e) => setFallbackBaseUrl(e.target.value)}
-                  />
-                </label>
-                <label className="flex flex-col gap-1">
-                  <span className="eyebrow">{t('news.cfgFallbackModelLabel')}</span>
-                  <input
-                    type="text"
-                    data-testid="llm-fallback-model-name-input"
-                    className="input h-8 font-mono text-[0.72rem]"
-                    value={fallbackModelName}
-                    onChange={(e) => setFallbackModelName(e.target.value)}
-                  />
-                </label>
-              </div>
-
-              <div className="flex flex-col gap-1.5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="eyebrow">{t('news.cfgFallbackKeyLabel')}</span>
-                  {activeLlm?.fallback_has_api_key &&
-                    activeLlm?.fallback_masked_key &&
-                    !clearFallbackKey && (
-                      <span className="chip chip--ok num">
-                        {t('news.cfgMaskedSaved', { mask: activeLlm.fallback_masked_key })}
-                      </span>
-                    )}
-                </div>
-                <div className="flex flex-wrap items-center gap-2">
-                  <input
-                    type="password"
-                    autoComplete="off"
-                    data-testid="llm-fallback-api-key-input"
-                    className="input h-8 min-w-[14rem] flex-1 font-mono text-[0.72rem]"
-                    placeholder={t('news.cfgApiKeyPlaceholder')}
-                    value={fallbackKeyInput}
-                    onChange={(e) => {
-                      setFallbackKeyInput(e.target.value);
-                      if (e.target.value.trim()) {
-                        setClearFallbackKey(false);
-                        setFallbackEnabled(true);
-                      }
-                    }}
-                  />
-                  <button
-                    type="button"
-                    data-testid="test-llm-fallback-btn"
-                    className="btn btn--ghost h-8 px-3 text-[0.68rem]"
-                    onClick={() => void handleTestLlm('fallback')}
-                    disabled={testingFallback}
-                  >
-                    <PlugZap size={12} className={testingFallback ? 'spin' : ''} />
-                    <span>
-                      {testingFallback ? t('news.cfgTestingBtn') : t('news.cfgFallbackTestBtn')}
-                    </span>
-                  </button>
-                </div>
-              </div>
-
-              {fallbackTestResult && (
-                <div
-                  className={`flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-[0.7rem] ${
-                    fallbackTestResult.ok
-                      ? 'border-[var(--ok-ink)]/40 bg-[var(--surface)] text-[var(--ok-ink)]'
-                      : 'border-[var(--err-ink)]/40 bg-[var(--surface)] text-[var(--err-ink)]'
-                  }`}
-                  data-testid="llm-fallback-test-result"
-                >
-                  {fallbackTestResult.ok ? <CheckCircle2 size={12} /> : <XCircle size={12} />}
-                  <span>
-                    {fallbackTestResult.ok
-                      ? t('news.cfgTestLlmOk', {
-                          latency: Math.round(fallbackTestResult.latency_ms),
-                          model: fallbackTestResult.model_name,
-                          preview: fallbackTestResult.response_preview || 'ok',
-                        })
-                      : fallbackTestResult.error || 'Fallback connection test failed'}
-                  </span>
-                </div>
-              )}
-            </div>
-          )}
-        </div>
+        {/* Dual Cloud LLM Inline Extension Box */}
+        <LlmFallbackExtension
+          activeLlm={activeLlm}
+          fbPresetLabel={fbPresetLabel}
+          fallbackExpanded={fallbackExpanded}
+          onToggleExpanded={() => setFallbackExpanded((prev) => !prev)}
+          fallbackEnabled={fallbackEnabled}
+          onFallbackEnabledChange={setFallbackEnabled}
+          confirmClearFallback={confirmClearFallback}
+          onConfirmClearFallbackChange={setConfirmClearFallback}
+          saving={saving}
+          onClearFallback={() => void handleClearLlmSlot('fallback')}
+          failoverTimeoutSec={failoverTimeoutSec}
+          onFailoverTimeoutChange={setFailoverTimeoutSec}
+          fallbackPreset={fallbackPreset}
+          onSelectFallbackPreset={handleSelectFallbackPreset}
+          renderPresetGrid={renderPresetGrid}
+          fallbackBaseUrl={fallbackBaseUrl}
+          onFallbackBaseUrlChange={setFallbackBaseUrl}
+          fallbackModelName={fallbackModelName}
+          onFallbackModelNameChange={setFallbackModelName}
+          clearFallbackKey={clearFallbackKey}
+          fallbackKeyInput={fallbackKeyInput}
+          onFallbackKeyInputChange={(val) => {
+            setFallbackKeyInput(val);
+            if (val.trim()) {
+              setClearFallbackKey(false);
+              setFallbackEnabled(true);
+            }
+          }}
+          testingFallback={testingFallback}
+          onTestFallback={() => void handleTestLlm('fallback')}
+          fallbackTestResult={fallbackTestResult}
+        />
       </div>
     );
   };
@@ -1029,7 +1076,7 @@ export const NewsLlmConfigForm: React.FC<NewsLlmConfigFormProps> = ({
           data-testid="news-cfg-scroll-body"
         >
           {error && (
-            <div className="note note--danger flex items-center gap-2 text-[0.72rem]">
+            <div className="note note--danger flex items-center gap-2 text-[length:var(--text-xs)]">
               <TriangleAlert size={13} className="shrink-0" />
               <span>
                 {error.title}: {error.message}
@@ -1038,7 +1085,7 @@ export const NewsLlmConfigForm: React.FC<NewsLlmConfigFormProps> = ({
           )}
 
           {saveNotice && (
-            <div className="note flex items-center gap-2 text-[0.72rem] text-[var(--ok-ink)]">
+            <div className="note flex items-center gap-2 text-[length:var(--text-xs)] text-[var(--info-ink)]">
               <CheckCircle2 size={13} className="shrink-0" />
               <span>{saveNotice}</span>
             </div>
@@ -1055,7 +1102,7 @@ export const NewsLlmConfigForm: React.FC<NewsLlmConfigFormProps> = ({
           <button
             type="button"
             data-testid="news-cfg-save-btn"
-            className="btn btn--primary h-8 px-4 text-[0.74rem]"
+            className="btn btn--primary h-8 px-4 text-[length:var(--text-xs)]"
             onClick={() => void persistAll(false)}
             disabled={saving}
           >
@@ -1067,10 +1114,121 @@ export const NewsLlmConfigForm: React.FC<NewsLlmConfigFormProps> = ({
     );
   }
 
+  if (mode === 'page') {
+    return (
+      <div className="flex flex-col gap-3" data-testid="news-llm-settings-page-form">
+        {error && (
+          <div className="note note--danger flex items-center gap-2 text-[length:var(--text-xs)]">
+            <TriangleAlert size={13} className="shrink-0" />
+            <span>
+              {error.title}: {error.message}
+            </span>
+          </div>
+        )}
+
+        {saveNotice && (
+          <div className="note flex items-center gap-2 text-[length:var(--text-xs)] text-[var(--info-ink)]">
+            <CheckCircle2 size={13} className="shrink-0" />
+            <span>{saveNotice}</span>
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
+          <div className="moss-card p-4 gap-3">
+            <div className="flex items-center justify-between gap-2 border-b border-[var(--line)] pb-2.5">
+              <div className="flex items-center gap-2">
+                <Newspaper size={15} style={{ color: 'var(--accent)' }} />
+                <span className="text-[length:var(--text-md)] font-semibold text-[var(--ink)]">
+                  {t('news.cfgTabNews')}
+                </span>
+              </div>
+              <button
+                type="button"
+                data-testid="news-only-save-btn"
+                className={`btn h-7 px-3 text-[length:var(--text-xs)] ${newsDirty ? 'btn--primary' : 'btn--ghost'}`}
+                onClick={() => void persistNewsOnly()}
+                disabled={saving}
+              >
+                <Save size={11} />
+                <span>{t('news.cfgSaveBtn')}</span>
+              </button>
+            </div>
+            {renderNewsBlock()}
+          </div>
+
+          <div className="moss-card p-4 gap-3">
+            <div className="flex items-center justify-between gap-2 border-b border-[var(--line)] pb-2.5">
+              <div className="flex items-center gap-2">
+                <KeyRound size={15} style={{ color: 'var(--accent)' }} />
+                <span className="text-[length:var(--text-md)] font-semibold text-[var(--ink)]">
+                  {t('news.cfgTabLlm')}
+                </span>
+              </div>
+              <button
+                type="button"
+                data-testid="llm-only-save-btn"
+                className={`btn h-7 px-3 text-[length:var(--text-xs)] ${llmDirty ? 'btn--primary' : 'btn--ghost'}`}
+                onClick={() => void persistLlmOnly()}
+                disabled={saving}
+              >
+                <Save size={11} />
+                <span>{t('news.cfgSaveBtn')}</span>
+              </button>
+            </div>
+            {renderLlmBlock()}
+          </div>
+        </div>
+
+        {isDirty ? (
+          <div className="settings-dirty-bar" data-testid="news-llm-dirty-bar">
+            <span className="text-[length:var(--text-xs)] font-semibold text-[var(--warn-ink)]">
+              {t('settings.dirtyBanner')}
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                className="btn btn--quiet h-8 px-3 text-[length:var(--text-xs)]"
+                data-testid="news-cfg-reset-btn"
+                onClick={() => hydrateFromServer(newsConfig, llmConfig)}
+                disabled={saving}
+              >
+                <RotateCcw size={12} />
+                <span>{t('settings.dirtyResetBtn')}</span>
+              </button>
+              <button
+                type="button"
+                data-testid="news-cfg-save-btn"
+                className="btn btn--primary h-8 px-4 text-[length:var(--text-xs)]"
+                onClick={() => void persistAll(false)}
+                disabled={saving}
+              >
+                {saving ? <RefreshCw size={12} className="spin" /> : <Save size={12} />}
+                <span>{saving ? t('news.cfgSavingBtn') : t('news.cfgSaveBtn')}</span>
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="flex items-center justify-end border-t border-[var(--line)] pt-3">
+            <button
+              type="button"
+              data-testid="news-cfg-save-btn"
+              className="btn btn--primary h-9 px-4 text-[length:var(--text-xs)]"
+              onClick={() => void persistAll(false)}
+              disabled={saving}
+            >
+              {saving ? <RefreshCw size={12} className="spin" /> : <Save size={12} />}
+              <span>{saving ? t('news.cfgSavingBtn') : t('news.cfgSaveBtn')}</span>
+            </button>
+          </div>
+        )}
+      </div>
+    );
+  }
+
   return (
     <div className="flex flex-col gap-3">
       {error && (
-        <div className="note note--danger flex items-center gap-2 text-[0.72rem]">
+        <div className="note note--danger selectable flex items-center gap-2 text-[length:var(--text-xs)]">
           <TriangleAlert size={13} className="shrink-0" />
           <span>
             {error.title}: {error.message}
@@ -1079,55 +1237,87 @@ export const NewsLlmConfigForm: React.FC<NewsLlmConfigFormProps> = ({
       )}
 
       {saveNotice && (
-        <div className="note flex items-center gap-2 text-[0.72rem] text-[var(--ok-ink)]">
+        <div className="note flex items-center gap-2 text-[length:var(--text-xs)] text-[var(--info-ink)]">
           <CheckCircle2 size={13} className="shrink-0" />
           <span>{saveNotice}</span>
         </div>
       )}
 
-      <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
-        <div className="moss-card p-4 gap-3">
-          <div className="flex items-center gap-2 border-b border-[var(--line)] pb-2.5">
-            <Newspaper size={15} style={{ color: 'var(--accent)' }} />
-            <div className="flex flex-col">
-              <span className="eyebrow" style={{ color: 'var(--accent)' }}>
-                {t('news.onbStep1Tag')}
-              </span>
-              <span className="text-[0.86rem] font-semibold text-[var(--ink)]">
-                {t('news.onbStep1Title')}
-              </span>
-            </div>
-          </div>
-          <p className="text-[0.72rem] leading-relaxed text-[var(--ink-soft)]">
-            {t('news.onbStep1Desc')}
-          </p>
-          {renderNewsBlock()}
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[var(--accent)] bg-[var(--surface-sunk)] px-4 py-3.5">
+        <div className="flex flex-col gap-1">
+          <span className="eyebrow" style={{ color: 'var(--accent-text)' }}>
+            {t('news.onbStep1Tag')}
+          </span>
+          <span className="text-[length:var(--text-sm)] font-semibold text-[var(--ink)]">
+            {t('news.onbQuickStartTitle')}
+          </span>
+          <span className="text-[length:var(--text-xs)] text-[var(--ink-soft)]">
+            {t('news.onbQuickStartDesc')}
+          </span>
         </div>
-
-        <div className="moss-card p-4 gap-3">
-          <div className="flex items-center gap-2 border-b border-[var(--line)] pb-2.5">
-            <KeyRound size={15} style={{ color: 'var(--accent)' }} />
-            <div className="flex flex-col">
-              <span className="eyebrow" style={{ color: 'var(--accent)' }}>
-                {t('news.onbStep2Tag')}
-              </span>
-              <span className="text-[0.86rem] font-semibold text-[var(--ink)]">
-                {t('news.onbStep2Title')}
-              </span>
-            </div>
-          </div>
-          <p className="text-[0.72rem] leading-relaxed text-[var(--ink-soft)]">
-            {t('news.onbStep2Desc')}
-          </p>
-          {renderLlmBlock()}
-        </div>
+        <button
+          type="button"
+          data-testid="news-onb-quick-start-btn"
+          className="btn btn--primary h-9 shrink-0 px-4 text-[length:var(--text-xs)]"
+          disabled={saving}
+          onClick={() => void persistAll(true, true)}
+        >
+          {saving ? <RefreshCw size={13} className="spin" /> : <Newspaper size={13} />}
+          <span>{saving ? t('news.cfgSavingBtn') : t('news.onbQuickStartBtn')}</span>
+        </button>
       </div>
+
+      <details className="rounded-lg border border-[var(--line)] bg-[var(--surface)]" data-testid="news-onb-advanced-details">
+        <summary
+          className="cursor-pointer px-4 py-2.5 text-[length:var(--text-xs)] font-semibold text-[var(--ink-soft)] hover:text-[var(--ink)]"
+          data-testid="news-onb-advanced-toggle"
+        >
+          {t('news.onbAdvancedToggle')}
+        </summary>
+        <div className="grid grid-cols-1 gap-4 border-t border-[var(--line)] p-4 xl:grid-cols-2">
+          <div className="moss-card p-4 gap-3">
+            <div className="flex items-center gap-2 border-b border-[var(--line)] pb-2.5">
+              <Newspaper size={15} style={{ color: 'var(--accent)' }} />
+              <div className="flex flex-col">
+                <span className="eyebrow" style={{ color: 'var(--accent-text)' }}>
+                  {t('news.onbStep1Tag')}
+                </span>
+                <span className="text-[length:var(--text-sm)] font-semibold text-[var(--ink)]">
+                  {t('news.onbStep1Title')}
+                </span>
+              </div>
+            </div>
+            <p className="text-[length:var(--text-xs)] leading-relaxed text-[var(--ink-soft)]">
+              {t('news.onbStep1Desc')}
+            </p>
+            {renderNewsBlock()}
+          </div>
+
+          <div className="moss-card p-4 gap-3">
+            <div className="flex items-center gap-2 border-b border-[var(--line)] pb-2.5">
+              <KeyRound size={15} style={{ color: 'var(--accent)' }} />
+              <div className="flex flex-col">
+                <span className="eyebrow" style={{ color: 'var(--accent-text)' }}>
+                  {t('news.onbStep2Tag')}
+                </span>
+                <span className="text-[length:var(--text-sm)] font-semibold text-[var(--ink)]">
+                  {t('news.onbStep2Title')}
+                </span>
+              </div>
+            </div>
+            <p className="text-[length:var(--text-xs)] leading-relaxed text-[var(--ink-soft)]">
+              {t('news.onbStep2Desc')}
+            </p>
+            {renderLlmBlock()}
+          </div>
+        </div>
+      </details>
 
       <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
         <button
           type="button"
           data-testid="news-onb-skip-btn"
-          className="btn btn--quiet h-9 px-3.5 text-[0.74rem]"
+          className="btn btn--quiet h-9 px-3.5 text-[length:var(--text-xs)]"
           onClick={onSkipOnboarding}
           disabled={saving}
         >
@@ -1137,7 +1327,7 @@ export const NewsLlmConfigForm: React.FC<NewsLlmConfigFormProps> = ({
         <button
           type="button"
           data-testid="news-onb-save-sync-btn"
-          className="btn btn--primary h-9 px-4 text-[0.76rem]"
+          className="btn btn--ghost h-9 px-4 text-[length:var(--text-xs)]"
           onClick={() => void persistAll(true)}
           disabled={saving}
         >

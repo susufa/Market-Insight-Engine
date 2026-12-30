@@ -10,8 +10,6 @@ and zero-pickle safe artifact persistence.
 from __future__ import annotations
 
 import hashlib
-import json
-import shutil
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -23,19 +21,10 @@ import numpy as np
 import polars as pl
 
 from core.exceptions import DataLeakageDetectedError
-from core.security import resolve_safe_path, sanitize_path_component
 from core.version import APP_VERSION
-from models.artifact_security import (
-    ArtifactFileRecord,
-    ModelManifest,
-    atomic_write_text,
-    compute_sha256_file,
-    verify_manifest_and_files,
-)
+from models.arena_report import export_arena_markdown, persist_quant_adapter_safely
 from models.calibration.conformal import ConformalIntervalCalibrator, compute_winkler_interval_score
 from models.feature_pipeline import (
-    FEATURE_SCHEMA_HASH,
-    FEATURE_SCHEMA_VERSION,
     QuantFeaturePipeline,
 )
 from models.metrics import MetricRegistry
@@ -51,131 +40,12 @@ from models.predictors.factory import (
     normalize_quant_family,
 )
 from models.thresholds import ThresholdMode, build_threshold_policy
+from models.validation.fold_metrics import (
+    aggregate_pooled_oos_metrics,
+    build_purged_splits,
+    safe_ic,
+)
 from models.validation.leakage_guard import LeakageGuard
-from models.validation.splitter import TimeSeriesSplitter
-
-
-def persist_quant_adapter_safely(
-    *,
-    adapter: QuantPredictorAdapter,
-    symbol: str,
-    region: str,
-    horizon: int,
-    feat_names: list[str],
-    metrics: dict[str, Any],
-    train_start: datetime,
-    train_end: datetime,
-    staging_dir: Path,
-    models_root: Path,
-) -> dict[str, Any]:
-    """Persist fitted `QuantPredictorAdapter` atomically inside `models_root` with SHA-256."""
-    sym_slug = symbol.lower().replace(".", "_")
-    fam_slug = str(adapter.model_family).replace(":", "_").strip("_-") or "model"
-    stamp = datetime.now(UTC).strftime("%Y%m%d%H%M%S")
-    raw_model_id = f"mdl_{sym_slug}_{fam_slug[:20]}_{horizon}_{stamp}_{uuid4().hex[:6]}"
-    if len(raw_model_id) > 64:
-        raw_model_id = f"mdl_{fam_slug[:24]}_h{horizon}_{stamp}_{uuid4().hex[:6]}"
-    model_id = sanitize_path_component(raw_model_id[:64].rstrip("_-"), field_name="model_id")
-
-    stage_art_dir = staging_dir / model_id
-    stage_art_dir.mkdir(parents=True, exist_ok=True)
-    primary_path = adapter.save_safe(stage_art_dir)
-
-    trained_at = datetime.now(UTC).isoformat()
-    schema_meta: dict[str, Any] = {
-        "model_id": model_id,
-        "symbol": symbol,
-        "region": region,
-        "model_family": adapter.model_family,
-        "effective_family": adapter.effective_family,
-        "fallback_used": adapter.fallback_used,
-        "fallback_reason": adapter.fallback_reason,
-        "horizon": horizon,
-        "feature_schema_version": FEATURE_SCHEMA_VERSION,
-        "feature_schema_hash": FEATURE_SCHEMA_HASH,
-        "feature_names": feat_names,
-        "conformal": adapter.conformal.to_dict(),
-        "metrics": metrics,
-        "trained_at": trained_at,
-    }
-    schema_meta_path = Path(
-        resolve_safe_path(stage_art_dir, "schema_meta.json", allow_symlinks=False)
-    )
-    atomic_write_text(
-        schema_meta_path,
-        json.dumps(schema_meta, indent=2, ensure_ascii=False),
-        allowed_root=stage_art_dir,
-    )
-
-    files_map: dict[str, ArtifactFileRecord] = {}
-    total_bytes = 0
-    for fpath in sorted(stage_art_dir.iterdir()):
-        if fpath.is_file() and fpath.name != "manifest.json":
-            size_b = int(fpath.stat().st_size)
-            total_bytes += size_b
-            files_map[fpath.name] = ArtifactFileRecord(
-                sha256=compute_sha256_file(fpath),
-                size_bytes=max(1, size_b),
-            )
-
-    primary_sha256 = files_map[primary_path.name].sha256
-    manifest = ModelManifest(
-        model_id=model_id,
-        model_name=adapter.model_name,
-        model_version=adapter.model_version,
-        scope="per_symbol",
-        symbol=symbol,
-        market=region,
-        timeframe="1d",
-        horizon=horizon,
-        feature_names=feat_names,
-        feature_schema_hash=FEATURE_SCHEMA_HASH,
-        config_fingerprint=adapter.config_fingerprint(),
-        serialization_format=adapter.serialization_format,
-        params=adapter.get_params(),
-        threshold_policy=adapter.threshold_policy.model_dump(mode="json"),
-        uncertainty_source=adapter.uncertainty_source,
-        residual_std=max(1e-4, float(adapter.conformal.radius_80 / 1.2816)),
-        train_end=train_end.isoformat(),
-        train_date_range=(train_start.isoformat(), train_end.isoformat()),
-        evaluation_summary=metrics,
-        created_at=trained_at,
-        files=files_map,
-    )
-    manifest_path = Path(resolve_safe_path(stage_art_dir, "manifest.json", allow_symlinks=False))
-    atomic_write_text(
-        manifest_path,
-        manifest.model_dump_json(indent=2),
-        allowed_root=stage_art_dir,
-    )
-
-    models_root.mkdir(parents=True, exist_ok=True)
-    final_dir = Path(resolve_safe_path(models_root, model_id, allow_symlinks=False))
-    if final_dir.exists():
-        shutil.rmtree(final_dir, ignore_errors=True)
-    shutil.move(str(stage_art_dir), str(final_dir))
-
-    verify_manifest_and_files(final_dir, allowed_root=models_root)
-    final_primary_path = Path(resolve_safe_path(final_dir, primary_path.name, allow_symlinks=False))
-    return {
-        "model_id": model_id,
-        "symbol": symbol,
-        "model_name": adapter.model_name,
-        "model_version": adapter.model_version,
-        "model_family": adapter.model_family,
-        "effective_family": adapter.effective_family,
-        "fallback_used": adapter.fallback_used,
-        "fallback_reason": adapter.fallback_reason,
-        "horizon": horizon,
-        "timeframe": "1d",
-        "artifact_path": str(final_dir),
-        "primary_artifact": str(final_primary_path),
-        "feature_schema_version": FEATURE_SCHEMA_VERSION,
-        "sha256": primary_sha256,
-        "file_size_bytes": total_bytes,
-        "metrics": metrics,
-        "created_at": trained_at,
-    }
 
 
 def _build_purged_splits(
@@ -184,51 +54,11 @@ def _build_purged_splits(
     horizon: int,
     symbol: str,
 ) -> list[tuple[list[int], list[int]]]:
-    n_samples = len(dates)
-    if n_samples < 12:
-        raise ValueError(
-            f"Insufficient valid samples ({n_samples}) after warmup for '{symbol}' @ h={horizon}."
-        )
-    min_train = max(12, min(int(n_samples * 0.50), max(24, n_samples - horizon - 8)))
-    remaining = max(0, n_samples - min_train - horizon)
-    splits: list[tuple[list[int], list[int]]] = []
-    if remaining >= 4:
-        test_size = max(4, min(20, remaining // 3 or remaining))
-        step_size = max(4, test_size)
-        splitter = TimeSeriesSplitter(
-            min_train_size=min_train,
-            test_size=test_size,
-            step_size=step_size,
-            gap_size=horizon,
-            mode="expanding",
-            label_horizon=horizon,
-        )
-        splits = list(splitter.split(n_samples))
-    if not splits:
-        eff_train = max(10, n_samples - horizon - 3)
-        if eff_train >= 8 and eff_train + horizon < n_samples:
-            splits = [(list(range(0, eff_train)), list(range(eff_train + horizon, n_samples)))]
-    if not splits:
-        raise ValueError(
-            f"Unable to construct purged walk-forward split (n={n_samples}, h={horizon})."
-        )
-
-    for tr_idx, va_idx in splits:
-        LeakageGuard.assert_purged_walk_forward_split(tr_idx, va_idx, dates, horizon=horizon)
-    return splits
+    return build_purged_splits(dates=dates, horizon=horizon, symbol=symbol)
 
 
 def _safe_ic(y_true: np.ndarray, y_pred: np.ndarray) -> float:
-    if len(y_true) < 3:
-        return 0.0
-    std_t = float(np.std(y_true))
-    std_p = float(np.std(y_pred))
-    if std_t < 1e-12 or std_p < 1e-12:
-        return 0.0
-    val = float(np.corrcoef(y_true, y_pred)[0, 1])
-    if not np.isfinite(val):
-        return 0.0
-    return round(max(-1.0, min(1.0, val)), 4)
+    return safe_ic(y_true, y_pred)
 
 
 def run_walk_forward_arena_sync(
@@ -244,6 +74,9 @@ def run_walk_forward_arena_sync(
     models_root: Path,
     cancel_check: Callable[[], None] | None = None,
     on_model_step: Callable[[int, int, str], None] | None = None,
+    on_fold_step: Callable[[str, int, int], None] | None = None,
+    precomputed_feature_df: pl.DataFrame | None = None,
+    data_snapshot_epoch: int | None = None,
 ) -> dict[str, Any]:
     """
     Evaluate all selected model families on the EXACT same Walk-Forward splits and OOS date set,
@@ -262,11 +95,40 @@ def run_walk_forward_arena_sync(
         cancel_check()
 
     pipeline = QuantFeaturePipeline(horizon=horizon, standardize=False)
-    X, y, dates, feat_names = pipeline.extract_training_dataset(
-        panel_df,
-        benchmark_bars=benchmark_df,
-        fit_scaler=False,
-    )
+    if precomputed_feature_df is not None and not precomputed_feature_df.is_empty():
+        df_target = precomputed_feature_df.with_columns(
+            ((pl.col("close").shift(-horizon).over("symbol") / pl.col("close")) - 1.0).alias(
+                "target_return"
+            )
+        )
+        clean_df = df_target.drop_nulls(subset=list(pipeline.feature_names) + ["target_return"])
+        feat_names = list(pipeline.feature_names)
+        if clean_df.height == 0:
+            X = np.empty((0, len(feat_names)))
+            y = np.empty((0,))
+            dates: list[datetime] = []
+        else:
+            X_raw = clean_df.select(feat_names).to_numpy().astype(np.float64)
+            y_raw = clean_df["target_return"].to_numpy().astype(np.float64)
+            finite_mask = np.all(np.isfinite(X_raw), axis=1) & np.isfinite(y_raw)
+            X = X_raw[finite_mask]
+            y = y_raw[finite_mask]
+            ts_raw = clean_df["ts"].to_list()
+            dates = [
+                (
+                    t
+                    if isinstance(t, datetime)
+                    else datetime.fromisoformat(str(t).replace("Z", "+00:00"))
+                )
+                for idx, t in enumerate(ts_raw)
+                if finite_mask[idx]
+            ]
+    else:
+        X, y, dates, feat_names = pipeline.extract_training_dataset(
+            panel_df,
+            benchmark_bars=benchmark_df,
+            fit_scaler=False,
+        )
     LeakageGuard.assert_no_target_in_features(feat_names)
     splits = _build_purged_splits(dates=dates, horizon=horizon, symbol=symbol)
     vol_all = extract_vol_vector(X, feat_names)
@@ -325,9 +187,11 @@ def run_walk_forward_arena_sync(
         up95_chunks: list[np.ndarray] = []
         model_oos_dates: list[str] = []
 
-        for tr_idx, va_idx in splits:
+        for fold_idx, (tr_idx, va_idx) in enumerate(splits):
             if cancel_check:
                 cancel_check()
+            if on_fold_step:
+                on_fold_step(fam, fold_idx + 1, len(splits))
             fold_adapter = create_quant_predictor(
                 fam, horizon=horizon, model_version=APP_VERSION, models_root=models_root
             )
@@ -381,18 +245,25 @@ def run_walk_forward_arena_sync(
         oos_lo80_all_by_fam[fam] = lo80_all
         oos_up80_all_by_fam[fam] = up80_all
 
-        reg_m = MetricRegistry.compute_regression(y_true_all, y_pred_all)
-        dir_m = MetricRegistry.compute_direction(y_true_all, y_pred_all, policy=policy)
-        ic_val = _safe_ic(y_true_all, y_pred_all)
-        strat_m = MetricRegistry.compute_strategy_reference(
-            y_true_all, y_pred_all, horizon=horizon
+        agg = aggregate_pooled_oos_metrics(
+            y_true=y_true_all,
+            y_pred=y_pred_all,
+            lo80=lo80_all,
+            up80=up80_all,
+            lo95=lo95_all,
+            up95=up95_all,
+            horizon=horizon,
+            policy=policy,
+            include_winkler=True,
         )
-
-        # Evaluate raw interval metrics from strictly out-of-sample fold bounds
-        picp_80 = float(np.mean((y_true_all >= lo80_all) & (y_true_all <= up80_all)))
-        picp_95 = float(np.mean((y_true_all >= lo95_all) & (y_true_all <= up95_all)))
-        is_80 = compute_winkler_interval_score(y_true_all, lo80_all, up80_all, alpha=0.20)
-        is_95 = compute_winkler_interval_score(y_true_all, lo95_all, up95_all, alpha=0.05)
+        reg_m = agg["regression"]
+        dir_m = agg["direction"]
+        ic_val = agg["ic"]
+        strat_m = agg["strategy_ref"]
+        picp_80 = float(agg["picp_80"])
+        picp_95 = float(agg["picp_95"])
+        is_80 = float(agg["interval_score_80"])
+        is_95 = float(agg["interval_score_95"])
 
         # Fit final calibrated model over full training set with OOS conformal calibration
         final_adapter = create_quant_predictor(
@@ -436,7 +307,13 @@ def run_walk_forward_arena_sync(
             "train_samples": int(len(y)),
             "oos_dates_hash": canonical_oos_hash,
             "benchmark_symbol": benchmark_symbol,
-            "benchmark_fallback": bool(pipeline.last_metadata.get("benchmark_fallback", False)),
+            "benchmark_fallback": bool(
+                (benchmark_df is None or benchmark_df.is_empty())
+                or pipeline.last_metadata.get("benchmark_fallback", False)
+            ),
+            "data_snapshot_epoch": data_snapshot_epoch,
+            "write_epoch": data_snapshot_epoch,
+            "adj_type": "qfq",
             "duration_ms": round((time.perf_counter() - m_t0) * 1000.0, 2),
         }
 
@@ -451,6 +328,9 @@ def run_walk_forward_arena_sync(
             train_end=train_end_dt,
             staging_dir=staging_dir,
             models_root=models_root,
+            adj_type="qfq",
+            data_snapshot_epoch=data_snapshot_epoch,
+            write_epoch=data_snapshot_epoch,
         )
         persisted_models.append(persisted)
         persisted_id_by_fam[fam] = persisted["model_id"]
@@ -662,7 +542,13 @@ def run_walk_forward_arena_sync(
             "train_samples": int(len(y)),
             "oos_dates_hash": canonical_oos_hash,
             "benchmark_symbol": benchmark_symbol,
-            "benchmark_fallback": bool(pipeline.last_metadata.get("benchmark_fallback", False)),
+            "benchmark_fallback": bool(
+                (benchmark_df is None or benchmark_df.is_empty())
+                or pipeline.last_metadata.get("benchmark_fallback", False)
+            ),
+            "data_snapshot_epoch": data_snapshot_epoch,
+            "write_epoch": data_snapshot_epoch,
+            "adj_type": "qfq",
             "vol_reduction_pct": round(vol_red_pct, 2),
             "naive_fallback": final_ens.naive_fallback,
             "member_weights": final_ens.member_weights,
@@ -680,6 +566,9 @@ def run_walk_forward_arena_sync(
             train_end=train_end_dt,
             staging_dir=staging_dir,
             models_root=models_root,
+            adj_type="qfq",
+            data_snapshot_epoch=data_snapshot_epoch,
+            write_epoch=data_snapshot_epoch,
         )
         persisted_models.append(ens_persisted)
         entries.append(
@@ -765,57 +654,8 @@ def run_walk_forward_arena_sync(
     }
 
 
-def export_arena_markdown(arena_run: dict[str, Any]) -> str:
-    """Render an auditable Markdown benchmark report for a persisted Walk-Forward Arena run."""
-    gap_used = arena_run.get("gap_size", arena_run["horizon"])
-    verified = arena_run.get("identical_oos_verified", True)
-    lines = [
-        f"# Walk-Forward Arena Report — {arena_run['symbol']} ({arena_run['horizon']}D)",
-        "",
-        f"- **Arena ID**: `{arena_run['arena_id']}`",
-        f"- **Champion**: `{arena_run.get('champion_family')}` "
-        f"(`{arena_run.get('champion_model_id')}`)",
-        f"- **OOS Window**: `{arena_run['window_start']}` -> `{arena_run['window_end']}`",
-        f"- **OOS Samples / Folds**: `{arena_run['oos_sample_count']}` samples / "
-        f"`{arena_run['fold_count']}` purged folds (`gap={gap_used}`)",
-        f"- **Fairness Footprint Hash**: `{arena_run['oos_dates_hash']}` "
-        f"(`identical_oos_verified={verified}`)",
-        "",
-        "| Rank | Family | Effective | Score | MAE | RMSE | DirAcc | "
-        "Macro-F1 | IC | PICP 80% | PICP 95% | Interval Score | vs ETS-ARIMA MAE |",
-        "| :---: | :--- | :--- | :---: | :---: | :---: | :---: | "
-        ":---: | :---: | :---: | :---: | :---: | :---: |",
-    ]
-    for row in arena_run.get("leaderboard", []):
-        lines.append(
-            f"| #{row['rank']} | `{row['model_family']}` | `{row['effective_family']}` | "
-            f"{row['composite_score']:.2f} | {row['mae']:.5f} | {row['rmse']:.5f} | "
-            f"{row['dir_acc'] * 100:.1f}% | {row['macro_f1']:.3f} | {row['ic']:.4f} | "
-            f"{row['picp_80'] * 100:.1f}% | {row['picp_95'] * 100:.1f}% | "
-            f"{row['interval_score_80']:.5f} | {row['mae_improvement_pct']:+.2f}% |"
-        )
-    ens_row = next(
-        (
-            r
-            for r in arena_run.get("leaderboard", [])
-            if r.get("model_family") == "ensemble_quant_model"
-        ),
-        None,
-    )
-    if ens_row and ens_row.get("member_weights"):
-        lines.append("")
-        parts = [
-            f"`{w['model_family']}`={float(w['weight']) * 100:.1f}%"
-            for w in ens_row["member_weights"]
-        ]
-        lines.append(
-            f"- **Dynamic Ensemble Composition**: {', '.join(parts)} "
-            f"(naive_fallback={bool(ens_row.get('naive_fallback', False))}, "
-            f"vol_reduction={float(ens_row.get('vol_reduction_pct', 0.0)):+.2f}%)"
-        )
-    lines.append("")
-    lines.append(
-        "> Compliance notice: All metrics and intervals are for quantitative engineering "
-        "and academic research only and do not constitute investment advice."
-    )
-    return "\n".join(lines) + "\n"
+__all__ = [
+    "export_arena_markdown",
+    "persist_quant_adapter_safely",
+    "run_walk_forward_arena_sync",
+]

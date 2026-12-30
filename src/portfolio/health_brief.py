@@ -14,7 +14,6 @@ Privacy & Safety:
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
 import hashlib
 import json
@@ -27,7 +26,9 @@ from typing import Any, Literal, cast
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from config.settings import Settings, get_settings
-from core.entities import MarketBar, Timeframe
+from core.data_view import aload_data_view
+from core.entities import AdjustType, Timeframe
+from core.executors import run_in_inference_executor
 from core.market_profile import infer_listing_region
 from core.security import validate_symbol
 from llm.cloud_client import invoke_json_with_parse_retry
@@ -134,18 +135,24 @@ class PortfolioHealthBriefEngine:
         storage: CompositeStorageEngine,
         symbol: str,
         language: str,
+        benchmark_cache: dict[str, Any] | None = None,
     ) -> tuple[Literal["bullish", "bearish", "neutral", "no_forecast_data"], str]:
         """Resolve latest quantitative prediction (`0.6.x`) without fabricating missing series."""
-        now = datetime.now(UTC)
-        start = now - timedelta(days=365 * 4)
         try:
-            df = await storage.read_bars(
-                symbol=symbol, timeframe=Timeframe.D1, start=start, end=now
+            view = await aload_data_view(
+                storage,
+                symbol,
+                timeframe=Timeframe.D1,
+                adj_type=AdjustType.QFQ,
+                years=4,
+                limit=400,
+                allow_raw_fallback=True,
             )
+            bars = view.bars_list()
         except Exception:
-            df = None
+            bars = []
 
-        if df is None or df.is_empty() or df.height < 50:
+        if len(bars) < 50:
             no_msg = (
                 "Insufficient local bars for forecast"
                 if language == "en-US"
@@ -157,24 +164,6 @@ class PortfolioHealthBriefEngine:
             )
             return "no_forecast_data", no_msg
 
-        rows = sorted(df.to_dicts(), key=lambda r: str(r.get("ts") or ""))[-400:]
-        bars = [
-            MarketBar(
-                symbol=symbol,
-                timeframe=Timeframe.D1,
-                ts=r["ts"],
-                open=r["open"],
-                high=r["high"],
-                low=r["low"],
-                close=r["close"],
-                volume=r["volume"],
-                amount=r["amount"],
-                source_id=str(r.get("source_id") or "local_store"),
-                checksum=str(r.get("checksum") or ""),
-            )
-            for r in rows
-        ]
-
         with contextlib.suppress(Exception):
             reg_pred = await predict_with_registered_model(
                 storage=storage,
@@ -182,6 +171,7 @@ class PortfolioHealthBriefEngine:
                 horizon=5,
                 bars=bars,
                 requested_model="lightgbm_quant_model",
+                benchmark_cache=benchmark_cache,
             )
             if reg_pred is not None:
                 pt = float(reg_pred.get("point_estimate") or 0.0)
@@ -197,11 +187,11 @@ class PortfolioHealthBriefEngine:
 
         try:
             reg = ModelRegistry(artifacts_dir=get_settings().models_dir.resolve())
-            pred = await asyncio.to_thread(
-                reg.forecast,
+            pred = await run_in_inference_executor(
+                reg.forecast_statistical_baseline,
                 symbol=symbol,
                 bars=bars,
-                model_name="naive_drift_baseline",
+                requested_model_name="naive_drift_baseline",
                 horizon=5,
                 timeframe=Timeframe.D1,
                 scope=ModelScope.PER_SYMBOL,
@@ -301,10 +291,14 @@ class PortfolioHealthBriefEngine:
         positions = summary.positions[:15]
         holding_contexts: list[dict[str, Any]] = []
         latest_news_ids: list[str] = []
+        shared_benchmark_cache: dict[str, Any] = {}
 
         for pos in positions:
             f_dir, f_sum = await self._collect_symbol_forecast(
-                storage=storage, symbol=pos.symbol, language=language
+                storage=storage,
+                symbol=pos.symbol,
+                language=language,
+                benchmark_cache=shared_benchmark_cache,
             )
             n_ctx = await self._collect_symbol_news(
                 storage=storage, symbol=pos.symbol, since_iso=since_iso

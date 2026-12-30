@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import threading
 from collections.abc import Sequence
 from typing import Any
 
@@ -23,6 +24,7 @@ from cachetools import TTLCache
 
 from analysis.indicators.engine import IndicatorEngine
 from core.entities import AdjustType, MarketBar, Timeframe
+from core.executors import run_in_compute_executor
 
 
 class AnalyticsCacheManager:
@@ -31,22 +33,33 @@ class AnalyticsCacheManager:
     """
 
     def __init__(self, maxsize: int = 512, ttl: int = 300) -> None:
-        self._cache: TTLCache[str, pl.DataFrame] = TTLCache(maxsize=maxsize, ttl=ttl)
-        self._fingerprints: dict[str, str] = {}
+        self._lock = threading.Lock()
+        self._cache: TTLCache[str, tuple[str, pl.DataFrame]] = TTLCache(
+            maxsize=maxsize, ttl=ttl
+        )
         self.engine = IndicatorEngine()
 
+    @property
+    def _fingerprints(self) -> dict[str, str]:
+        """Bounded view of active fingerprints (mirrors bounded TTLCache entries)."""
+        with self._lock:
+            return {k: fp for k, (fp, _df) in self._cache.items()}
+
     @staticmethod
-    def compute_data_fingerprint(bars: Sequence[MarketBar]) -> str:
-        """Generate a compact cryptographic hash from bar count and latest bar timestamps/prices."""
+    def compute_data_fingerprint(bars: Sequence[MarketBar], **kwargs: Any) -> str:
+        """Generate a deterministic SHA-256 hash covering ALL bars (OHLCV + ts + adj) & params."""
         if not bars:
             return "empty"
-        latest = bars[-1]
-        earliest = bars[0]
-        content = (
-            f"{len(bars)}:{earliest.ts.isoformat()}:{latest.ts.isoformat()}:"
-            f"{latest.close}:{latest.volume}"
-        )
-        return hashlib.sha256(content.encode("utf-8")).hexdigest()[:16]
+        hasher = hashlib.sha256()
+        hasher.update(str(len(bars)).encode("utf-8"))
+        for b in bars:
+            hasher.update(
+                f"|{b.ts.isoformat()},{b.open},{b.high},{b.low},{b.close},{b.volume},{b.adj_type.value}".encode()
+            )
+        if kwargs:
+            kwargs_part = "|".join(f"{k}={kwargs[k]!r}" for k in sorted(kwargs))
+            hasher.update(f"||{kwargs_part}".encode())
+        return hasher.hexdigest()[:16]
 
     def build_cache_key(
         self,
@@ -54,33 +67,46 @@ class AnalyticsCacheManager:
         timeframe: Timeframe,
         adj_type: AdjustType,
         indicator_profile: str = "standard",
+        *,
+        limit: int | None = None,
+        bounds_key: str = "",
+        params_hash: str = "",
     ) -> str:
-        return f"{symbol.upper()}:{timeframe.value}:{adj_type.value}:{indicator_profile}"
+        parts = [symbol.upper(), timeframe.value, adj_type.value, indicator_profile]
+        if limit is not None:
+            parts.append(f"n={int(limit)}")
+        if bounds_key:
+            parts.append(f"b={bounds_key}")
+        if params_hash:
+            parts.append(f"p={params_hash}")
+        return ":".join(parts)
 
     def get(self, cache_key: str, current_fingerprint: str) -> pl.DataFrame | None:
         """Retrieve cached DataFrame if fingerprint matches."""
-        if cache_key in self._cache and self._fingerprints.get(cache_key) == current_fingerprint:
-            return self._cache[cache_key]
-        return None
+        with self._lock:
+            entry = self._cache.get(cache_key)
+            if entry is not None and entry[0] == current_fingerprint:
+                return entry[1]
+            return None
 
     def put(self, cache_key: str, fingerprint: str, df: pl.DataFrame) -> None:
-        """Store computed DataFrame in cache."""
-        self._cache[cache_key] = df
-        self._fingerprints[cache_key] = fingerprint
+        """Store computed DataFrame alongside its fingerprint in the single bounded cache."""
+        with self._lock:
+            self._cache[cache_key] = (fingerprint, df)
 
     def invalidate(self, symbol: str) -> int:
         """Invalidate all cache entries associated with a symbol."""
         clean = symbol.upper()
-        keys_to_del = [k for k in list(self._cache) if k.startswith(clean + ":")]
-        for k in keys_to_del:
-            self._cache.pop(k, None)
-            self._fingerprints.pop(k, None)
-        return len(keys_to_del)
+        with self._lock:
+            keys_to_del = [k for k in list(self._cache) if k.startswith(clean + ":")]
+            for k in keys_to_del:
+                self._cache.pop(k, None)
+            return len(keys_to_del)
 
     def invalidate_all(self) -> None:
         """Clear all cached indicators."""
-        self._cache.clear()
-        self._fingerprints.clear()
+        with self._lock:
+            self._cache.clear()
 
     def get_or_compute(
         self,
@@ -101,22 +127,27 @@ class AnalyticsCacheManager:
         if not bars:
             return pl.DataFrame(), False
 
-        cache_key = self.build_cache_key(symbol, timeframe, adj_type, indicator_profile)
-        current_fp = self.compute_data_fingerprint(bars)
+        kwargs_raw = "|".join(f"{k}={kwargs[k]!r}" for k in sorted(kwargs))
+        params_hash = (
+            hashlib.sha256(kwargs_raw.encode("utf-8")).hexdigest()[:8] if kwargs_raw else ""
+        )
+        bounds_key = f"{bars[0].ts.isoformat()}..{bars[-1].ts.isoformat()}"
+        cache_key = self.build_cache_key(
+            symbol,
+            timeframe,
+            adj_type,
+            indicator_profile,
+            limit=len(bars),
+            bounds_key=bounds_key,
+            params_hash=params_hash,
+        )
+        current_fp = self.compute_data_fingerprint(bars, **kwargs)
 
         cached_df = self.get(cache_key, current_fp)
         if cached_df is not None:
             return cached_df, True
 
-        # Check if we have an older version in cache that can be incrementally updated
-        older_df = self._cache.get(cache_key)
-        if older_df is not None and not older_df.is_empty() and len(bars) > len(older_df):
-            new_bars = bars[len(older_df) :]
-            full_df = self.engine.compute_incremental(older_df, new_bars, **kwargs)
-            self.put(cache_key, current_fp, full_df)
-            return full_df, False
-
-        # Full computation
+        # Always compute full indicator suite on cache miss to prevent cross-limit tail corruption
         full_df = self.engine.compute_all(bars, **kwargs)
         self.put(cache_key, current_fp, full_df)
         return full_df, False
@@ -130,8 +161,8 @@ class AnalyticsCacheManager:
         indicator_profile: str = "standard",
         **kwargs: Any,
     ) -> tuple[pl.DataFrame, bool]:
-        """Non-blocking async runner using threadpool executor."""
-        return await asyncio.to_thread(
+        """Non-blocking async runner offloaded to bounded `compute_executor`."""
+        return await run_in_compute_executor(
             self.get_or_compute,
             symbol,
             timeframe,

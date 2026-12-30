@@ -19,10 +19,8 @@ import logging
 import shutil
 import threading
 from collections.abc import Callable, Sequence
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from uuid import uuid4
 
 from core.entities import DataOrigin, MarketBar, Timeframe
 from core.exceptions import ModelIntegrityError
@@ -30,16 +28,11 @@ from core.interfaces.predictor import BasePredictor
 from core.security import (
     resolve_safe_path,
     restrict_local_owner_acl,
-    sanitize_path_component,
     validate_model_name,
     validate_symbol,
 )
 from models.artifact_security import (
     MANIFEST_FILENAME,
-    ArtifactFileRecord,
-    ModelManifest,
-    atomic_write_text,
-    compute_sha256_file,
     is_safe_serialization_format,
     verify_manifest_and_files,
 )
@@ -51,9 +44,21 @@ from models.entities import (
     ModelScope,
     PredictionResult,
 )
-from models.features import FEATURE_NAMES, FEATURE_SCHEMA_HASH, FeaturePipeline
+from models.feature_pipeline import (
+    FEATURE_NAMES,
+    FEATURE_SCHEMA_HASH,
+    QuantFeaturePipeline,
+)
 from models.ml.lgbm_predictor import LightGBMPredictor
 from models.predictors.base import build_horizon_band_curves
+from models.registry_artifacts import (
+    delete_artifact_by_id_from_disk,
+    find_artifact_manifest_by_id,
+    list_saved_artifacts_on_disk,
+    load_saved_evaluation_summary_from_disk,
+    save_model_artifact_atomic,
+)
+from models.registry_forecast import build_statistical_baseline_forecast
 from models.thresholds import ThresholdMode
 from models.validation.evaluator import WalkForwardEvaluator
 
@@ -107,6 +112,8 @@ class ModelRegistry:
                 shutil.rmtree(stale, ignore_errors=True)
 
         self._lock = threading.RLock()
+        # Legacy v0.6.5 compatibility factories kept alongside `models.predictors.*`
+        # so persisted `ridge_linear_baseline` / `lightgbm_quant_model` artifacts load cleanly.
         self._factories: dict[str, Callable[..., BasePredictor]] = {
             "naive_drift_baseline": NaiveBaselinePredictor,
             "ridge_linear_baseline": MovingAverageLinearPredictor,
@@ -289,6 +296,9 @@ class ModelRegistry:
         predictor: BasePredictor | None = None,
         train_date_range: tuple[str, str] | None = None,
         evaluation: ModelEvaluationSummary | None = None,
+        adj_type: str = "qfq",
+        data_snapshot_epoch: int | None = None,
+        write_epoch: int | None = None,
     ) -> Path:
         """
         Persist model weights and integrity-checked JSON manifest atomically inside `artifacts_dir`.
@@ -319,108 +329,17 @@ class ModelRegistry:
             eval_summary = evaluation or self._evaluations.get(key)
 
             artifact_dir = self._artifact_dir_for_identity(identity, root)
-            artifact_dir.parent.mkdir(parents=True, exist_ok=True)
-
-            # Stage weights + manifest in an isolated temp dir before atomic swap
-            stage_dir = artifact_dir.parent / f".tmp_stage_{uuid4().hex[:10]}"
-            backup_dir = artifact_dir.parent / f".tmp_bak_{uuid4().hex[:10]}"
-            stage_dir.mkdir(parents=True, exist_ok=True)
-            try:
-                saved_path = model.save(stage_dir)
-                if not saved_path.exists():
-                    raise ModelIntegrityError("Model failed to produce artifact weight file.")
-
-                files_map: dict[str, ArtifactFileRecord] = {}
-                for child in sorted(stage_dir.iterdir()):
-                    if child.name == MANIFEST_FILENAME or child.name.startswith(".tmp_"):
-                        continue
-                    if child.is_symlink() or not child.is_file():
-                        raise ModelIntegrityError(
-                            f"Unsafe artifact entry detected: '{child.name}'."
-                        )
-                    files_map[child.name] = ArtifactFileRecord(
-                        sha256=compute_sha256_file(child),
-                        size_bytes=child.stat().st_size,
-                    )
-
-                ser_fmt = str(getattr(model, "serialization_format", "json_params_v1"))
-                if not is_safe_serialization_format(ser_fmt):
-                    raise ModelIntegrityError(
-                        f"Model '{identity.model_name}' declares unsupported "
-                        f"or unsafe serialization format '{ser_fmt}'."
-                    )
-                policy_obj = getattr(model, "_threshold_policy", None)
-                policy_dict = (
-                    policy_obj.model_dump(mode="json")
-                    if policy_obj is not None and hasattr(policy_obj, "model_dump")
-                    else {}
-                )
-                residual_std = float(
-                    getattr(model, "_residual_std", getattr(model, "_std", 0.02))
-                )
-                train_end_dt = getattr(model, "_train_end", None)
-                params = dict(getattr(model, "_params", {}))
-                if hasattr(model, "_alpha"):
-                    params["alpha"] = float(model._alpha)
-
-                feat_names = list(
-                    getattr(model, "_feature_names", FEATURE_NAMES) or FEATURE_NAMES
-                )
-                manifest = ModelManifest(
-                    model_id=identity.model_id,
-                    model_name=identity.model_name,
-                    model_version=identity.model_version,
-                    scope=identity.scope.value,
-                    symbol=identity.symbol,
-                    market=identity.market,
-                    timeframe=identity.timeframe,
-                    horizon=identity.horizon,
-                    feature_names=feat_names,
-                    feature_schema_hash=identity.feature_schema_hash,
-                    config_fingerprint=identity.config_fingerprint,
-                    serialization_format=ser_fmt,
-                    params=params,
-                    threshold_policy=policy_dict,
-                    uncertainty_source=str(getattr(model, "_uncertainty_source", "uncalibrated")),
-                    residual_std=max(1e-4, residual_std),
-                    train_end=train_end_dt.isoformat() if train_end_dt else None,
-                    train_date_range=train_date_range,
-                    evaluation_summary=(
-                        eval_summary.model_dump(mode="json") if eval_summary else None
-                    ),
-                    created_at=datetime.now(UTC).isoformat(),
-                    files=files_map,
-                )
-
-                staged_manifest = resolve_safe_path(
-                    stage_dir, MANIFEST_FILENAME, allow_symlinks=False
-                )
-                atomic_write_text(
-                    staged_manifest,
-                    manifest.model_dump_json(indent=2),
-                    allowed_root=root,
-                )
-                verify_manifest_and_files(stage_dir, allowed_root=root)
-
-                if artifact_dir.exists():
-                    artifact_dir.replace(backup_dir)
-                try:
-                    stage_dir.replace(artifact_dir)
-                except Exception:
-                    if backup_dir.exists() and not artifact_dir.exists():
-                        backup_dir.replace(artifact_dir)
-                    raise
-                if backup_dir.exists():
-                    shutil.rmtree(backup_dir, ignore_errors=True)
-                restrict_local_owner_acl(artifact_dir, recursive=True)
-                return Path(
-                    resolve_safe_path(artifact_dir, MANIFEST_FILENAME, allow_symlinks=False)
-                )
-            finally:
-                if stage_dir.exists():
-                    shutil.rmtree(stage_dir, ignore_errors=True)
-                if backup_dir.exists() and artifact_dir.exists():
-                    shutil.rmtree(backup_dir, ignore_errors=True)
+            return save_model_artifact_atomic(
+                model=model,
+                identity=identity,
+                artifact_dir=artifact_dir,
+                root=root,
+                eval_summary=eval_summary,
+                train_date_range=train_date_range,
+                adj_type=adj_type,
+                data_snapshot_epoch=data_snapshot_epoch,
+                write_epoch=write_epoch,
+            )
 
     def load_model(
         self,
@@ -487,109 +406,49 @@ class ModelRegistry:
 
     def list_saved_artifacts(self) -> list[dict[str, Any]]:
         """Enumerate persisted artifacts on disk along with manifest integrity status."""
-        results: list[dict[str, Any]] = []
-        root = self.artifacts_dir.resolve()
-        if not root.exists():
-            return results
-
-        for manifest_path in sorted(root.rglob(MANIFEST_FILENAME)):
-            artifact_dir = manifest_path.parent
-            if artifact_dir.is_symlink() or manifest_path.is_symlink():
-                continue
-            try:
-                manifest = verify_manifest_and_files(artifact_dir, allowed_root=root)
-                results.append(
-                    {
-                        "model_id": manifest.model_id,
-                        "model_name": manifest.model_name,
-                        "model_version": manifest.model_version,
-                        "scope": manifest.scope,
-                        "symbol": manifest.symbol,
-                        "timeframe": manifest.timeframe,
-                        "horizon": manifest.horizon,
-                        "uncertainty_source": manifest.uncertainty_source,
-                        "created_at": manifest.created_at,
-                        "integrity_ok": True,
-                    }
-                )
-            except ModelIntegrityError as exc:
-                results.append(
-                    {
-                        "model_id": artifact_dir.name,
-                        "integrity_ok": False,
-                        "error": str(exc),
-                    }
-                )
-        return results
+        return list_saved_artifacts_on_disk(self.artifacts_dir)
 
     def load_artifact_by_id(self, model_id: str) -> ModelIdentity:
         """Find persisted artifact matching `model_id`, verify integrity, and load into RAM."""
-        clean_id = sanitize_path_component(model_id, field_name="model_id")
-        root = self.artifacts_dir.resolve()
         with self._lock:
-            for manifest_path in sorted(root.rglob(MANIFEST_FILENAME)):
-                if any(part.startswith(".tmp_") for part in manifest_path.parts):
-                    continue
-                artifact_dir = manifest_path.parent
-                if artifact_dir.is_symlink() or manifest_path.is_symlink():
-                    continue
-                manifest = verify_manifest_and_files(artifact_dir, allowed_root=root)
-                if manifest.model_id == clean_id:
-                    mode_raw = manifest.threshold_policy.get(
-                        "mode", ThresholdMode.HORIZON_SCALED.value
-                    )
-                    t_mode = ThresholdMode(mode_raw)
-                    ident = ModelIdentity(
-                        model_name=manifest.model_name,
-                        model_version=manifest.model_version,
-                        scope=ModelScope(manifest.scope),
-                        symbol=manifest.symbol,
-                        market=manifest.market,
-                        timeframe=manifest.timeframe,
-                        horizon=manifest.horizon,
-                        feature_schema_hash=manifest.feature_schema_hash,
-                        config_fingerprint=manifest.config_fingerprint,
-                    )
-                    self.load_model(
-                        manifest.model_name,
-                        identity=ident,
-                        symbol=manifest.symbol,
-                        horizon=manifest.horizon,
-                        timeframe=manifest.timeframe,
-                        scope=ModelScope(manifest.scope),
-                        threshold_mode=t_mode,
-                    )
-                    return ident
-        raise FileNotFoundError(f"Saved model artifact '{clean_id}' not found.")
+            manifest = find_artifact_manifest_by_id(self.artifacts_dir, model_id)
+            mode_val = manifest.threshold_policy.get("mode", ThresholdMode.HORIZON_SCALED.value)
+            t_mode = ThresholdMode(mode_val)
+            ident = ModelIdentity(
+                model_name=manifest.model_name,
+                model_version=manifest.model_version,
+                scope=ModelScope(manifest.scope),
+                symbol=manifest.symbol,
+                market=manifest.market,
+                timeframe=manifest.timeframe,
+                horizon=manifest.horizon,
+                feature_schema_hash=manifest.feature_schema_hash,
+                config_fingerprint=manifest.config_fingerprint,
+            )
+            self.load_model(
+                manifest.model_name,
+                identity=ident,
+                symbol=manifest.symbol,
+                horizon=manifest.horizon,
+                timeframe=manifest.timeframe,
+                scope=ModelScope(manifest.scope),
+                threshold_mode=t_mode,
+            )
+            return ident
 
     def delete_artifact_by_id(self, model_id: str) -> bool:
         """Delete a persisted artifact strictly within `artifacts_dir` and evict from RAM."""
-        clean_id = sanitize_path_component(model_id, field_name="model_id")
-        root = self.artifacts_dir.resolve()
         with self._lock:
-            for manifest_path in sorted(root.rglob(MANIFEST_FILENAME)):
-                artifact_dir = manifest_path.parent
-                if artifact_dir.is_symlink() or manifest_path.is_symlink():
-                    continue
-                try:
-                    raw = manifest_path.read_text(encoding="utf-8")
-                    manifest = ModelManifest.model_validate_json(raw)
-                except Exception:
-                    continue
-                if manifest.model_id == clean_id:
-                    rel = artifact_dir.resolve().relative_to(root)
-                    verified_dir = resolve_safe_path(root, *rel.parts, allow_symlinks=False)
-                    shutil.rmtree(verified_dir)
-                    # Evict matching keys from RAM
-                    to_del = [
-                        k for k, ident in self._identities.items() if ident.model_id == clean_id
-                    ]
-                    for k in to_del:
-                        self._identities.pop(k, None)
-                        self._models.pop(k, None)
-                        self._evaluations.pop(k, None)
-                    return True
-        return False
+            deleted, clean_id = delete_artifact_by_id_from_disk(self.artifacts_dir, model_id)
+            if deleted:
+                to_del = [
+                    k for k, ident in self._identities.items() if ident.model_id == clean_id
+                ]
+                for k in to_del:
+                    self._identities.pop(k, None)
+                    self._models.pop(k, None)
+                    self._evaluations.pop(k, None)
+            return deleted
 
     def train_and_evaluate(
         self,
@@ -652,8 +511,8 @@ class ModelRegistry:
             summary.warning_message = "⚠️ 当前回测基于离线合成数据，仅用于演示，非真实模型指标。"
 
         # Fit final isolated deployment model strictly on full training series
-        pipeline = FeaturePipeline(horizon=horizon)
-        X, y, dates, _ = pipeline.fit_transform_training(bars)
+        pipeline = QuantFeaturePipeline(horizon=horizon, standardize=False)
+        X, y, dates, _ = pipeline.extract_training_dataset(bars)
         final_model = self._create_instance(
             model_name, horizon=horizon, threshold_mode=threshold_mode
         )
@@ -692,8 +551,61 @@ class ModelRegistry:
                 )
                 summary.artifact_persisted = True
             self._evaluations[key] = summary
+            return summary
 
+    def get_saved_evaluation_summary(
+        self,
+        *,
+        symbol: str,
+        model_name: str,
+        horizon: int,
+        timeframe: Timeframe = Timeframe.D1,
+        scope: ModelScope = ModelScope.PER_SYMBOL,
+        threshold_mode: ThresholdMode = ThresholdMode.HORIZON_SCALED,
+    ) -> ModelEvaluationSummary | None:
+        """Read-only lookup for cached/persisted evaluation summary."""
+        identity = self.resolve_identity(
+            model_name=model_name,
+            symbol=validate_symbol(symbol),
+            timeframe=timeframe,
+            horizon=horizon,
+            scope=scope,
+            threshold_mode=threshold_mode,
+        )
+        key = identity.canonical_string()
+        with self._lock:
+            if key in self._evaluations:
+                return self._evaluations[key]
+        art_dir = self._artifact_dir_for_identity(identity, self.artifacts_dir.resolve())
+        summary = load_saved_evaluation_summary_from_disk(
+            art_dir, self.artifacts_dir.resolve(), identity
+        )
+        if summary is not None:
+            with self._lock:
+                self._evaluations[key] = summary
         return summary
+
+    def forecast_statistical_baseline(
+        self,
+        *,
+        symbol: str,
+        bars: Sequence[MarketBar],
+        requested_model_name: str = "lightgbm_quant_model",
+        horizon: int = 5,
+        timeframe: Timeframe = Timeframe.D1,
+        scope: ModelScope = ModelScope.PER_SYMBOL,
+        threshold_mode: ThresholdMode = ThresholdMode.HORIZON_SCALED,
+    ) -> PredictionResult:
+        """Purely read-only lightweight statistical baseline forecast with zero writes."""
+        return build_statistical_baseline_forecast(
+            symbol=symbol,
+            bars=bars,
+            requested_model_name=requested_model_name,
+            horizon=horizon,
+            timeframe=timeframe,
+            scope=scope,
+            threshold_mode=threshold_mode,
+        )
 
     def forecast(
         self,
@@ -706,7 +618,7 @@ class ModelRegistry:
         market: str = "CN_A",
         scope: ModelScope = ModelScope.PER_SYMBOL,
         threshold_mode: ThresholdMode = ThresholdMode.HORIZON_SCALED,
-        allow_autofit: bool = True,
+        allow_autofit: bool = False,
         persist_autofit: bool = False,
     ) -> PredictionResult:
         """
@@ -725,7 +637,7 @@ class ModelRegistry:
         )
         key = identity.canonical_string()
 
-        pipeline = FeaturePipeline(horizon=horizon)
+        pipeline = QuantFeaturePipeline(horizon=horizon, standardize=False)
         X_snapshot, as_of, _ = pipeline.extract_inference_snapshot(bars)
 
         loaded_from_artifact = False
@@ -762,7 +674,7 @@ class ModelRegistry:
             fresh = self._create_instance(
                 model_name, horizon=horizon, threshold_mode=threshold_mode
             )
-            X_train, y_train, dates, _ = pipeline.fit_transform_training(bars)
+            X_train, y_train, dates, _ = pipeline.extract_training_dataset(bars)
             if len(y_train) < 30:
                 raise ValueError("Insufficient historical bars to train predictor.")
             fresh.fit(X_train, y_train, train_end=max(dates))

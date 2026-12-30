@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "market-insight-engine"
-version = "0.7.7"
+version = "0.12.7"
 description = "Local-first, modular stock market data analysis and prediction platform"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -26,6 +26,8 @@ dependencies = [
     "duckdb>=1.1",
     # Metadata & Task State
     "aiosqlite>=0.20",
+    # Spreadsheet Import
+    "openpyxl>=3.1",
     # Data Source Provider
     "akshare>=1.14",
     "baostock>=0.8.9",
@@ -33,16 +35,13 @@ dependencies = [
     # HTTP Client
     "httpx>=0.27",
     # ML & Statistical Prediction Engine
-    "scikit-learn>=1.4",
-    "lightgbm>=4.3",
-    "xgboost>=2.1",
+    "scikit-learn>=1.5",
+    "lightgbm>=4.5",
     "scipy>=1.12",
-    # Utilities & Desktop Shell
+    # Utilities
     "cachetools>=5.5",        # LRU in-memory cache
     "rich>=13.9",             # Pretty console output / logging
-    "python-dotenv>=1.0",
     "tzdata>=2024.1",         # ZoneInfo IANA timezone database on Windows
-    "pywebview>=5.3",         # Embedded WebView2 desktop shell window
 ]
 
 [project.optional-dependencies]
@@ -55,8 +54,6 @@ dev = [
     "pre-commit>=4.0",
 ]
 ml = [
-    "scikit-learn>=1.5",
-    "lightgbm>=4.5",
     "xgboost>=2.1",
 ]
 onnx = [
@@ -79,13 +76,14 @@ mie-acquire = "acquisition.cli:main"
 mie-desktop = "desktop.launcher:main"
 
 [tool.setuptools]
-include-package-data = false
+include-package-data = true
 package-dir = { "" = "src", "config" = "config", "desktop" = "desktop" }
 packages = [
     "config",
     "desktop",
     "acquisition",
     "acquisition.providers",
+    "alerts",
     "analysis",
     "analysis.indicators",
     "api",
@@ -104,6 +102,7 @@ packages = [
     "portfolio",
     "quality",
     "storage",
+    "storage.sqlite",
 ]
 
 # ---------------------------------------------------------------------------
@@ -138,6 +137,12 @@ cache_dir = ".cache/mypy"
 # ---------------------------------------------------------------------------
 # Pytest & Coverage
 # ---------------------------------------------------------------------------
+[tool.setuptools.package-data]
+acquisition = ["data/*.json.gz"]
+models = ["templates/*.template"]
+config = ["*.css"]
+desktop = ["assets/*.ico"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src", "."]
@@ -149,18 +154,21 @@ markers = [
 filterwarnings = [
     "ignore:Using `httpx` with `starlette\\.testclient` is deprecated.*:DeprecationWarning",
 ]
-addopts = "--cov=acquisition --cov=analysis --cov=api --cov=config --cov=core --cov=llm --cov=models --cov=news --cov=quality --cov=storage --cov-report=term-missing --cov-report=html:.cache/coverage/html"
+addopts = "--cov=acquisition --cov=alerts --cov=analysis --cov=api --cov=config --cov=core --cov=desktop --cov=llm --cov=models --cov=news --cov=portfolio --cov=quality --cov=storage --cov-report=term-missing --cov-report=html:.cache/coverage/html"
 
 [tool.coverage.run]
 source = [
     "acquisition",
+    "alerts",
     "analysis",
     "api",
     "config",
     "core",
+    "desktop",
     "llm",
     "models",
     "news",
+    "portfolio",
     "quality",
     "storage",
 ]

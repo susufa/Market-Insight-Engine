@@ -9,6 +9,7 @@ and `web/node_modules/`.
 from __future__ import annotations
 
 import argparse
+import os
 import shutil
 from pathlib import Path
 
@@ -28,7 +29,6 @@ _DEFAULT_CACHE_SUBDIRS: tuple[str, ...] = (
     "vite",
     "ts",
     "npm",
-    "logs",
     "dist",
     "reports",
 )
@@ -42,7 +42,6 @@ _LEGACY_ROOT_PATHS: tuple[str, ...] = (
     "build",
     "dist",
     "reports",
-    "logs",
     ".runtime",
     "web/.vite",
     "web/.npm-cache",
@@ -62,7 +61,12 @@ def _is_protected(target: Path) -> bool:
     return False
 
 
-def _collect_targets(*, clean_all: bool, include_venv: bool) -> list[Path]:
+def _collect_targets(
+    *,
+    clean_all: bool,
+    include_venv: bool,
+    include_logs: bool = False,
+) -> list[Path]:
     """Collect candidate cache/build targets according to selected cleanup flags."""
     targets: list[Path] = []
     cache_root = PROJECT_ROOT / ".cache"
@@ -71,6 +75,11 @@ def _collect_targets(*, clean_all: bool, include_venv: bool) -> list[Path]:
         candidate = cache_root / subdir
         if candidate.exists():
             targets.append(candidate)
+
+    if include_logs:
+        for log_path in (cache_root / "logs", PROJECT_ROOT / "logs"):
+            if log_path.exists():
+                targets.append(log_path)
 
     if clean_all:
         runtime_dir = cache_root / "runtime"
@@ -99,13 +108,26 @@ def _collect_targets(*, clean_all: bool, include_venv: bool) -> list[Path]:
         (cache_root / ".venv").resolve(),
         (cache_root / "venv").resolve(),
     )
-    for pycache in PROJECT_ROOT.rglob("__pycache__"):
-        # Never recurse into protected trees or preserved .cache/.venv
-        if _is_protected(pycache):
-            continue
-        if not include_venv and any(pv in pycache.resolve().parents for pv in protected_venvs):
-            continue
-        targets.append(pycache)
+    skip_top_dirs = frozenset({"data", ".git"})
+    node_modules_dir = (PROJECT_ROOT / "web" / "node_modules").resolve()
+    for root_str, dirnames, _filenames in os.walk(PROJECT_ROOT, topdown=True):
+        root_path = Path(root_str).resolve()
+        # Prune protected trees before descending (`SCR-06`).
+        pruned: list[str] = []
+        for dname in dirnames:
+            child = (root_path / dname).resolve()
+            if root_path == PROJECT_ROOT.resolve() and dname.lower() in skip_top_dirs:
+                continue
+            if child == node_modules_dir:
+                continue
+            if not include_venv and child in protected_venvs:
+                continue
+            if dname == "__pycache__":
+                if not _is_protected(child):
+                    targets.append(child)
+                continue
+            pruned.append(dname)
+        dirnames[:] = pruned
 
     # Deduplicate while preserving order and verifying hard guards
     unique: list[Path] = []
@@ -138,13 +160,22 @@ def main(argv: list[str] | None = None) -> int:
         help="Also remove the local virtual environment (.cache/.venv or .cache/venv).",
     )
     parser.add_argument(
+        "--include-logs",
+        action="store_true",
+        help="Also remove active and cached log directories (logs/, .cache/logs/).",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="List targets that would be removed without deleting anything.",
     )
     args = parser.parse_args(argv)
 
-    targets = _collect_targets(clean_all=args.all, include_venv=args.include_venv)
+    targets = _collect_targets(
+        clean_all=args.all,
+        include_venv=args.include_venv,
+        include_logs=args.include_logs,
+    )
     if not targets:
         print("No rebuildable cache targets found. Nothing to clean.")
         return 0

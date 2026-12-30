@@ -16,6 +16,7 @@ import asyncio
 import logging
 import os
 import re
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -122,6 +123,7 @@ class DuckDBEngine:
     def __init__(self, production_dir: Path) -> None:
         self.production_dir = production_dir
         self._con: duckdb.DuckDBPyConnection | None = None
+        self._query_lock = threading.Lock()
 
     def connect(self) -> None:
         """Initialize in-memory DuckDB connection with strict filesystem & extension sandboxing."""
@@ -155,19 +157,20 @@ class DuckDBEngine:
         _validate_analytical_sql(sql, allowed_root=self.production_dir.parent)
 
         def _exec() -> pl.DataFrame:
-            con = self.connection
-            if params:
-                if "?" in sql and "$" not in sql:
-                    rel = con.sql(sql, params=list(params.values()))
+            with self._query_lock:
+                con = self.connection
+                if params:
+                    if "?" in sql and "$" not in sql:
+                        rel = con.sql(sql, params=list(params.values()))
+                    else:
+                        rel = con.sql(sql, params=params)
                 else:
-                    rel = con.sql(sql, params=params)
-            else:
-                rel = con.sql(sql)
-            if rel is None:
+                    rel = con.sql(sql)
+                if rel is None:
+                    return pl.DataFrame()
+                df = rel.pl()
+                if isinstance(df, pl.DataFrame):
+                    return df
                 return pl.DataFrame()
-            df = rel.pl()
-            if isinstance(df, pl.DataFrame):
-                return df
-            return pl.DataFrame()
 
         return await asyncio.to_thread(_exec)

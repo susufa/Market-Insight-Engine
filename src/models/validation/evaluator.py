@@ -29,9 +29,10 @@ from models.evaluation_entities import (
     ModelEvaluationDetail,
 )
 from models.execution import PredictionCancelledError
-from models.features import FEATURE_SCHEMA_HASH, FeaturePipeline
+from models.feature_pipeline import FEATURE_SCHEMA_HASH, QuantFeaturePipeline
 from models.metrics import MetricRegistry
 from models.thresholds import ThresholdMode, ThresholdPolicy, build_threshold_policy
+from models.validation.fold_metrics import aggregate_pooled_oos_metrics
 from models.validation.leakage_guard import DataLeakageGuard
 from models.validation.splitter import TimeSeriesSplitter
 
@@ -117,7 +118,7 @@ class WalkForwardEvaluator:
             mode="expanding",
             label_horizon=safe_horizon,
         )
-        self.pipeline = FeaturePipeline(horizon=safe_horizon)
+        self.pipeline = QuantFeaturePipeline(horizon=safe_horizon, standardize=False)
         self.guard = DataLeakageGuard()
         self.last_oof_residuals: np.ndarray = np.empty(0, dtype=float)
         self.last_detail: ModelEvaluationDetail | None = None
@@ -214,25 +215,10 @@ class WalkForwardEvaluator:
                 raise RuntimeError("Purging invariant violated: train labels overlap test start.")
             purged_count = int(test_idx[0] - train_idx[-1] - 1)
 
-            fold_train_bars = sorted_bars[:last_train_label_end_raw]
-            fold_pipeline = FeaturePipeline(horizon=horizon)
-            X_tr_raw, y_tr_raw, train_raw_dates, _ = fold_pipeline.fit_transform_training(
-                fold_train_bars
-            )
-            train_date_set = set(train_dates)
-            keep_tr_mask = [d in train_date_set for d in train_raw_dates]
-            X_train = X_tr_raw[keep_tr_mask]
-            y_train = y_tr_raw[keep_tr_mask]
-
-            last_test_label_end_raw = sample_raw_indices[test_idx[-1]] + horizon + 1
-            fold_eval_bars = sorted_bars[:last_test_label_end_raw]
-            X_ev_raw, y_ev_raw, ev_raw_dates, _ = FeaturePipeline(
-                horizon=horizon
-            ).extract_training_dataset(fold_eval_bars)
-            test_date_set = set(test_dates)
-            keep_te_mask = [d in test_date_set for d in ev_raw_dates]
-            X_test = X_ev_raw[keep_te_mask]
-            y_test = y_ev_raw[keep_te_mask]
+            X_train = X_full[train_idx]
+            y_train = y_full[train_idx]
+            X_test = X_full[test_idx]
+            y_test = y_full[test_idx]
 
             if len(y_train) == 0 or len(y_test) == 0:
                 raise ValueError("Empty fold dataset after strict boundary slicing.")
@@ -244,45 +230,49 @@ class WalkForwardEvaluator:
 
             try:
                 fold_model.fit(X_train, y_train, train_end=train_cutoff)
-                fold_preds_list: list[float] = []
-                fold_lo80_list: list[float] = []
-                fold_hi80_list: list[float] = []
-                fold_lo95_list: list[float] = []
-                fold_hi95_list: list[float] = []
+                batch_fn = getattr(fold_model, "predict_batch", None)
+                if callable(batch_fn):
+                    fp, fl80, fh80, fl95, fh95 = batch_fn(X_test, horizon=horizon)
+                else:
+                    fold_preds_list: list[float] = []
+                    fold_lo80_list: list[float] = []
+                    fold_hi80_list: list[float] = []
+                    fold_lo95_list: list[float] = []
+                    fold_hi95_list: list[float] = []
 
-                for row_i in range(len(y_test)):
-                    pred_out = fold_model.predict(
-                        X_test[row_i : row_i + 1],
-                        as_of=test_dates[row_i],
-                        horizon=horizon,
-                        timeframe=eval_timeframe,
-                    )
-                    pt = float(pred_out["point_estimate"])
-                    l80 = float(pred_out["lower_bound"])
-                    u80 = float(pred_out["upper_bound"])
-                    l95 = float(
-                        pred_out.get(
-                            "lower_bound_95",
-                            pt - 1.960 * max(1e-4, (u80 - l80) / (2.0 * 1.2816)),
+                    for row_i in range(len(y_test)):
+                        pred_out = fold_model.predict(
+                            X_test[row_i : row_i + 1],
+                            as_of=test_dates[row_i],
+                            horizon=horizon,
+                            timeframe=eval_timeframe,
                         )
-                    )
-                    u95 = float(
-                        pred_out.get(
-                            "upper_bound_95",
-                            pt + 1.960 * max(1e-4, (u80 - l80) / (2.0 * 1.2816)),
+                        pt = float(pred_out["point_estimate"])
+                        l80 = float(pred_out["lower_bound"])
+                        u80 = float(pred_out["upper_bound"])
+                        l95 = float(
+                            pred_out.get(
+                                "lower_bound_95",
+                                pt - 1.960 * max(1e-4, (u80 - l80) / (2.0 * 1.2816)),
+                            )
                         )
-                    )
-                    fold_preds_list.append(pt)
-                    fold_lo80_list.append(l80)
-                    fold_hi80_list.append(u80)
-                    fold_lo95_list.append(l95)
-                    fold_hi95_list.append(u95)
+                        u95 = float(
+                            pred_out.get(
+                                "upper_bound_95",
+                                pt + 1.960 * max(1e-4, (u80 - l80) / (2.0 * 1.2816)),
+                            )
+                        )
+                        fold_preds_list.append(pt)
+                        fold_lo80_list.append(l80)
+                        fold_hi80_list.append(u80)
+                        fold_lo95_list.append(l95)
+                        fold_hi95_list.append(u95)
 
-                fp = np.asarray(fold_preds_list, dtype=float)
-                fl80 = np.asarray(fold_lo80_list, dtype=float)
-                fh80 = np.asarray(fold_hi80_list, dtype=float)
-                fl95 = np.asarray(fold_lo95_list, dtype=float)
-                fh95 = np.asarray(fold_hi95_list, dtype=float)
+                    fp = np.asarray(fold_preds_list, dtype=float)
+                    fl80 = np.asarray(fold_lo80_list, dtype=float)
+                    fh80 = np.asarray(fold_hi80_list, dtype=float)
+                    fl95 = np.asarray(fold_lo95_list, dtype=float)
+                    fh95 = np.asarray(fold_hi95_list, dtype=float)
 
                 policy_obj = getattr(fold_model, "_threshold_policy", None)
                 if not isinstance(policy_obj, ThresholdPolicy):
@@ -421,15 +411,27 @@ class WalkForwardEvaluator:
         eff_policy = active_policy_obj or build_threshold_policy(
             None, horizon=horizon, mode=threshold_mode
         )
-        pooled_reg = MetricRegistry.compute_regression(yt_all, yp_all, target_spec=target_spec)
-        pooled_dir = MetricRegistry.compute_direction(yt_all, yp_all, policy=eff_policy)
+        agg = aggregate_pooled_oos_metrics(
+            y_true=yt_all,
+            y_pred=yp_all,
+            lo80=lo80_all,
+            up80=hi80_all,
+            lo95=lo95_all,
+            up95=hi95_all,
+            horizon=horizon,
+            policy=eff_policy,
+            target_spec=target_spec,
+            include_winkler=False,
+        )
+        pooled_reg = agg["regression"]
+        pooled_dir = agg["direction"]
         pooled_iv80 = MetricRegistry.compute_interval(
             yt_all, lo80_all, hi80_all, nominal_confidence=0.80
         )
         pooled_iv95 = MetricRegistry.compute_interval(
             yt_all, lo95_all, hi95_all, nominal_confidence=0.95
         )
-        pooled_strat = MetricRegistry.compute_strategy_reference(yt_all, yp_all, horizon=horizon)
+        pooled_strat = agg["strategy_ref"]
 
         distributions: dict[str, FoldDistributionStats] = {}
         for key_name, vals, note in (

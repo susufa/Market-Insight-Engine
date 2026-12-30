@@ -13,19 +13,20 @@ Enforces:
 
 from __future__ import annotations
 
-import contextlib
+import json
+import logging
 import os
-import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, cast
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict
 
 from config.settings import Settings, get_settings
 from core.exceptions import ErrorCode, InvalidRequestError, LLMGatewayError
 from core.log_stream import register_sensitive_secret, unregister_sensitive_secret
-from core.security import restrict_local_owner_acl
+from core.secret_vault import atomic_write_json_file, get_secret_vault, is_vault_ref
 from llm.cloud_client import CloudOpenAICompatibleClient, FailoverCloudLLMClient
 from llm.entities import (
     CLOUD_PROVIDER_PRESETS,
@@ -37,6 +38,38 @@ from llm.entities import (
     LocalRuntimeType,
 )
 from llm.local_stub import LOCAL_BACKEND_UNAVAILABLE_REASON
+
+logger = logging.getLogger("llm.secret_store")
+
+_VAULT_KEY_PRIMARY = "llm.primary.api_key"
+_VAULT_KEY_FALLBACK = "llm.fallback.api_key"
+
+
+def _normalize_origin(raw_url: str | None) -> tuple[str, str, int] | None:
+    """Return canonical `(scheme, hostname, port)` for strict cross-origin comparisons."""
+    clean = str(raw_url or "").strip()
+    if not clean:
+        return None
+    try:
+        parsed = urlsplit(clean)
+    except ValueError:
+        return None
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").strip("[]").strip(".").lower()
+    if not scheme or not host:
+        return None
+    default_port = 443 if scheme == "https" else 80 if scheme == "http" else 0
+    try:
+        port = int(parsed.port) if parsed.port is not None else default_port
+    except ValueError:
+        return None
+    return (scheme, host, port)
+
+
+def _is_same_origin(url_a: str | None, url_b: str | None) -> bool:
+    oa = _normalize_origin(url_a)
+    ob = _normalize_origin(url_b)
+    return oa is not None and oa == ob
 
 
 def mask_llm_secret(secret: str | None) -> str | None:
@@ -102,7 +135,10 @@ def _preset_views() -> list[LLMPresetView]:
 
 
 def load_llm_gateway_store(settings: Settings | None = None) -> LLMGatewayStoredConfig:
-    """Load persisted local gateway settings and register stored key with sanitizer."""
+    """
+    Load persisted local gateway settings, seamlessly decrypting `$vault_ref` entries
+    and auto-migrating legacy plaintext keys into `SecretVault`.
+    """
     path = get_llm_gateway_config_path(settings)
     if not path.is_file():
         return LLMGatewayStoredConfig()
@@ -110,7 +146,32 @@ def load_llm_gateway_store(settings: Settings | None = None) -> LLMGatewayStored
         raw = path.read_text(encoding="utf-8")
         if not raw.strip():
             return LLMGatewayStoredConfig()
-        store = LLMGatewayStoredConfig.model_validate_json(raw)
+        parsed = json.loads(raw)
+        if not isinstance(parsed, dict):
+            return LLMGatewayStoredConfig()
+
+        vault = get_secret_vault(settings)
+        raw_primary = parsed.get("api_key")
+        raw_fallback = parsed.get("fallback_api_key")
+        primary_key, migrated_pri = vault.load_and_migrate_secret(_VAULT_KEY_PRIMARY, raw_primary)
+        fallback_key, migrated_fb = vault.load_and_migrate_secret(
+            _VAULT_KEY_FALLBACK, raw_fallback
+        )
+
+        # Strip raw dict refs before validating Pydantic string fields
+        if is_vault_ref(raw_primary) or isinstance(raw_primary, dict):
+            parsed["api_key"] = None
+        if is_vault_ref(raw_fallback) or isinstance(raw_fallback, dict):
+            parsed["fallback_api_key"] = None
+
+        store = LLMGatewayStoredConfig.model_validate(parsed)
+        store = store.model_copy(
+            update={"api_key": primary_key, "fallback_api_key": fallback_key}
+        )
+
+        if migrated_pri or migrated_fb:
+            _persist_llm_store(store, settings=settings)
+
         if store.api_key and store.api_key.strip():
             register_sensitive_secret(store.api_key.strip())
         if store.fallback_api_key and store.fallback_api_key.strip():
@@ -119,7 +180,8 @@ def load_llm_gateway_store(settings: Settings | None = None) -> LLMGatewayStored
         if store.provider_type != "cloud":
             store = store.model_copy(update={"provider_type": "cloud", "enabled": False})
         return store
-    except Exception:
+    except Exception as exc:
+        logger.warning("Failed to load LLM gateway config (%s); using defaults.", exc)
         return LLMGatewayStoredConfig()
 
 
@@ -141,28 +203,17 @@ def _persist_llm_store(
     settings: Settings | None = None,
 ) -> None:
     target = get_llm_gateway_config_path(settings)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    restrict_local_owner_acl(target.parent, recursive=False)
-
-    fd, raw_tmp = tempfile.mkstemp(
-        prefix=".llm_gateway_",
-        suffix=".tmp",
-        dir=str(target.parent),
+    vault = get_secret_vault(settings)
+    disk_data = store.model_dump(mode="json")
+    disk_data["api_key"] = vault.store_secret_or_ref(_VAULT_KEY_PRIMARY, store.api_key)
+    disk_data["fallback_api_key"] = vault.store_secret_or_ref(
+        _VAULT_KEY_FALLBACK, store.fallback_api_key
     )
-    os.close(fd)
-    tmp_path = Path(raw_tmp)
-    try:
-        payload = store.model_dump_json(indent=2)
-        with open(tmp_path, "w", encoding="utf-8") as fh:
-            fh.write(payload)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_path, target)
-        restrict_local_owner_acl(target, recursive=False)
-    finally:
-        if tmp_path.exists():
-            with contextlib.suppress(OSError):
-                tmp_path.unlink()
+    atomic_write_json_file(
+        target,
+        json.dumps(disk_data, indent=2, ensure_ascii=False),
+        prefix=".llm_gateway_",
+    )
 
 
 def resolve_llm_api_key(
@@ -328,13 +379,35 @@ def update_llm_gateway_config(
     else:
         next_model = current.model_name or spec.default_model_name
 
-    next_key = _resolve_next_secret(
-        current_key=current.api_key,
-        new_key=api_key,
-        clear_flag=clear_api_key,
+    origin_changed = not _is_same_origin(next_base, current.base_url)
+    has_explicit_new_key = (
+        api_key is not None
+        and api_key.strip() != ""
+        and "****" not in api_key
+        and not api_key.startswith("***")
     )
-    effective_has_key = bool(next_key or os.getenv("MIE_LLM_API_KEY", "").strip())
-    if enabled is not None:
+    if origin_changed and not has_explicit_new_key and not clear_api_key:
+        # Prevent silently sending previously saved secret to a different host/origin
+        unregister_sensitive_secret(current.api_key)
+        next_key = None
+    else:
+        next_key = _resolve_next_secret(
+            current_key=current.api_key,
+            new_key=api_key,
+            clear_flag=clear_api_key,
+        )
+    env_key_matches_origin = bool(
+        os.getenv("MIE_LLM_API_KEY", "").strip()
+        and (
+            not os.getenv("MIE_LLM_BASE_URL", "").strip()
+            and _is_same_origin(next_base, spec.default_base_url)
+            or _is_same_origin(next_base, os.getenv("MIE_LLM_BASE_URL", "").strip())
+        )
+    )
+    effective_has_key = bool(next_key or env_key_matches_origin)
+    if origin_changed and not has_explicit_new_key:
+        next_enabled = False
+    elif enabled is not None:
         next_enabled = bool(enabled)
     elif api_key is not None and next_key:
         next_enabled = True
@@ -371,15 +444,32 @@ def update_llm_gateway_config(
     else:
         next_fb_model = current.fallback_model_name or fb_spec.default_model_name
 
-    next_fb_key = _resolve_next_secret(
-        current_key=current.fallback_api_key,
-        new_key=fallback_api_key,
-        clear_flag=clear_fallback_api_key,
+    fb_origin_changed = not _is_same_origin(next_fb_base, current.fallback_base_url)
+    has_explicit_new_fb_key = (
+        fallback_api_key is not None
+        and fallback_api_key.strip() != ""
+        and "****" not in fallback_api_key
+        and not fallback_api_key.startswith("***")
     )
+    if fb_origin_changed and not has_explicit_new_fb_key and not clear_fallback_api_key:
+        unregister_sensitive_secret(current.fallback_api_key)
+        next_fb_key = None
+    else:
+        next_fb_key = _resolve_next_secret(
+            current_key=current.fallback_api_key,
+            new_key=fallback_api_key,
+            clear_flag=clear_fallback_api_key,
+        )
     effective_fb_has_key = bool(
-        next_fb_key or os.getenv("MIE_LLM_FALLBACK_API_KEY", "").strip()
+        next_fb_key
+        or (
+            os.getenv("MIE_LLM_FALLBACK_API_KEY", "").strip()
+            and not fb_origin_changed
+        )
     )
-    if fallback_enabled is not None:
+    if fb_origin_changed and not has_explicit_new_fb_key:
+        next_fb_enabled = False
+    elif fallback_enabled is not None:
         next_fb_enabled = bool(fallback_enabled)
     elif fallback_api_key is not None and next_fb_key:
         next_fb_enabled = True
@@ -528,10 +618,19 @@ def build_llm_client_from_config(
     if api_key and api_key.strip() and "****" not in api_key and not api_key.startswith("***"):
         resolved_key = api_key.strip()
         register_sensitive_secret(resolved_key)
-    elif slot == "fallback":
-        resolved_key, _ = resolve_llm_fallback_api_key(cfg)
     else:
-        resolved_key, _ = resolve_llm_api_key(cfg)
+        # Strict cross-origin guard: never send stored/env API keys to an overridden base_url
+        if base_url and base_url.strip() and not _is_same_origin(resolved_base, stored_base):
+            raise LLMGatewayError(
+                ErrorCode.LLM_INVALID_API.value,
+                "跨源地址测试必须显式提供新的 API Key（禁止向异源 base_url 回落携带已存密钥）。",
+                http_status=422,
+                provider_preset=preset,
+            )
+        if slot == "fallback":
+            resolved_key, _ = resolve_llm_fallback_api_key(cfg)
+        else:
+            resolved_key, _ = resolve_llm_api_key(cfg)
 
     if not resolved_key:
         raise LLMGatewayError(

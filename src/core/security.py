@@ -254,6 +254,16 @@ def escape_sql_like(term: str) -> str:
     return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def escape_csv_cell(value: object) -> object:
+    """Neutralize spreadsheet formula injection by prefixing dangerous leading chars with `'`."""
+    if isinstance(value, str) and value and value[0] in _CSV_FORMULA_PREFIXES:
+        return f"'{value}"
+    return value
+
+
 def redact_sensitive_text(text: str) -> str:
     """Scrub registered runtime secrets, Bearer tokens, cloud API keys, and kv secrets."""
     masked = str(text or "")

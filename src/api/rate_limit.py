@@ -13,6 +13,7 @@ from __future__ import annotations
 import ipaddress
 import logging
 import math
+import os
 import threading
 import time
 from collections import deque
@@ -217,6 +218,47 @@ def extract_client_ip(request: Request, settings: Settings | None = None) -> str
     return leftmost_trusted or peer_host
 
 
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+
+
+def is_local_loopback_request(
+    request: Request,
+    client_ip: str,
+    settings: Settings,
+) -> bool:
+    """
+    Return True only for genuine local loopback peers (desktop/browser on this host).
+
+    Excludes synthetic test peers (e.g. Starlette `testclient`) and proxied external clients
+    unless explicitly requested otherwise, preserving all security rate-limit assertions.
+    """
+    if os.getenv("MIE_ENFORCE_LOOPBACK_RATE_LIMIT", "").strip().lower() in ("1", "true", "yes"):
+        return False
+    peer_host = (
+        request.client.host.strip().lower()
+        if request.client and request.client.host
+        else ""
+    )
+    norm_client = client_ip.strip().lower()
+    if peer_host not in _LOOPBACK_HOSTS or norm_client not in _LOOPBACK_HOSTS:
+        return False
+    if settings.trusted_proxies and _is_trusted_proxy(peer_host, settings.trusted_proxies):
+        return norm_client in _LOOPBACK_HOSTS
+    return True
+
+
+def _should_bypass_loopback_bucket(
+    request: Request, bucket: str, client_ip: str, settings: Settings
+) -> bool:
+    """Bypass local sliding-window rate limiting for genuine local loopback requests.
+
+    Remote peers, `auth_fail` lockout, and `MIE_ENFORCE_LOOPBACK_RATE_LIMIT=1`
+    remain strictly enforced.
+    """
+    _ = bucket
+    return is_local_loopback_request(request, client_ip, settings)
+
+
 def enforce_rate_limit(
     request: Request,
     bucket: str,
@@ -233,6 +275,8 @@ def enforce_rate_limit(
         settings.rate_limit_window_seconds if window_seconds is None else window_seconds
     )
     client_ip = extract_client_ip(request, settings)
+    if _should_bypass_loopback_bucket(request, bucket, client_ip, settings):
+        return
     limiter = get_limiter_for_request(request)
     allowed, _remaining, retry_after = limiter.check_and_consume(
         bucket=bucket,

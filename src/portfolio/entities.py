@@ -16,8 +16,10 @@ from core.exceptions import InvalidRequestError
 
 CurrencyCode = Literal["CNY", "USD", "HKD", "TWD", "JPY", "KRW"]
 TradeType = Literal["BUY", "SELL", "DIVIDEND", "CASH_IN", "CASH_OUT"]
+CostMethod = Literal["weighted_avg", "fifo"]
 
 SUPPORTED_CURRENCIES: frozenset[str] = frozenset({"CNY", "USD", "HKD", "TWD", "JPY", "KRW"})
+SUPPORTED_COST_METHODS: frozenset[str] = frozenset({"weighted_avg", "fifo"})
 
 _Q2 = Decimal("0.01")
 _Q4 = Decimal("0.0001")
@@ -91,6 +93,7 @@ class PortfolioAccountCreateRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=80)
     base_currency: CurrencyCode = "CNY"
     initial_cash: str | int | float | Decimal = "0"
+    cost_method: CostMethod = "weighted_avg"
     notes: str = Field(default="", max_length=400)
 
     @field_validator("base_currency", mode="before")
@@ -107,6 +110,7 @@ class PortfolioAccountUpdateRequest(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=80)
     base_currency: CurrencyCode | None = None
     initial_cash: str | int | float | Decimal | None = None
+    cost_method: CostMethod | None = None
     notes: str | None = Field(default=None, max_length=400)
 
     @field_validator("base_currency", mode="before")
@@ -125,6 +129,7 @@ class PortfolioAccountView(BaseModel):
     base_currency: CurrencyCode
     initial_cash: str
     available_cash: str
+    cost_method: CostMethod = "weighted_avg"
     notes: str = ""
     created_at: str
     updated_at: str
@@ -246,6 +251,7 @@ class AccountMiniSummary(BaseModel):
     total_assets_base: str
     position_ratio_pct: str
     positions_count: int
+    cost_method: CostMethod = "weighted_avg"
 
 
 class PortfolioRiskConfigView(BaseModel):
@@ -404,3 +410,119 @@ class PortfolioSummaryResponse(BaseModel):
     fx_as_of: str = ""
     fx_source: str = ""
     fx_rates_per_usd: dict[str, str] = Field(default_factory=dict)
+
+
+class AccountCostMethodUpdateRequest(BaseModel):
+    """Switch portfolio cost-basis accounting method (`weighted_avg` | `fifo`)."""
+
+    cost_method: CostMethod
+
+
+class PortfolioNavPoint(BaseModel):
+    """Single daily point on the portfolio NAV and drawdown time-series."""
+
+    trade_date: str
+    total_equity: float
+    cash_balance: float
+    market_value: float
+    net_cash_flow: float
+    twr_nav: float
+    twr_return_pct: float
+    drawdown_pct: float
+    benchmark_nav: float | None = None
+    benchmark_return_pct: float | None = None
+
+
+class PortfolioAttributionSlice(BaseModel):
+    """Exposure breakdown slice by currency or sector."""
+
+    label: str
+    market_value_base: str
+    weight_pct: float
+    unrealized_pnl_base: str
+
+
+class PortfolioNavResponse(BaseModel):
+    """Historical NAV curve, TWR/MWR metrics, benchmark overlay, and attribution."""
+
+    account_id: str
+    account_name: str
+    base_currency: CurrencyCode
+    cost_method: CostMethod = "weighted_avg"
+    benchmark: str = "NONE"
+    start_date: str = ""
+    end_date: str = ""
+    write_epoch: int = 0
+    cache_hit: bool = False
+    twr_total_return_pct: float = 0.0
+    mwr_annualized_pct: float | None = None
+    max_drawdown_pct: float = 0.0
+    max_drawdown_peak_date: str = ""
+    max_drawdown_trough_date: str = ""
+    benchmark_total_return_pct: float | None = None
+    excess_return_pct: float | None = None
+    current_equity_base: str = "0.00"
+    net_invested_base: str = "0.00"
+    realized_pnl_base: str = "0.00"
+    unrealized_pnl_base: str = "0.00"
+    series: list[PortfolioNavPoint] = Field(default_factory=list)
+    currency_exposure: list[PortfolioAttributionSlice] = Field(default_factory=list)
+    sector_exposure: list[PortfolioAttributionSlice] = Field(default_factory=list)
+    fx_as_of: str = ""
+    fx_source: str = ""
+    fx_estimated: bool = False
+    twr_method: str = "subperiod_flow_adjusted"
+
+
+class RebalanceTargetInput(BaseModel):
+    """Target weight allocation for a single symbol in rebalance preview."""
+
+    symbol: str = Field(..., min_length=1, max_length=24)
+    target_weight_pct: float = Field(..., ge=0.0, le=100.0)
+
+
+class PortfolioRebalanceRequest(BaseModel):
+    """Input payload for target-weight rebalance and optional DCA preview."""
+
+    targets: list[RebalanceTargetInput] = Field(..., min_length=1, max_length=100)
+    cash_delta: str | int | float | Decimal = "0"
+    fee_rate_bps: float = Field(default=3.0, ge=0.0, le=500.0)
+    min_fee: float = Field(default=5.0, ge=0.0, le=500.0)
+    enforce_lot_size: bool = True
+    dca_periods: int = Field(default=1, ge=1, le=60)
+
+
+class RebalanceOrderSuggestion(BaseModel):
+    """Calculated suggested trade order with board-lot rounding & fee estimate."""
+
+    symbol: str
+    currency: CurrencyCode
+    latest_price: str
+    current_qty: str
+    current_weight_pct: float
+    target_weight_pct: float
+    post_trade_weight_pct: float
+    action: Literal["BUY", "SELL", "HOLD"]
+    raw_delta_qty: str
+    suggested_qty: str
+    lot_size: int
+    estimated_amount_local: str
+    estimated_amount_base: str
+    estimated_fee_base: str
+    dca_qty_per_period: str
+
+
+class PortfolioRebalanceResponse(BaseModel):
+    """Rebalance & DCA calculation result."""
+
+    account_id: str
+    base_currency: CurrencyCode
+    current_equity_base: str
+    cash_delta_base: str
+    projected_equity_base: str
+    projected_cash_base: str
+    target_weight_sum_pct: float
+    total_estimated_fee_base: str
+    dca_periods: int = 1
+    orders: list[RebalanceOrderSuggestion] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)

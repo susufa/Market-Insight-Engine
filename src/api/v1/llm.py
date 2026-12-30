@@ -17,7 +17,7 @@ from typing import Literal
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, Field
 
-from api.auth import require_auth, require_read_auth_if_configured
+from api.auth import require_auth  # noqa: F401
 from api.rate_limit import rate_limit_read, rate_limit_write
 from config import get_settings
 from core.exceptions import InvalidRequestError
@@ -36,7 +36,7 @@ from llm.secret_store import (
 router = APIRouter(
     prefix="/llm",
     tags=["Cloud LLM Gateway"],
-    dependencies=[Depends(require_read_auth_if_configured)],
+    dependencies=[Depends(require_auth)],
 )
 
 
@@ -79,7 +79,7 @@ class LLMTestConnectionRequest(BaseModel):
     response_model=LLMGatewayPublicView,
     dependencies=[Depends(rate_limit_read)],
 )
-async def get_llm_config() -> LLMGatewayPublicView:
+def get_llm_config() -> LLMGatewayPublicView:
     """Return Cloud LLM Gateway configuration & platform presets with masked API key."""
     return get_public_llm_gateway_config(get_settings())
 
@@ -89,7 +89,7 @@ async def get_llm_config() -> LLMGatewayPublicView:
     response_model=LLMGatewayPublicView,
     dependencies=[Depends(rate_limit_write), Depends(require_auth)],
 )
-async def put_llm_config(body: LLMConfigUpdateRequest) -> LLMGatewayPublicView:
+def put_llm_config(body: LLMConfigUpdateRequest) -> LLMGatewayPublicView:
     """Update local Cloud LLM Gateway config & credentials (forbids `local` in 0.7.x)."""
     return update_llm_gateway_config(
         provider_type=body.provider_type,
@@ -118,7 +118,7 @@ async def put_llm_config(body: LLMConfigUpdateRequest) -> LLMGatewayPublicView:
     response_model=LLMGatewayPublicView,
     dependencies=[Depends(rate_limit_write), Depends(require_auth)],
 )
-async def delete_llm_config(
+def delete_llm_config(
     slot: Literal["all", "primary", "fallback"] = Query(default="all"),
 ) -> LLMGatewayPublicView:
     """Clear primary, fallback, or both Cloud LLM Gateway slots cleanly."""

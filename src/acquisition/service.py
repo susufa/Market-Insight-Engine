@@ -11,8 +11,6 @@ Unified Data Acquisition Service orchestrating:
 
 from __future__ import annotations
 
-import gzip
-import hashlib
 import inspect
 import logging
 import time
@@ -31,12 +29,22 @@ from acquisition.catalog_seed import (
     is_placeholder_security_name,
 )
 from acquisition.normalizer import BarNormalizer
+from acquisition.providers.health import get_provider_health_tracker
+from acquisition.raw_archive_queue import (
+    AsyncRawArchiveQueue,
+    get_raw_archive_queue,
+    shutdown_raw_archive_queue,
+)
 from acquisition.registry import ProviderRegistry
+from acquisition.service_dq import AcquisitionDQMixin
 from config import get_settings
 from core.entities import (
     AdjustmentEvent,
+    DataQualityReport,
+    DataQualityStatus,
     Market,
     MarketBar,
+    QualityViolation,
     RawResponseArchive,
     Timeframe,
 )
@@ -50,16 +58,25 @@ from core.market_profile import (
     check_index_price_plausibility,
     infer_listing_region,
     is_index_symbol,
+    is_provider_compatible_with_market,
+    resolve_market_provider_order,
 )
-from core.security import resolve_safe_path, sanitize_path_component, validate_symbol
+from core.metrics import get_metrics_registry
+from core.provider_config import load_provider_secrets
+from core.security import validate_symbol
 from quality.calendar import TradingCalendar
+from quality.validator import QualityValidator
 from storage.composite_engine import CompositeStorageEngine
 from storage.parquet_manager import infer_market_from_symbol as infer_market_from_symbol
 
 logger = logging.getLogger("AcquisitionService")
 
 
-class AcquisitionService:
+class NoNewBarsAvailableError(DataSourceUnavailableError):
+    """Raised when the primary provider responds cleanly with zero bars for the requested window."""
+
+
+class AcquisitionService(AcquisitionDQMixin):
     """
     Coordinates end-to-end data acquisition pipelines between external providers
     and internal storage engines while upholding provenance and normalization contracts.
@@ -70,10 +87,12 @@ class AcquisitionService:
         registry: ProviderRegistry,
         storage: CompositeStorageEngine,
         raw_storage_dir: Path | None = None,
+        quality_validator: QualityValidator | None = None,
     ) -> None:
         self.registry = registry
         self.storage = storage
         self.raw_storage_dir = raw_storage_dir or (self.storage.data_root / "raw")
+        self.quality_validator = quality_validator or QualityValidator()
 
     async def acquire_bars(
         self,
@@ -103,49 +122,46 @@ class AcquisitionService:
             region = infer_listing_region(canonical_symbol, market.value)
             priority_list = provider_priority
             if priority_list is None:
-                acq_cfg = get_settings().acquisition
+                settings = get_settings()
+                acq_cfg = settings.acquisition
+                secrets = load_provider_secrets(settings)
                 base_prio = list(
                     acq_cfg.history_provider_priority
                     if lane == "history"
                     else acq_cfg.provider_priority
                 )
-                if region == "CN":
-                    # Mainland CN equities & indices: BaoStock -> AKShare (Sina/EM) -> Yahoo
-                    cn_default = ["baostock", "akshare", "yahoo"]
-                    priority_list = cn_default + [p for p in base_prio if p not in cn_default]
-                elif region in ("TW", "JP", "KR"):
-                    # TW / JP / KR equities & indices: Yahoo only (+ mock if enabled)
-                    priority_list = ["yahoo", "mock"]
-                else:
-                    # HK / US / ADRs / overseas indices: Yahoo <-> AKShare (never BaoStock)
-                    intl_default = ["yahoo", "akshare"]
-                    priority_list = intl_default + [
-                        p for p in base_prio if p not in ("baostock", *intl_default)
-                    ]
+                configured_route = [
+                    str(p).strip().lower()
+                    for p in (secrets.governance.market_routing or {}).get(region, [])
+                    if str(p).strip()
+                ]
+                priority_list = resolve_market_provider_order(
+                    region,
+                    configured_route=configured_route,
+                    base_priority=base_prio,
+                    is_index=is_index_symbol(canonical_symbol),
+                )
             if hasattr(self.registry, "order_providers_for_market"):
                 market_providers = self.registry.order_providers_for_market(
                     market, preferred_order=priority_list
                 )
             else:
                 market_providers = self.registry.get_providers_for_market(market)
-            if region in ("TW", "JP", "KR"):
-                market_providers = [
-                    p for p in market_providers if p.provider_id not in ("baostock", "akshare")
-                ]
-            elif region != "CN":
-                market_providers = [p for p in market_providers if p.provider_id != "baostock"]
+            is_idx = is_index_symbol(canonical_symbol)
+            market_providers = [
+                p
+                for p in market_providers
+                if is_provider_compatible_with_market(region, p.provider_id, is_index=is_idx)
+            ]
             if not market_providers:
-                # Fallback to all providers if none registered specifically for market
                 all_reg = [
                     self.registry.get_provider(pid) for pid in self.registry.list_providers()
                 ]
-                if region in ("TW", "JP", "KR"):
-                    all_reg = [
-                        p for p in all_reg if p.provider_id not in ("baostock", "akshare")
-                    ]
-                elif region != "CN":
-                    all_reg = [p for p in all_reg if p.provider_id != "baostock"]
-                providers_to_try = all_reg
+                providers_to_try = [
+                    p
+                    for p in all_reg
+                    if is_provider_compatible_with_market(region, p.provider_id, is_index=is_idx)
+                ]
             else:
                 providers_to_try = market_providers
 
@@ -164,12 +180,34 @@ class AcquisitionService:
                 f"No provider found for '{canonical_symbol}' in market '{market.value}'",
             )
 
-        # 2. Fetch raw response with failover
+        # 2. Fetch raw response with circuit-breaker-aware failover
+        tracker = get_provider_health_tracker()
+        is_auto = not (provider_preference and provider_preference != "auto")
+        if is_auto and len(providers_to_try) > 1:
+            healthy_providers: list[BaseProvider] = []
+            open_providers: list[BaseProvider] = []
+            for p in providers_to_try:
+                skip, rem = tracker.should_skip(p.provider_id)
+                if skip:
+                    logger.info(
+                        "Skipping circuit-open provider '%s' for %s (cooldown=%.1fs)",
+                        p.provider_id,
+                        canonical_symbol,
+                        rem,
+                    )
+                    open_providers.append(p)
+                else:
+                    healthy_providers.append(p)
+            # Only skip open-circuit providers when at least one healthy alternative exists.
+            providers_to_try = healthy_providers if healthy_providers else open_providers
+
         raw_resp: RawProviderResponse | None = None
         last_error: Exception | None = None
         provider_errors: list[str] = []
+        primary_empty_window = False
 
-        for provider in providers_to_try:
+        for idx, provider in enumerate(providers_to_try):
+            t0 = time.perf_counter()
             try:
                 logger.info(
                     "Attempting raw bar fetch for %s via provider '%s'",
@@ -182,23 +220,39 @@ class AcquisitionService:
                     start=start,
                     end=end,
                 )
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
                 if resp.success:
+                    tracker.record_success(provider.provider_id, elapsed_ms)
                     raw_resp = resp
                     break
                 reason = (
                     (resp.error_message or "").strip()
                     or f"{resp.source_interface or provider.provider_id} returned empty payload"
                 )
-                provider_errors.append(f"{provider.provider_id}: {reason}")
-                logger.warning(
-                    "Provider '%s' returned empty or unsuccessful response for %s: %s",
-                    provider.provider_id,
-                    canonical_symbol,
-                    reason,
-                )
+                is_empty_window = bool((resp.metadata or {}).get("empty_window"))
+                if is_empty_window:
+                    if idx == 0:
+                        primary_empty_window = True
+                    provider_errors.append(f"{provider.provider_id}: {reason}")
+                    logger.info(
+                        "Provider '%s' returned empty bar window for %s: %s",
+                        provider.provider_id,
+                        canonical_symbol,
+                        reason,
+                    )
+                else:
+                    tracker.record_failure(provider.provider_id, reason)
+                    provider_errors.append(f"{provider.provider_id}: {reason}")
+                    logger.warning(
+                        "Provider '%s' returned empty or unsuccessful response for %s: %s",
+                        provider.provider_id,
+                        canonical_symbol,
+                        reason,
+                    )
             except Exception as exc:
                 last_error = exc
                 err_text = str(exc).strip() or type(exc).__name__
+                tracker.record_failure(provider.provider_id, err_text)
                 provider_errors.append(f"{provider.provider_id}: {err_text}")
                 logger.warning(
                     "Provider '%s' failed for %s: %s. Proceeding to failover if available.",
@@ -214,30 +268,53 @@ class AcquisitionService:
                 err_msg = str(last_error)
             else:
                 err_msg = f"All providers failed or returned empty data for {canonical_symbol}"
+            if primary_empty_window:
+                raise NoNewBarsAvailableError("acquisition_service", err_msg)
             raise DataSourceUnavailableError("acquisition_service", err_msg)
 
-        # 3. Bar Normalization & Raw Value Validation (Single Responsibility)
-        bars, volume_spec = BarNormalizer.normalize_and_validate(
-            raw_response=raw_resp,
-            expected_symbol=canonical_symbol,
-            start=start,
-            end=end,
-        )
+        # 3. Bar Normalization & Raw Value Validation + Data Quality Quarantine Gate
+        try:
+            bars, volume_spec = BarNormalizer.normalize_and_validate(
+                raw_response=raw_resp,
+                expected_symbol=canonical_symbol,
+                start=start,
+                end=end,
+            )
+        except DataQualityError as dq_err:
+            raw_count = len(raw_resp.raw_df) if raw_resp.raw_df is not None else 0
+            reject_report = DataQualityReport(
+                symbol=canonical_symbol,
+                timeframe=timeframe,
+                source_id=raw_resp.source_id,
+                total_rows=raw_count,
+                status=DataQualityStatus.REJECT,
+                violations=[
+                    QualityViolation(
+                        rule="RULE_NORMALIZATION_REJECT",
+                        severity=DataQualityStatus.REJECT,
+                        description=str(dq_err)[:300],
+                        affected_rows=max(1, raw_count),
+                    )
+                ],
+                notes="Rejected during normalization before MarketBar construction.",
+            )
+            await self._persist_dq_outcome(
+                symbol=canonical_symbol,
+                market=market,
+                timeframe=timeframe,
+                raw_resp=raw_resp,
+                report=reject_report,
+                bars=None,
+            )
+            raise
 
-        if is_index_symbol(canonical_symbol) and bars:
-            sample_closes = [float(b.close) for b in bars[-5:]]
-            if not check_index_price_plausibility(canonical_symbol, sample_closes):
-                logger.warning(
-                    "Index plausibility check rejected %s (recent closes=%s): "
-                    "suspected equity/index collision.",
-                    canonical_symbol,
-                    [round(v, 4) for v in sample_closes],
-                )
-                raise DataQualityError(
-                    canonical_symbol,
-                    f"Index close price implausible ({[round(v, 2) for v in sample_closes[-3:]]}); "
-                    "possible equity/index routing collision.",
-                )
+        await self._run_quality_gate(
+            symbol=canonical_symbol,
+            market=market,
+            timeframe=timeframe,
+            raw_resp=raw_resp,
+            bars=bars,
+        )
 
         # 4. Raw Response Archival & Hash Provenance
         archive_rec = await self._archive_raw_response(
@@ -272,8 +349,13 @@ class AcquisitionService:
                                 recent_closes,
                             )
                             effective_overwrite = True
-                except Exception:
-                    pass
+                except Exception as check_err:
+                    logger.warning(
+                        "Index plausibility pre-write check failed for %s: %s",
+                        canonical_symbol,
+                        check_err,
+                        exc_info=True,
+                    )
             try:
                 await self.storage.write_bars(
                     bars,
@@ -287,6 +369,21 @@ class AcquisitionService:
                         res = ensure_fn(canonical_symbol, market)
                         if inspect.isawaitable(res):
                             await res
+                    if timeframe == Timeframe.D1:
+                        try:
+                            from alerts.engine import get_alert_engine  # noqa: PLC0415
+
+                            await get_alert_engine(self.storage).evaluate_for_symbols(
+                                [canonical_symbol]
+                            )
+                        except Exception as alert_err:
+                            get_metrics_registry().inc_counter("alerts.post_write_failures", 1)
+                            logger.warning(
+                                "Post-write alert evaluation failed for %s: %s",
+                                canonical_symbol,
+                                alert_err,
+                                exc_info=True,
+                            )
             except Exception as write_err:
                 logger.error(
                     "Failed to commit bars for %s to storage: %s", canonical_symbol, write_err
@@ -294,79 +391,6 @@ class AcquisitionService:
                 raise StorageError(f"Could not persist bars to storage: {write_err}") from write_err
 
         return bars, volume_spec, archive_rec
-
-    async def _archive_raw_response(
-        self,
-        raw_resp: RawProviderResponse,
-        bars: list[MarketBar],
-        market: Market,
-        start: datetime,
-        end: datetime,
-    ) -> RawResponseArchive:
-        """Compress raw response, compute dual SHA-256 hashes, and persist audit record."""
-        payload_text = raw_resp.raw_payload_text or ""
-        raw_hash = hashlib.sha256(payload_text.encode("utf-8")).hexdigest()
-        norm_hash = (
-            hashlib.sha256("|".join(b.checksum for b in bars).encode("utf-8")).hexdigest()
-            if bars
-            else "empty"
-        )
-
-        raw_payload_path_str = ""
-        safe_symbol = validate_symbol(raw_resp.symbol)
-        if payload_text and self.raw_storage_dir:
-            safe_source = sanitize_path_component(raw_resp.source_id, field_name="source_id")
-            safe_iface = sanitize_path_component(
-                raw_resp.source_interface.replace(":", "_")
-                .replace("/", "_")
-                .replace("(", "_")
-                .replace(")", ""),
-                field_name="source_interface",
-            )
-            day_str = sanitize_path_component(
-                raw_resp.request_ts.strftime("%Y%m%d"), field_name="day_str"
-            )
-            target_dir = resolve_safe_path(self.raw_storage_dir, safe_source, day_str)
-            ts_ms = int(time.time() * 1000)
-            gz_file = resolve_safe_path(target_dir, f"{safe_symbol}_{safe_iface}_{ts_ms}.json.gz")
-            try:
-                target_dir.mkdir(parents=True, exist_ok=True)
-
-                with gzip.open(gz_file, "wt", encoding="utf-8") as gz:
-                    gz.write(payload_text)
-
-                raw_payload_path_str = str(gz_file)
-            except Exception as gz_err:
-                logger.warning("Could not persist compressed raw payload: %s", gz_err)
-
-        archive = RawResponseArchive(
-            provider_name=raw_resp.source_id,
-            source_interface=raw_resp.source_interface,
-            request_ts=raw_resp.request_ts,
-            request_params={
-                "symbol": raw_resp.symbol,
-                "timeframe": raw_resp.timeframe.value,
-                "start": start.strftime("%Y%m%d"),
-                "end": end.strftime("%Y%m%d"),
-            },
-            response_status="OK" if raw_resp.success else "EMPTY",
-            response_ts=raw_resp.response_ts,
-            raw_response_hash=raw_hash,
-            normalized_data_hash=norm_hash,
-            symbol=raw_resp.symbol,
-            market=market,
-            row_count=len(bars),
-            raw_payload_path=raw_payload_path_str,
-            transformation_version="v2.0-normalized",
-        )
-
-        # Persist audit record in SQLite
-        try:
-            await self.storage.sqlite.insert_raw_response_archive(archive)
-        except Exception as audit_err:
-            logger.warning("Failed to record raw_response_audit in SQLite: %s", audit_err)
-
-        return archive
 
     # ------------------------------------------------------------------ #
     # Lightweight Metadata Synchronization (Step 10)
@@ -615,6 +639,7 @@ class AcquisitionService:
             sym = raw_resp.symbol.upper().strip()
             if target_symbols is not None and sym not in target_symbols:
                 continue
+            sym_market = infer_market_from_symbol(sym)
             try:
                 bars, _spec = BarNormalizer.normalize_and_validate(
                     raw_response=raw_resp,
@@ -624,40 +649,116 @@ class AcquisitionService:
                 )
                 if not bars:
                     continue
-                if is_index_symbol(sym):
-                    sample_closes = [float(b.close) for b in bars[-5:]]
-                    if not check_index_price_plausibility(sym, sample_closes):
-                        logger.warning(
-                            "Snapshot plausibility rejected index %s (closes=%s)",
-                            sym,
-                            [round(v, 4) for v in sample_closes],
-                        )
-                        failed[sym] = "Index close price plausibility check failed"
-                        continue
+                await self._run_quality_gate(
+                    symbol=sym,
+                    market=sym_market,
+                    timeframe=Timeframe.D1,
+                    raw_resp=raw_resp,
+                    bars=bars,
+                )
                 symbol_batches.append((sym, bars, raw_resp))
+            except DataQualityError as dq_exc:
+                # If rejection occurred inside BarNormalizer, persist DQ/quarantine audit
+                if "plausible" not in str(dq_exc).lower():
+                    raw_count = len(raw_resp.raw_df) if raw_resp.raw_df is not None else 0
+                    rej_rep = DataQualityReport(
+                        symbol=sym,
+                        timeframe=Timeframe.D1,
+                        source_id=raw_resp.source_id,
+                        total_rows=raw_count,
+                        status=DataQualityStatus.REJECT,
+                        violations=[
+                            QualityViolation(
+                                rule="RULE_NORMALIZATION_REJECT",
+                                severity=DataQualityStatus.REJECT,
+                                description=str(dq_exc)[:300],
+                                affected_rows=max(1, raw_count),
+                            )
+                        ],
+                    )
+                    await self._persist_dq_outcome(
+                        symbol=sym,
+                        market=sym_market,
+                        timeframe=Timeframe.D1,
+                        raw_resp=raw_resp,
+                        report=rej_rep,
+                        bars=None,
+                    )
+                failed[sym] = str(dq_exc)[:300]
             except Exception as exc:
                 failed[sym] = str(exc)[:300]
 
         batch_limit = max(1, int(acq_cfg.batch_write_limit))
-        pending_bar_count = 0
-        for sym, sym_bars, raw_resp in symbol_batches:
-            await self.storage.write_bars(sym_bars, deferred=deferred_write)
-            pending_bar_count += len(sym_bars)
-            succeeded[sym] = {
-                "row_count": len(sym_bars),
-                "provider_used": raw_resp.source_id,
-                "source_interface": raw_resp.source_interface,
-                "latency_ms": raw_resp.latency_ms,
-            }
-            if (
-                deferred_write
-                and pending_bar_count >= batch_limit
-                and hasattr(self.storage, "flush_writes")
-            ):
-                await self.storage.flush_writes()
-                pending_bar_count = 0
+        max_symbols_per_chunk = 50
+        write_batch_fn = getattr(self.storage, "write_bars_batch", None)
 
-        if deferred_write and pending_bar_count > 0 and hasattr(self.storage, "flush_writes"):
-            await self.storage.flush_writes()
+        if callable(write_batch_fn) and symbol_batches:
+            chunk: list[tuple[str, list[MarketBar], Any]] = []
+            chunk_rows = 0
+
+            async def _commit_chunk(items: list[tuple[str, list[MarketBar], Any]]) -> None:
+                if not items:
+                    return
+                receipts = await write_batch_fn(
+                    [bars for _, bars, _ in items],
+                    deferred=deferred_write,
+                )
+                for (sym, sym_bars, raw_resp), receipt in zip(items, receipts, strict=True):
+                    if isinstance(receipt, Exception):
+                        failed[sym] = str(receipt)[:300]
+                    else:
+                        succeeded[sym] = {
+                            "row_count": len(sym_bars),
+                            "written_rows": int(receipt),
+                            "provider_used": raw_resp.source_id,
+                            "source_interface": raw_resp.source_interface,
+                            "latency_ms": raw_resp.latency_ms,
+                        }
+
+            for item in symbol_batches:
+                chunk.append(item)
+                chunk_rows += len(item[1])
+                if chunk_rows >= batch_limit or len(chunk) >= max_symbols_per_chunk:
+                    await _commit_chunk(chunk)
+                    chunk = []
+                    chunk_rows = 0
+            if chunk:
+                await _commit_chunk(chunk)
+            if deferred_write and hasattr(self.storage, "flush_writes"):
+                await self.storage.flush_writes()
+        else:
+            pending_bar_count = 0
+            for sym, sym_bars, raw_resp in symbol_batches:
+                try:
+                    written = await self.storage.write_bars(sym_bars, deferred=deferred_write)
+                except Exception as exc:
+                    failed[sym] = str(exc)[:300]
+                    continue
+                pending_bar_count += len(sym_bars)
+                succeeded[sym] = {
+                    "row_count": len(sym_bars),
+                    "written_rows": int(written) if isinstance(written, int) else len(sym_bars),
+                    "provider_used": raw_resp.source_id,
+                    "source_interface": raw_resp.source_interface,
+                    "latency_ms": raw_resp.latency_ms,
+                }
+                if (
+                    deferred_write
+                    and pending_bar_count >= batch_limit
+                    and hasattr(self.storage, "flush_writes")
+                ):
+                    await self.storage.flush_writes()
+                    pending_bar_count = 0
+
+            if deferred_write and pending_bar_count > 0 and hasattr(self.storage, "flush_writes"):
+                await self.storage.flush_writes()
 
         return succeeded, failed
+
+__all__ = [
+    "AcquisitionService",
+    "AsyncRawArchiveQueue",
+    "NoNewBarsAvailableError",
+    "get_raw_archive_queue",
+    "shutdown_raw_archive_queue",
+]

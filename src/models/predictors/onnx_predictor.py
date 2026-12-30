@@ -12,7 +12,6 @@ and gracefully degrades with `runtime_unavailable` whenever `onnxruntime` is not
 from __future__ import annotations
 
 import importlib
-import json
 from pathlib import Path
 from typing import Any, Literal
 
@@ -23,9 +22,10 @@ from core.exceptions import InvalidRequestError, ModelIntegrityError
 from core.security import resolve_safe_path, sanitize_path_component
 from core.version import APP_VERSION
 from models.artifact_security import (
-    atomic_write_text,
     compute_sha256_file,
+    load_json_payload,
     safe_read_bytes,
+    save_json_payload,
 )
 from models.predictors.base import QuantPredictorAdapter
 
@@ -328,7 +328,6 @@ class ONNXSequencePredictor(QuantPredictorAdapter):
 
     def _save_model_payload(self, directory: Path) -> str:
         fname = f"{self.model_name}_{self.model_version}.json"
-        target = Path(resolve_safe_path(directory, fname, allow_symlinks=False))
         payload = {
             "serialization_format": self.serialization_format,
             "plugin_id": self.manifest.plugin_id,
@@ -336,12 +335,10 @@ class ONNXSequencePredictor(QuantPredictorAdapter):
             "sha256": self.manifest.sha256,
             "horizon": self.horizon,
         }
-        atomic_write_text(target, json.dumps(payload, indent=2), allowed_root=directory)
-        return fname
+        return save_json_payload(directory, fname, payload, indent=2)
 
     def _load_model_payload(self, directory: Path, primary_filename: str) -> None:
-        target = Path(resolve_safe_path(directory, primary_filename, allow_symlinks=False))
-        data = json.loads(safe_read_bytes(target, allowed_root=directory).decode("utf-8"))
+        data = load_json_payload(directory, primary_filename)
         pkg_dir = Path(str(data["package_dir"]))
         self.package_dir = pkg_dir
         self.manifest, self.model_path = validate_onnx_package(

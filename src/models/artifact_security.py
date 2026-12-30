@@ -210,6 +210,43 @@ def atomic_write_text(target_path: Path, content: str, *, allowed_root: Path) ->
     return atomic_write_bytes(target_path, content.encode("utf-8"), allowed_root=allowed_root)
 
 
+def save_text_payload(directory: Path, filename: str, content: str) -> str:
+    """Atomically persist a UTF-8 text model payload inside `directory` and return `filename`."""
+    target = Path(resolve_safe_path(directory, filename, allow_symlinks=False))
+    atomic_write_text(target, content, allowed_root=directory)
+    return filename
+
+
+def load_text_payload(directory: Path, primary_filename: str) -> str:
+    """Safely read a UTF-8 text model payload from `directory`."""
+    target = Path(resolve_safe_path(directory, primary_filename, allow_symlinks=False))
+    return safe_read_bytes(target, allowed_root=directory).decode("utf-8")
+
+
+def save_json_payload(
+    directory: Path,
+    filename: str,
+    payload: dict[str, Any],
+    *,
+    indent: int = 2,
+    ensure_ascii: bool = False,
+) -> str:
+    """Atomically persist a JSON model payload inside `directory` and return `filename`."""
+    serialized = json.dumps(payload, indent=indent, ensure_ascii=ensure_ascii)
+    return save_text_payload(directory, filename, serialized)
+
+
+def load_json_payload(directory: Path, primary_filename: str) -> dict[str, Any]:
+    """Safely read and parse a JSON object model payload from `directory`."""
+    raw = load_text_payload(directory, primary_filename)
+    parsed = json.loads(raw)
+    if not isinstance(parsed, dict):
+        raise ModelIntegrityError(
+            f"Expected JSON object in model payload '{primary_filename}'."
+        )
+    return parsed
+
+
 def safe_read_bytes(
     target_path: Path,
     *,
@@ -236,16 +273,39 @@ class ArtifactFileRecord(BaseModel):
     size_bytes: int = Field(..., gt=0, le=MAX_ARTIFACT_BYTES)
 
 
+def collect_dependency_versions() -> dict[str, str]:
+    """Snapshot core runtime package versions for reproducible `ModelManifest` auditability."""
+    import importlib.metadata  # noqa: PLC0415
+    import sys  # noqa: PLC0415
+
+    py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+    out: dict[str, str] = {"python": py_ver}
+    for pkg in ("polars", "numpy", "pandas", "lightgbm", "scikit-learn", "xgboost", "catboost"):
+        try:
+            out[pkg] = importlib.metadata.version(pkg)
+        except Exception:
+            out[pkg] = "unavailable"
+    return out
+
+
 class ModelManifest(BaseModel):
     """Authoritative JSON manifest persisted beside every saved model artifact."""
 
     model_id: str = Field(..., min_length=1, max_length=64)
     model_name: str = Field(..., min_length=1, max_length=64)
     model_version: str = Field(..., min_length=1, max_length=32)
+    app_version: str = Field(default="0.9.10", min_length=1, max_length=32)
+    random_seed: int | None = None
+    benchmark_adj_type: str = Field(default="qfq", min_length=1, max_length=16)
+    dependencies: dict[str, str] = Field(default_factory=collect_dependency_versions)
     scope: str = Field(default="per_symbol")
     symbol: str = Field(default="GLOBAL", min_length=1, max_length=32)
     market: str = Field(default="CN_A", min_length=1, max_length=16)
     timeframe: str = Field(default="1d", min_length=1, max_length=16)
+    adj_type: str = Field(default="qfq", min_length=1, max_length=16)
+    data_snapshot_epoch: int | None = None
+    write_epoch: int | None = None
+    feature_schema_version: str = Field(default="0.6.5.v1", min_length=1, max_length=32)
     horizon: int = Field(..., ge=1, le=60)
     feature_names: list[str] = Field(default_factory=list)
     feature_schema_hash: str = Field(..., min_length=8, max_length=64)

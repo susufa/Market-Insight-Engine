@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import re
 from abc import ABC, abstractmethod
 from collections.abc import Iterable
@@ -20,9 +21,13 @@ from zoneinfo import ZoneInfo
 import httpx
 
 from config import get_settings
-from core.exceptions import DataSourceRateLimitError, DataSourceUnavailableError
-from core.network_proxy import resolve_httpx_proxy_kwargs
-from core.provider_config import load_provider_secrets
+from core.exceptions import (
+    DataSourceRateLimitError,
+    DataSourceUnavailableError,
+    InvalidRequestError,
+)
+from core.network_proxy import borrow_shared_async_client, send_with_ssrf_redirect_guard
+from core.provider_config import load_provider_secrets, validate_external_api_url
 from core.security import sanitize_public_error
 from news.entities import NewsArticle, NewsCategory, SourceTier
 from news.governance import (
@@ -31,6 +36,8 @@ from news.governance import (
     classify_news_category,
     validate_news_article,
 )
+
+logger = logging.getLogger(__name__)
 
 _URL_SECRET_QUERY_RE = re.compile(
     r"([?&](?:token|apikey|api_key|api_token|key|secret|password)=)([^&\s'\"]+)",
@@ -168,24 +175,26 @@ def resolve_effective_proxy(explicit_proxy: str | None = None) -> str | None:
             return secrets.network.http_proxy
         if secrets.yahoo.proxy_url:
             return secrets.yahoo.proxy_url
-    except Exception:
-        pass
+    except (OSError, ValueError, RuntimeError) as exc:
+        logger.debug("News proxy settings lookup skipped: %s", type(exc).__name__)
     return None
 
 
 def clean_html_snippet(text: str, *, max_len: int = 800) -> str:
-    """Strip basic HTML tags/entities from feed summaries cleanly without regex backtracking."""
+    """Unescape HTML entities first, then strip all HTML tags safely (`NWS-01`)."""
     if not text:
         return ""
-    stripped = re.sub(r"<[^>]+>", " ", str(text))
-    stripped = (
-        stripped.replace("&nbsp;", " ")
-        .replace("&amp;", "&")
-        .replace("&quot;", '"')
-        .replace("&#39;", "'")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-    )
+    import html as _html  # noqa: PLC0415
+
+    decoded = str(text)
+    for _ in range(2):
+        unescaped = _html.unescape(decoded)
+        if unescaped == decoded:
+            break
+        decoded = unescaped
+    stripped = re.sub(r"<[^>]+>", " ", decoded)
+    # Strip any residual unclosed angle brackets to neutralize partial tags.
+    stripped = stripped.replace("<", " ").replace(">", " ")
     normalized = " ".join(stripped.split()).strip()
     if len(normalized) > max_len:
         return f"{normalized[:max_len - 1].rstrip()}…"
@@ -261,7 +270,6 @@ class BaseNewsProvider(ABC):
         """
         assert_authoritative_provider(self.provider_id, url=url)
         effective_proxy = resolve_effective_proxy(proxy_url)
-        proxy_kwargs = resolve_httpx_proxy_kwargs(url, effective_proxy)
         merged_headers = {
             "User-Agent": self._user_agent,
             "Accept": (
@@ -272,53 +280,58 @@ class BaseNewsProvider(ABC):
         }
 
         last_exc: Exception | None = None
-        async with httpx.AsyncClient(
-            **proxy_kwargs,
-            timeout=httpx.Timeout(self._timeout),
-            follow_redirects=True,
-        ) as client:
-            for attempt in range(self._max_retries + 1):
-                try:
-                    resp = await client.get(url, params=params, headers=merged_headers)
-                    if allow_not_modified and resp.status_code == 304:
-                        return resp
-                    if resp.status_code in (429, 566, 567):
-                        raw_ra = resp.headers.get("Retry-After")
-                        retry_after = 60.0
-                        if raw_ra:
-                            with contextlib.suppress(ValueError):
-                                retry_after = max(1.0, float(raw_ra))
-                        if attempt < self._max_retries:
-                            await asyncio.sleep(min(4.0, 0.5 * (2**attempt)))
-                            continue
-                        raise DataSourceRateLimitError(self.provider_id, retry_after=retry_after)
-                    if resp.status_code in (401, 403):
-                        raise DataSourceUnavailableError(
-                            self.provider_id,
-                            f"Upstream rejected credentials or access (HTTP {resp.status_code}).",
-                        )
-                    if resp.status_code >= 500:
-                        if attempt < self._max_retries:
-                            await asyncio.sleep(min(4.0, 0.4 * (2**attempt)))
-                            continue
-                        raise DataSourceUnavailableError(
-                            self.provider_id,
-                            f"Upstream returned HTTP {resp.status_code}.",
-                        )
-                    resp.raise_for_status()
+        for attempt in range(self._max_retries + 1):
+            try:
+                async with borrow_shared_async_client(
+                    url, effective_proxy, timeout_seconds=float(self._timeout)
+                ) as client:
+                    resp = await send_with_ssrf_redirect_guard(
+                        client,
+                        "GET",
+                        url,
+                        params=params,
+                        headers=merged_headers,
+                        url_validator=validate_external_api_url,
+                    )
+                if allow_not_modified and resp.status_code == 304:
                     return resp
-                except (DataSourceRateLimitError, DataSourceUnavailableError):
-                    raise
-                except httpx.TimeoutException as exc:
-                    last_exc = exc
+                if resp.status_code in (429, 566, 567):
+                    raw_ra = resp.headers.get("Retry-After")
+                    retry_after = 60.0
+                    if raw_ra:
+                        with contextlib.suppress(ValueError):
+                            retry_after = max(1.0, float(raw_ra))
+                    if attempt < self._max_retries:
+                        await asyncio.sleep(min(4.0, 0.5 * (2**attempt)))
+                        continue
+                    raise DataSourceRateLimitError(self.provider_id, retry_after=retry_after)
+                if resp.status_code in (401, 403):
+                    raise DataSourceUnavailableError(
+                        self.provider_id,
+                        f"Upstream rejected credentials or access (HTTP {resp.status_code}).",
+                    )
+                if resp.status_code >= 500:
                     if attempt < self._max_retries:
                         await asyncio.sleep(min(4.0, 0.4 * (2**attempt)))
                         continue
-                except httpx.HTTPError as exc:
-                    last_exc = exc
-                    if attempt < self._max_retries:
-                        await asyncio.sleep(min(4.0, 0.4 * (2**attempt)))
-                        continue
+                    raise DataSourceUnavailableError(
+                        self.provider_id,
+                        f"Upstream returned HTTP {resp.status_code}.",
+                    )
+                resp.raise_for_status()
+                return resp
+            except (DataSourceRateLimitError, DataSourceUnavailableError, InvalidRequestError):
+                raise
+            except httpx.TimeoutException as exc:
+                last_exc = exc
+                if attempt < self._max_retries:
+                    await asyncio.sleep(min(4.0, 0.4 * (2**attempt)))
+                    continue
+            except httpx.HTTPError as exc:
+                last_exc = exc
+                if attempt < self._max_retries:
+                    await asyncio.sleep(min(4.0, 0.4 * (2**attempt)))
+                    continue
 
         safe_msg = redact_url_secrets(str(last_exc or "request failed"))
         raise DataSourceUnavailableError(self.provider_id, safe_msg)

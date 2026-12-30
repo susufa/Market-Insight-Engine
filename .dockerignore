@@ -1,19 +1,54 @@
+# Version control & CI metadata
 .git/
 .github/
-.cache/
-data/
-logs/
-.runtime/
+.gitignore
+.gitattributes
+
+# Environment & secrets (keep .env.example)
 .env
 .env.*
 !.env.example
+*.key
+*.pem
+*.p12
+*.pfx
+
+# Runtime data, caches, logs & reports (preserve src/acquisition/data seeds)
+/data/
+/logs/
+/.cache/
+/runtime/
+/reports/
+/.venv/
+/.pytest_cache/
+/.mypy_cache/
+/.ruff_cache/
+/.coverage
+/htmlcov/
+/build/
+/dist/
+
+# Frontend dependencies & build artifacts
 web/node_modules/
 web/dist/
+web/.vite/
+web/.npm-cache/
+
+# Python bytecode & packaging artifacts
 __pycache__/
-*.py[cod]
-*$py.class
+*.pyc
+*.pyo
+*.pyd
+*.egg-info/
+
+# Binaries, databases & temporary files
+*.exe
 *.db
-*.db-shm
 *.db-wal
-*_total_report.md
-tests/
+*.db-shm
+*.sqlite
+*.sqlite3
+*.parquet
+*.log
+*.bak
+*.tmp

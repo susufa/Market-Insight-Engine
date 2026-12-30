@@ -2,21 +2,17 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   X,
   Download,
-  CalendarClock,
   TriangleAlert,
   RefreshCw,
   Search,
   Check,
-  ChevronDown,
-  ChevronRight,
-  Sparkles,
-  Layers,
   Activity,
   SlidersHorizontal,
 } from 'lucide-react';
 import {
   createAcquisitionTask,
   fetchAcquisitionPools,
+  fetchProvidersHealth,
   fetchSecurities,
   fetchSecurityRegionCounts,
   preflightAcquisition,
@@ -35,13 +31,21 @@ import {
 import {
   DEFAULT_POOL_MEMBERS,
   applyPresetSelection,
+  buildPreflightRequestKey,
+  clearAllSelection,
+  computeSelectionSummary,
   dedupeUpperSymbols,
+  evaluateAcquisitionDispatch,
   reconcilePoolPreflightSymbols,
+  selectRegionSymbols,
   toggleAllSelection,
   toggleManualSymbolSelection,
+  type PreflightStatus,
   type SelectionState,
 } from '../lib/selectionState';
+import { emitToast } from '../hooks/useToast';
 import { SmartProgressBar } from './SmartProgressBar';
+import { DataUpdateStrategyPanel } from './DataUpdateStrategyPanel';
 import { useI18n } from '../i18n/I18nContext';
 import type {
   AcquisitionDateMode,
@@ -61,7 +65,6 @@ interface DataUpdateDialogProps {
   securities?: Security[];
   watchlist?: WatchlistItem[];
   onTaskCreated: (taskId: string) => void;
-  onCatalogUpdated?: (items: Security[]) => void;
   onOpenProviders?: () => void;
   onOpenMonitor?: () => void;
   activeTaskCount?: number;
@@ -142,7 +145,6 @@ export const DataUpdateDialog: React.FC<DataUpdateDialogProps> = ({
   securities = [],
   watchlist = [],
   onTaskCreated,
-  onCatalogUpdated,
   onOpenProviders,
   onOpenMonitor,
   activeTaskCount = 0,
@@ -184,22 +186,39 @@ export const DataUpdateDialog: React.FC<DataUpdateDialogProps> = ({
     import('../types').OnlineSecurityCandidate[] | null
   >(null);
   const [onlineBusySymbol, setOnlineBusySymbol] = useState<string | null>(null);
-  const [provider, setProvider] = useState<'auto' | 'akshare' | 'baostock' | 'yahoo'>('auto');
+  const [provider, setProvider] = useState<string>('auto');
+  const [providerOptions, setProviderOptions] = useState<
+    Array<{ id: string; label: string; open: boolean }>
+  >([
+    { id: 'akshare', label: 'AKShare', open: false },
+    { id: 'baostock', label: 'Baostock', open: false },
+    { id: 'yahoo', label: 'Yahoo Finance', open: false },
+    { id: 'stooq', label: 'Stooq', open: false },
+    { id: 'tushare', label: 'Tushare', open: false },
+    { id: 'custom', label: 'Custom HTTP', open: false },
+  ]);
   const [force, setForce] = useState(false);
 
   const [preflight, setPreflight] = useState<AcquisitionPreflightResponse | null>(null);
+  const [preflightKey, setPreflightKey] = useState<string>('');
+  const [preflightStatus, setPreflightStatus] = useState<PreflightStatus>('idle');
   const [preflightLoading, setPreflightLoading] = useState(false);
+  const [preflightRetryNonce, setPreflightRetryNonce] = useState(0);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<FriendlyError | null>(null);
+  const preflightSeqRef = useRef(0);
+  const preflightKeyRef = useRef('');
+  const submitInFlightRef = useRef(false);
   const showPreflightSlowProgress = useDelayedLoading(isOpen && preflightLoading, 250, 280);
   const showCatalogSlowProgress = useDelayedLoading(isOpen && catalogSyncing, 250, 280);
+  const dialogRef = useRef<HTMLFormElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const listViewportRef = useRef<HTMLDivElement | null>(null);
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportHeight, setViewportHeight] = useState(210);
   const [rowHeightPx, setRowHeightPx] = useState(34);
 
-  useModalBehavior(isOpen, onClose);
+  useModalBehavior(isOpen, onClose, { containerRef: dialogRef, initialFocusRef: searchInputRef });
 
   // Merge catalog + watchlist + fallback securities into a deduplicated searchable directory
   const catalogList = useMemo(() => {
@@ -335,17 +354,50 @@ export const DataUpdateDialog: React.FC<DataUpdateDialogProps> = ({
       .catch(() => {
         /* retain default fallback pool definitions */
       });
+    fetchProvidersHealth()
+      .then((res) => {
+        if (!alive || !Array.isArray(res?.providers)) return;
+        const labelMap: Record<string, string> = {
+          akshare: 'AKShare',
+          baostock: 'Baostock',
+          yahoo: 'Yahoo Finance',
+          stooq: 'Stooq',
+          tushare: 'Tushare',
+          custom: 'Custom HTTP',
+        };
+        const nextOpts = res.providers
+          .map((item) => {
+            const rec = item as {
+              provider_id?: string;
+              circuit_state?: string;
+              circuit_open?: boolean;
+              display_name?: string;
+            };
+            const id = String(rec.provider_id ?? '').trim().toLowerCase();
+            if (!id) return null;
+            return {
+              id,
+              label: rec.display_name || labelMap[id] || id,
+              open: rec.circuit_state === 'open' || Boolean(rec.circuit_open),
+            };
+          })
+          .filter((opt): opt is { id: string; label: string; open: boolean } => opt !== null);
+        if (nextOpts.length > 0) setProviderOptions(nextOpts);
+      })
+      .catch(() => {
+        /* retain default provider list when health probe is unavailable */
+      });
     return () => {
       alive = false;
     };
   }, [isOpen]);
 
-  // Fetch full non-truncated region catalog lazily per active region tab (supports >12,900 US stocks)
+  // Fetch bounded region page lazily per active region tab; typed search uses backend FTS5 pagination.
   useEffect(() => {
     if (!isOpen) return;
     if (loadedRegionsRef.current.has(selectedRegion)) return;
     let alive = true;
-    fetchSecurities(undefined, undefined, 25000, selectedRegion)
+    fetchSecurities(undefined, undefined, 200, selectedRegion)
       .then((res) => {
         if (!alive) return;
         loadedRegionsRef.current.add(selectedRegion);
@@ -360,11 +412,8 @@ export const DataUpdateDialog: React.FC<DataUpdateDialogProps> = ({
           });
         }
         if (res?.items && res.items.length > 0) {
-          setRemoteSecurities((prev) => {
-            const next = mergeRemoteItems(prev, res.items);
-            onCatalogUpdated?.(next);
-            return next;
-          });
+          // Keep region catalog cached locally in dialog; avoid overwriting global securities state.
+          setRemoteSecurities((prev) => mergeRemoteItems(prev, res.items));
         }
       })
       .catch(() => {
@@ -373,7 +422,29 @@ export const DataUpdateDialog: React.FC<DataUpdateDialogProps> = ({
     return () => {
       alive = false;
     };
-  }, [isOpen, selectedRegion, onCatalogUpdated]);
+  }, [isOpen, selectedRegion]);
+
+  // Debounced backend FTS5 paginated search across full SQLite catalog without loading 25,000 rows.
+  useEffect(() => {
+    if (!isOpen) return;
+    const q = searchQuery.trim();
+    if (!q) return;
+    let alive = true;
+    const timer = window.setTimeout(() => {
+      void fetchSecurities(undefined, q, 200, selectedRegion)
+        .then((res) => {
+          if (!alive || !res?.items) return;
+          setRemoteSecurities((prev) => mergeRemoteItems(prev, res.items));
+        })
+        .catch(() => {
+          /* keep cached rows on transient search failure */
+        });
+    }, 180);
+    return () => {
+      alive = false;
+      window.clearTimeout(timer);
+    };
+  }, [isOpen, searchQuery, selectedRegion]);
 
   useEffect(() => {
     setOnlineResults(null);
@@ -387,7 +458,7 @@ export const DataUpdateDialog: React.FC<DataUpdateDialogProps> = ({
     try {
       const syncRes = await syncRegionCatalog(selectedRegion);
       const [listRes, countsRes] = await Promise.all([
-        fetchSecurities(undefined, undefined, 25000, selectedRegion),
+        fetchSecurities(undefined, searchQuery.trim() || undefined, 200, selectedRegion),
         fetchSecurityRegionCounts(),
       ]);
       if (countsRes?.region_counts) {
@@ -402,18 +473,13 @@ export const DataUpdateDialog: React.FC<DataUpdateDialogProps> = ({
       }
       if (listRes?.items) {
         loadedRegionsRef.current.add(selectedRegion);
-        setRemoteSecurities((prev) => {
-          const next = mergeRemoteItems(prev, listRes.items);
-          onCatalogUpdated?.(next);
-          return next;
-        });
+        setRemoteSecurities((prev) => mergeRemoteItems(prev, listRes.items));
       }
-      setCatalogNotice(
-        t('update.catalogSyncNotice', {
-          source: syncRes.source,
-          count: syncRes.synced_count,
-        }),
-      );
+      const summaryNote = t('update.catalogSyncNotice', {
+        source: syncRes.source,
+        count: syncRes.synced_count,
+      });
+      setCatalogNotice(syncRes.note ? `${summaryNote} · ${syncRes.note}` : summaryNote);
     } catch (err) {
       setError(parseApiError(err, locale));
     } finally {
@@ -468,11 +534,7 @@ export const DataUpdateDialog: React.FC<DataUpdateDialogProps> = ({
         listing_status: 'listed',
         currency: cand.currency,
       };
-      setRemoteSecurities((prev) => {
-        const next = mergeRemoteItems(prev, [nextSec]);
-        onCatalogUpdated?.(next);
-        return next;
-      });
+      setRemoteSecurities((prev) => mergeRemoteItems(prev, [nextSec]));
       if (!cand.in_local_catalog) {
         setServerRegionCounts((prev) =>
           prev ? { ...prev, [cand.region]: (prev[cand.region] ?? 0) + 1 } : prev,
@@ -556,31 +618,80 @@ export const DataUpdateDialog: React.FC<DataUpdateDialogProps> = ({
     return { start: isoDate(start), end: isoDate(end) };
   }, [dateMode, presetRange, customStart, customEnd]);
 
-  // Live preflight estimation
+  const currentPreflightKey = useMemo(
+    () =>
+      buildPreflightRequestKey({
+        scope,
+        poolName,
+        symbols: selectedSymbols,
+        timeframe: '1d',
+        dateMode,
+        presetRange,
+        startDate: computedDates.start,
+        endDate: computedDates.end,
+        provider,
+        forceRefresh: force,
+      }),
+    [scope, poolName, selectedSymbols, dateMode, presetRange, computedDates, provider, force],
+  );
+  preflightKeyRef.current = currentPreflightKey;
+
+  const preflightParamsRef = useRef({
+    scope,
+    poolName,
+    selectedSymbols,
+    dateMode,
+    presetRange,
+    computedDates,
+  });
+  preflightParamsRef.current = {
+    scope,
+    poolName,
+    selectedSymbols,
+    dateMode,
+    presetRange,
+    computedDates,
+  };
+
+  // Live preflight estimation with monotonic revision guard (UI16).
+  // Keyed strictly on `currentPreflightKey` so pool symbol reconciliation cannot self-invalidate.
   useEffect(() => {
     if (!isOpen) return;
-    if ((scope === 'symbols' || scope === 'watchlist') && selectedSymbols.length === 0) {
-      setPreflight(null);
+    const p = preflightParamsRef.current;
+    // Immediately invalidate stale preflight estimate whenever selection/range/source changes.
+    const seq = ++preflightSeqRef.current;
+    const reqKey = currentPreflightKey;
+    setPreflight(null);
+    setPreflightKey('');
+
+    if (p.scope === 'symbols' && p.selectedSymbols.length === 0) {
+      setPreflightLoading(false);
+      setPreflightStatus('idle');
       return;
     }
     let alive = true;
-    const reqScope = scope;
-    const reqPool = poolName;
+    const reqScope = p.scope;
+    const reqPool = p.poolName;
+    setPreflightStatus('loading');
     const timer = window.setTimeout(() => {
       setPreflightLoading(true);
       preflightAcquisition({
         scope: reqScope,
         pool_name: reqScope === 'pool' ? reqPool : undefined,
-        symbols: reqScope === 'symbols' ? selectedSymbols : [],
+        symbols: reqScope === 'symbols' ? p.selectedSymbols : [],
         timeframe: '1d',
-        date_mode: dateMode,
-        preset_range: dateMode === 'preset' ? presetRange : undefined,
-        start_date: dateMode === 'custom' ? computedDates.start : undefined,
-        end_date: dateMode === 'custom' ? computedDates.end : undefined,
+        date_mode: p.dateMode,
+        preset_range: p.dateMode === 'preset' ? p.presetRange : undefined,
+        start_date: p.dateMode === 'custom' ? p.computedDates.start : undefined,
+        end_date: p.dateMode === 'custom' ? p.computedDates.end : undefined,
       })
         .then((res) => {
-          if (!alive) return;
+          if (!alive || seq !== preflightSeqRef.current || reqKey !== preflightKeyRef.current) {
+            return;
+          }
           setPreflight(res);
+          setPreflightKey(reqKey);
+          setPreflightStatus('ready');
           if (
             (reqScope === 'pool' || reqScope === 'watchlist') &&
             res.resolved_symbols &&
@@ -593,10 +704,17 @@ export const DataUpdateDialog: React.FC<DataUpdateDialogProps> = ({
           }
         })
         .catch(() => {
-          if (alive) setPreflight(null);
+          if (!alive || seq !== preflightSeqRef.current || reqKey !== preflightKeyRef.current) {
+            return;
+          }
+          setPreflight(null);
+          setPreflightKey('');
+          setPreflightStatus('unavailable');
         })
         .finally(() => {
-          if (alive) setPreflightLoading(false);
+          if (alive && seq === preflightSeqRef.current) {
+            setPreflightLoading(false);
+          }
         });
     }, 180);
 
@@ -604,7 +722,7 @@ export const DataUpdateDialog: React.FC<DataUpdateDialogProps> = ({
       alive = false;
       window.clearTimeout(timer);
     };
-  }, [isOpen, scope, poolName, selectedSymbols, dateMode, presetRange, computedDates]);
+  }, [isOpen, currentPreflightKey, preflightRetryNonce]);
 
   if (!isOpen) return null;
 
@@ -668,7 +786,16 @@ export const DataUpdateDialog: React.FC<DataUpdateDialogProps> = ({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (scope === 'symbols' && selectedSymbols.length === 0) {
+    if (submitInFlightRef.current) return;
+    const preflightValid = preflightStatus === 'ready' && preflightKey === currentPreflightKey;
+    const dispatchState = evaluateAcquisitionDispatch({
+      scope,
+      selectedCount: selectedSymbols.length,
+      preflightStatus,
+      preflightKeyMatches: preflightValid,
+      preflightResolvedCount: preflight?.resolved_symbol_count ?? null,
+    });
+    if (dispatchState === 'blocked_empty') {
       setError({
         code: 'INVALID_REQUEST',
         title: t('update.noSymbolTitle'),
@@ -677,7 +804,17 @@ export const DataUpdateDialog: React.FC<DataUpdateDialogProps> = ({
       });
       return;
     }
+    if (dispatchState === 'blocked_unconfirmed') {
+      setError({
+        code: 'PREFLIGHT_UNCONFIRMED',
+        title: t('update.preflightUnconfirmedTitle'),
+        message: t('update.preflightUnconfirmedMsg'),
+        actionKind: 'none',
+      });
+      return;
+    }
 
+    submitInFlightRef.current = true;
     setSubmitting(true);
     setError(null);
     try {
@@ -695,26 +832,43 @@ export const DataUpdateDialog: React.FC<DataUpdateDialogProps> = ({
         task_type: 'acquisition',
         compute_device: 'auto',
       });
+      emitToast({
+        variant: 'success',
+        message: t('update.submittedToast', {
+          taskId: res.task_id.slice(0, 8),
+          count: effectiveCount,
+        }),
+      });
       onTaskCreated(res.task_id);
       onClose();
     } catch (err) {
       const friendly = parseApiError(err, locale);
       setError(friendly);
     } finally {
+      submitInFlightRef.current = false;
       setSubmitting(false);
     }
   };
 
-  const effectiveCount =
-    scope === 'all'
-      ? preflight?.resolved_symbol_count ?? catalogList.length
-      : selectedSymbols.length;
-
+  const preflightMatches = preflightStatus === 'ready' && preflightKey === currentPreflightKey;
+  const selectionSummary = computeSelectionSummary({
+    selection,
+    visibleSymbols,
+    resolvedAllCount: preflightMatches ? preflight?.resolved_symbol_count ?? null : null,
+  });
+  const effectiveCount = selectionSummary.finalTargetCount;
+  const dispatchState = evaluateAcquisitionDispatch({
+    scope,
+    selectedCount: selectedSymbols.length,
+    preflightStatus,
+    preflightKeyMatches: preflightMatches,
+    preflightResolvedCount: preflightMatches ? preflight?.resolved_symbol_count ?? null : null,
+  });
   const activeRegionLabel = t(`update.region.${selectedRegion}`);
 
   return (
     <div className="scrim" onClick={onClose} role="dialog" aria-modal="true" aria-label={t('update.dialogAria')}>
-      <form className="dialog dialog--dual" onClick={(e) => e.stopPropagation()} onSubmit={handleSubmit}>
+      <form ref={dialogRef} className="dialog dialog--dual" onClick={(e) => e.stopPropagation()} onSubmit={handleSubmit}>
         <div className="dialog__head">
           <div className="flex items-center gap-2">
             <Download size={14} style={{ color: 'var(--accent)' }} />
@@ -768,167 +922,55 @@ export const DataUpdateDialog: React.FC<DataUpdateDialogProps> = ({
 
         <div className="dual-pane">
           <div className="dual-pane__left">
-            <button
-              type="button"
-              className="all-action-btn"
-              data-active={dateMode === 'all_history'}
-              onClick={handleSelectAllHistoryMode}
+            <DataUpdateStrategyPanel
+              currentSymbol={currentSymbol}
+              scope={scope}
+              poolName={poolName ?? null}
+              selectedSymbols={selectedSymbols}
+              dateMode={dateMode}
+              presetRange={presetRange}
+              showCustomDates={showCustomDates}
+              computedDates={computedDates}
+              customStart={customStart}
+              customEnd={customEnd}
+              provider={provider}
+              providerOptions={providerOptions}
+              force={force}
+              presetOptions={PRESET_OPTIONS}
+              poolOptions={POOL_OPTIONS}
+              presetLabelKey={presetLabelKey}
+              poolLabelKey={poolLabelKey}
+              onSelectAllHistory={handleSelectAllHistoryMode}
+              onDateModeChange={setDateMode}
+              onPresetRangeChange={setPresetRange}
+              onToggleCustomDates={setShowCustomDates}
+              onCustomStartChange={setCustomStart}
+              onCustomEndChange={setCustomEnd}
+              onProviderChange={setProvider}
+              onForceChange={setForce}
+              onSelectPool={handleSelectPool}
+            />
+
+            <div
+              className="rounded-[0.52rem] border border-warm-200 bg-warm-100 px-2.5 py-2 text-[length:var(--text-xs)]"
+              data-testid="preflight-panel"
+              data-preflight-status={preflightStatus}
             >
-              <span className="flex items-center gap-2">
-                <Sparkles size={13} style={{ color: 'var(--accent)' }} />
-                <span>{t('update.allHistoryBtn')}</span>
-              </span>
-              <span className="chk-box" data-checked={dateMode === 'all_history'}>
-                {dateMode === 'all_history' && <Check size={11} strokeWidth={3} />}
-              </span>
-            </button>
-
-            <div className="field">
-              <span className="eyebrow">{t('update.strategyLabel')}</span>
-              <div className="grid grid-cols-3 gap-1.5">
-                <button
-                  type="button"
-                  className="range-chip col-span-2"
-                  data-active={dateMode === 'smart_incremental'}
-                  onClick={() => {
-                    setDateMode('smart_incremental');
-                    setShowCustomDates(false);
-                  }}
-                >
-                  <span className="flex items-center gap-1 font-medium">
-                    <CalendarClock size={11} /> {t('update.smartIncTitle')}
-                  </span>
-                  <span className="range-chip__hint">{t('update.smartIncHint')}</span>
-                </button>
-                {PRESET_OPTIONS.map((p) => (
-                  <button
-                    type="button"
-                    key={p.id}
-                    className="range-chip"
-                    data-active={dateMode === 'preset' && presetRange === p.id}
-                    onClick={() => {
-                      setDateMode('preset');
-                      setPresetRange(p.id);
-                      setShowCustomDates(false);
-                    }}
-                  >
-                    <span className="font-medium">{t(presetLabelKey(p.id))}</span>
-                    <span className="range-chip__hint">{p.id.toUpperCase()}</span>
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div>
-              <button
-                type="button"
-                className="flex w-full items-center justify-between text-[0.68rem] text-warm-500 hover:text-warm-900"
-                onClick={() => {
-                  const next = !showCustomDates;
-                  setShowCustomDates(next);
-                  if (next) setDateMode('custom');
-                }}
-              >
-                <span className="flex items-center gap-1">
-                  {showCustomDates ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-                  {t('update.customDatesToggle')}
-                </span>
-                <span className="num text-[0.62rem]">
-                  {computedDates.start} → {computedDates.end}
-                </span>
-              </button>
-
-              {showCustomDates && (
-                <div className="mt-1.5 grid grid-cols-2 gap-1.5 rounded-[0.45rem] border border-warm-200 bg-warm-100 p-2">
-                  <label className="field">
-                    <span className="text-[0.62rem] text-warm-500">{t('update.startDate')}</span>
-                    <input
-                      type="date"
-                      className="input num py-1 text-[0.68rem]"
-                      value={customStart}
-                      onChange={(e) => {
-                        setDateMode('custom');
-                        setCustomStart(e.target.value);
-                      }}
-                    />
-                  </label>
-                  <label className="field">
-                    <span className="text-[0.62rem] text-warm-500">{t('update.endDate')}</span>
-                    <input
-                      type="date"
-                      className="input num py-1 text-[0.68rem]"
-                      value={customEnd}
-                      onChange={(e) => {
-                        setDateMode('custom');
-                        setCustomEnd(e.target.value);
-                      }}
-                    />
-                  </label>
-                  <label className="field">
-                    <span className="text-[0.62rem] text-warm-500">{t('update.prefProvider')}</span>
-                    <select
-                      className="select py-1 text-[0.68rem]"
-                      value={provider}
-                      onChange={(e) => setProvider(e.target.value as 'auto' | 'akshare' | 'baostock' | 'yahoo')}
-                    >
-                      <option value="auto">{t('update.providerAuto')}</option>
-                      <option value="akshare">{t('update.providerAkshare')}</option>
-                      <option value="baostock">{t('update.providerBaostock')}</option>
-                      <option value="yahoo">{t('update.providerYahoo')}</option>
-                    </select>
-                  </label>
-                  <label className="flex items-end gap-1.5 pb-1 text-[0.66rem] text-warm-600 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      className="checkbox"
-                      checked={force}
-                      onChange={(e) => setForce(e.target.checked)}
-                    />
-                    {t('update.forceOverwrite')}
-                  </label>
-                </div>
-              )}
-            </div>
-
-            <div className="field">
-              <span className="eyebrow">{t('update.poolSection')}</span>
-              <div className="flex flex-wrap gap-1.5">
-                <button
-                  type="button"
-                  className="pool-chip"
-                  data-testid="pool-chip-current"
-                  data-active={
-                    scope === 'symbols' &&
-                    selectedSymbols.length === 1 &&
-                    selectedSymbols[0] === currentSymbol.toUpperCase()
-                  }
-                  onClick={() => handleSelectPool('current')}
-                >
-                  {t('update.poolCurrent', { symbol: currentSymbol })}
-                </button>
-                {POOL_OPTIONS.map((pool) => (
-                  <button
-                    type="button"
-                    key={pool}
-                    className="pool-chip"
-                    data-testid={`pool-chip-${pool}`}
-                    data-active={
-                      (scope === 'pool' && poolName === pool) ||
-                      (scope === 'watchlist' && pool === 'watchlist')
-                    }
-                    onClick={() => handleSelectPool(pool)}
-                  >
-                    <Layers size={10} />
-                    {t(poolLabelKey(pool))}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div className="rounded-[0.52rem] border border-warm-200 bg-warm-100 px-2.5 py-2 text-[0.68rem]">
               <div className="flex items-center justify-between">
                 <span className="eyebrow">{t('update.preflightEyebrow')}</span>
-                {preflightLoading && <RefreshCw size={10} className="spin text-warm-400" />}
+                <div className="flex items-center gap-1.5">
+                  {preflightStatus === 'unavailable' && (
+                    <button
+                      type="button"
+                      className="text-[0.75rem] underline"
+                      data-testid="preflight-retry-btn"
+                      onClick={() => setPreflightRetryNonce((n) => n + 1)}
+                    >
+                      {t('update.preflightRetryBtn')}
+                    </button>
+                  )}
+                  {preflightLoading && <RefreshCw size={10} className="spin text-warm-400" />}
+                </div>
               </div>
               <SmartProgressBar
                 active={showPreflightSlowProgress}
@@ -939,37 +981,58 @@ export const DataUpdateDialog: React.FC<DataUpdateDialogProps> = ({
               />
               <div className="mt-1 grid grid-cols-3 gap-2 num">
                 <div>
-                  <div className="text-[0.6rem] text-warm-400">{t('update.preflightNeedUpToDate')}</div>
-                  <div className="font-semibold text-warm-900">
-                    {preflight ? `${preflight.symbols_needing_update} / ${preflight.already_up_to_date_count}` : `${effectiveCount} / 0`}
+                  <div className="text-[0.75rem] text-warm-400">{t('update.preflightNeedUpToDate')}</div>
+                  <div className="font-semibold text-warm-900" data-testid="preflight-need-count">
+                    {preflightMatches && preflight
+                      ? `${preflight.symbols_needing_update} / ${preflight.already_up_to_date_count}`
+                      : t('update.preflightUnknownValue')}
                   </div>
                 </div>
                 <div>
-                  <div className="text-[0.6rem] text-warm-400">{t('update.preflightLaneLabel')}</div>
+                  <div className="text-[0.75rem] text-warm-400">{t('update.preflightLaneLabel')}</div>
                   <div className="font-semibold" style={{ color: 'var(--accent)' }}>
-                    {preflight?.recommended_lane === 'fast_snapshot'
-                      ? t('update.laneFast')
-                      : preflight?.recommended_lane === 'slow_history_lane'
-                        ? t('update.laneSlow')
-                        : t('update.laneStandard')}
+                    {preflightMatches && preflight
+                      ? preflight.recommended_lane === 'fast_snapshot'
+                        ? t('update.laneFast')
+                        : preflight.recommended_lane === 'slow_history_lane'
+                          ? t('update.laneSlow')
+                          : t('update.laneStandard')
+                      : t('update.preflightUnknownValue')}
                   </div>
                 </div>
                 <div>
-                  <div className="text-[0.6rem] text-warm-400">{t('update.preflightEtaLabel')}</div>
-                  <div className="font-semibold text-warm-900">
-                    {preflight ? `~${preflight.estimated_minutes} min` : t('update.preflightEstimating')}
+                  <div className="text-[0.75rem] text-warm-400">{t('update.preflightEtaLabel')}</div>
+                  <div className="font-semibold text-warm-900" data-testid="preflight-eta-value">
+                    {preflightMatches && preflight
+                      ? `~${preflight.estimated_minutes} min`
+                      : preflightStatus === 'unavailable'
+                        ? t('update.preflightEtaUnavailable')
+                        : t('update.preflightEstimating')}
                   </div>
                 </div>
               </div>
+              <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 border-t border-warm-200 pt-1 text-[0.75rem] text-warm-500 num" data-testid="preflight-scope-breakdown">
+                <span>{t('update.scopeMatchedCount', { count: selectionSummary.matchedCount })}</span>
+                <span>{t('update.scopeCrossRetained', { count: selectionSummary.crossRegionRetainedCount })}</span>
+                <span>{t('update.scopeFinalTarget', { count: selectionSummary.finalTargetCount })}</span>
+              </div>
+              {preflightStatus === 'unavailable' && (
+                <div className="mt-1 text-[0.75rem] text-[var(--warn-ink)]" role="status" data-testid="preflight-unavailable-note">
+                  {dispatchState === 'ready_no_eta'
+                    ? t('update.preflightUnavailableCanProceed')
+                    : t('update.preflightUnconfirmedMsg')}
+                </div>
+              )}
             </div>
           </div>
 
           <div className="dual-pane__right">
-            <div className="flex items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
                 className="all-action-btn flex-1"
                 data-active={allVisibleChecked}
+                data-testid="toggle-matched-btn"
                 onClick={handleToggleAllRight}
               >
                 <span className="flex items-center gap-2">
@@ -987,15 +1050,38 @@ export const DataUpdateDialog: React.FC<DataUpdateDialogProps> = ({
                         : t('update.allCatalog', { count: catalogList.length })}
                   </span>
                 </span>
-                <span className="num text-[0.66rem] text-warm-500" data-testid="right-selected-count">
+                <span className="num text-[length:var(--text-xs)] text-warm-500" data-testid="right-selected-count">
                   {scope === 'all'
                     ? t('update.selectedAllCount', { count: effectiveCount })
                     : t('update.selectedCount', { count: selectedSymbols.length })}
                 </span>
               </button>
+              {searchQuery.trim() && (
+                <button
+                  type="button"
+                  className="btn btn--ghost h-[2.15rem] shrink-0 px-2 text-[length:var(--text-xs)]"
+                  data-testid="select-current-region-btn"
+                  onClick={() =>
+                    setSelection((prev) =>
+                      selectRegionSymbols(prev, regionCatalog.map((s) => s.symbol)),
+                    )
+                  }
+                >
+                  {t('update.selectRegionBtn', { region: activeRegionLabel })}
+                </button>
+              )}
               <button
                 type="button"
-                className="btn btn--ghost h-[2.15rem] shrink-0 px-2.5 text-[0.68rem]"
+                className="btn btn--ghost h-[2.15rem] shrink-0 px-2 text-[length:var(--text-xs)]"
+                data-testid="clear-all-selection-btn"
+                disabled={scope !== 'all' && selectedSymbols.length === 0}
+                onClick={() => setSelection(clearAllSelection())}
+              >
+                {t('update.clearSelectionBtn')}
+              </button>
+              <button
+                type="button"
+                className="btn btn--ghost h-[2.15rem] shrink-0 px-2.5 text-[length:var(--text-xs)]"
                 disabled={catalogSyncing}
                 onClick={() => void handleRefreshCatalog()}
                 title={t('update.refreshCatalogTitle')}
@@ -1035,7 +1121,7 @@ export const DataUpdateDialog: React.FC<DataUpdateDialogProps> = ({
             </div>
 
             {catalogNotice && (
-              <div className="text-[0.63rem]" style={{ color: 'var(--ok-ink)' }}>
+              <div className="text-[0.75rem]" style={{ color: 'var(--ok-ink)' }}>
                 {catalogNotice}
               </div>
             )}
@@ -1054,7 +1140,7 @@ export const DataUpdateDialog: React.FC<DataUpdateDialogProps> = ({
               <input
                 ref={searchInputRef}
                 type="text"
-                className="input pl-7 text-[0.72rem]"
+                className="input pl-7 text-[length:var(--text-xs)]"
                 placeholder={t('update.searchPlaceholder')}
                 value={searchQuery}
                 onChange={(e) => {
@@ -1075,7 +1161,7 @@ export const DataUpdateDialog: React.FC<DataUpdateDialogProps> = ({
               onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
             >
               {filteredCatalog.length === 0 && !onlineResults ? (
-                <div className="grid h-full place-items-center px-4 text-center text-[0.72rem] text-warm-500">
+                <div className="grid h-full place-items-center px-4 text-center text-[length:var(--text-xs)] text-warm-500">
                   {t('update.emptyCatalogMatch')}
                 </div>
               ) : (() => {
@@ -1117,20 +1203,20 @@ export const DataUpdateDialog: React.FC<DataUpdateDialogProps> = ({
                             <span className="chk-box" data-checked={checked}>
                               {checked && <Check size={11} strokeWidth={3} />}
                             </span>
-                            <span className="num w-[5.5rem] shrink-0 text-[0.72rem] font-semibold text-warm-900">
+                            <span className="num w-[5.5rem] shrink-0 text-[length:var(--text-xs)] font-semibold text-warm-900">
                               {sec.symbol}
                             </span>
-                            <span className="min-w-0 flex-1 truncate text-[0.74rem] text-warm-800">
+                            <span className="min-w-0 flex-1 truncate text-[length:var(--text-xs)] text-warm-800">
                               {displayName}
                               {sec.en_name &&
                               sec.en_name !== bare &&
                               sec.en_name !== displayName ? (
-                                <span className="ml-2 text-[0.65rem] text-warm-400">
+                                <span className="ml-2 text-[length:var(--text-xs)] text-warm-400">
                                   {sec.en_name}
                                 </span>
                               ) : null}
                             </span>
-                            <span className="shrink-0 text-[0.64rem] text-warm-400">
+                            <span className="shrink-0 text-[length:var(--text-xs)] text-warm-400">
                               {activeRegionLabel} · {sec.market}
                               {sec.industry ? ` · ${sec.industry}` : ''}
                             </span>
@@ -1148,7 +1234,7 @@ export const DataUpdateDialog: React.FC<DataUpdateDialogProps> = ({
                 <div className="flex items-center justify-between gap-2">
                   <button
                     type="button"
-                    className="text-left text-[0.68rem] font-medium"
+                    className="text-left text-[length:var(--text-xs)] font-medium"
                     style={{ color: 'var(--accent)' }}
                     disabled={onlineLoading}
                     data-testid="dialog-online-resolve-btn"
@@ -1160,7 +1246,7 @@ export const DataUpdateDialog: React.FC<DataUpdateDialogProps> = ({
                   </button>
                 </div>
                 {onlineResults && onlineResults.length === 0 && (
-                  <div className="mt-1 text-[0.63rem] text-warm-400">
+                  <div className="mt-1 text-[0.75rem] text-warm-400">
                     {t('update.onlineResolveEmpty')}
                   </div>
                 )}
@@ -1170,7 +1256,7 @@ export const DataUpdateDialog: React.FC<DataUpdateDialogProps> = ({
                       <button
                         type="button"
                         key={`dlg-online-${cand.symbol}`}
-                        className="flex items-center justify-between rounded-[0.35rem] border border-warm-200 px-2 py-1 text-left text-[0.66rem] hover:bg-warm-200"
+                        className="flex items-center justify-between rounded-[0.35rem] border border-warm-200 px-2 py-1 text-left text-[length:var(--text-xs)] hover:bg-warm-200"
                         disabled={onlineBusySymbol === cand.symbol}
                         onClick={() => void handleRegisterAndSelectOnline(cand)}
                       >
@@ -1178,7 +1264,7 @@ export const DataUpdateDialog: React.FC<DataUpdateDialogProps> = ({
                           <span className="num mr-1.5">{cand.symbol}</span>
                           {cand.name}
                         </span>
-                        <span className="ml-2 shrink-0 num text-[0.61rem]" style={{ color: 'var(--accent)' }}>
+                        <span className="ml-2 shrink-0 num text-[0.75rem]" style={{ color: 'var(--accent)' }}>
                           {cand.region}/{cand.currency} ·{' '}
                           {cand.in_local_catalog ? t('top.searchOnlineInCatalog') : t('update.onlineAddBtn')}
                         </span>
@@ -1198,7 +1284,7 @@ export const DataUpdateDialog: React.FC<DataUpdateDialogProps> = ({
                   {error.actionKind === 'open_provider_settings' && onOpenProviders && (
                     <button
                       type="button"
-                      className="btn btn--ghost mt-1 self-start text-[0.66rem]"
+                      className="btn btn--ghost mt-1 self-start text-[length:var(--text-xs)]"
                       onClick={() => {
                         onClose();
                         onOpenProviders();
@@ -1214,7 +1300,7 @@ export const DataUpdateDialog: React.FC<DataUpdateDialogProps> = ({
         </div>
 
         <div className="dialog__foot">
-          <span className="mr-auto text-[0.68rem] text-warm-500" data-testid="dialog-footer-summary">
+          <span className="mr-auto text-[length:var(--text-xs)] text-warm-500" data-testid="dialog-footer-summary">
             {t('update.footerTarget')}{' '}
             <strong className="num text-warm-900" data-testid="footer-target-count">
               {t('update.footerUnitCount', { count: effectiveCount })}
@@ -1229,11 +1315,26 @@ export const DataUpdateDialog: React.FC<DataUpdateDialogProps> = ({
                     ? presetRange.toUpperCase()
                     : t('update.modeCustom')}
             </strong>
+            {preflightMatches && preflight && preflight.already_up_to_date_count > 0 && (
+              <span className="ml-2 text-[var(--ink-faint)] num">
+                {t('update.footerUpToDateHint', { count: preflight.already_up_to_date_count })}
+              </span>
+            )}
+            {dispatchState === 'ready_no_eta' && preflightStatus === 'unavailable' && (
+              <span className="ml-2 text-[var(--warn-ink)]">
+                {t('update.footerNoEtaTag')}
+              </span>
+            )}
           </span>
           <button type="button" className="btn btn--ghost" onClick={onClose}>
             {t('update.cancelBtn')}
           </button>
-          <button type="submit" className="btn btn--primary" disabled={submitting}>
+          <button
+            type="submit"
+            className="btn btn--primary"
+            data-testid="dialog-submit-btn"
+            disabled={submitting || dispatchState === 'blocked_empty' || dispatchState === 'blocked_unconfirmed'}
+          >
             {submitting ? (
               <>
                 <RefreshCw size={12} className="spin" /> {t('update.submitCreating')}

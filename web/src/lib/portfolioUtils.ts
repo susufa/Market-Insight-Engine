@@ -1,4 +1,5 @@
 import type { Locale } from '../i18n/types';
+import { resolveMarketToneClass } from './marketTone';
 import type {
   ColorScheme,
   PortfolioCurrencyCode,
@@ -24,8 +25,21 @@ const CURRENCY_PREFIX: Record<PortfolioCurrencyCode, string> = {
   KRW: '₩',
 };
 
-export function getCurrencySymbol(cur: PortfolioCurrencyCode | string): string {
-  return CURRENCY_PREFIX[(cur || 'CNY').toUpperCase() as PortfolioCurrencyCode] ?? `${cur} `;
+export function getCurrencySymbol(
+  cur: PortfolioCurrencyCode | string,
+  disambiguateYen = false,
+): string {
+  const code = (cur || 'CNY').toUpperCase();
+  if (disambiguateYen) {
+    if (code === 'CNY') return 'CN¥';
+    if (code === 'JPY') return 'JP¥';
+  }
+  return CURRENCY_PREFIX[code as PortfolioCurrencyCode] ?? `${code} `;
+}
+
+export function isZeroDecimalCurrency(cur: PortfolioCurrencyCode | string): boolean {
+  const code = (cur || '').toUpperCase();
+  return code === 'JPY' || code === 'KRW';
 }
 
 export function formatMoneyWithCurrency(
@@ -35,9 +49,10 @@ export function formatMoneyWithCurrency(
   const num = Number(raw ?? 0);
   const safe = Number.isFinite(num) ? num : 0;
   const sign = safe < 0 ? '-' : '';
+  const digits = isZeroDecimalCurrency(cur) ? 0 : 2;
   const absFormatted = Math.abs(safe).toLocaleString('en-US', {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
+    minimumFractionDigits: digits,
+    maximumFractionDigits: digits,
   });
   return `${sign}${getCurrencySymbol(cur)}${absFormatted}`;
 }
@@ -47,13 +62,14 @@ export function formatSignedMoney(
   cur: PortfolioCurrencyCode | string,
 ): string {
   const num = Number(raw ?? 0);
+  const digits = isZeroDecimalCurrency(cur) ? 0 : 2;
   if (!Number.isFinite(num) || Math.abs(num) < 1e-9) {
-    return `${getCurrencySymbol(cur)}0.00`;
+    return `${getCurrencySymbol(cur)}${(0).toFixed(digits)}`;
   }
   const sign = num > 0 ? '+' : '-';
   const absFormatted = Math.abs(num).toLocaleString('en-US', {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
+    minimumFractionDigits: digits,
+    maximumFractionDigits: digits,
   });
   return `${sign}${getCurrencySymbol(cur)}${absFormatted}`;
 }
@@ -103,18 +119,15 @@ export function formatPositionChentage(
 }
 
 /**
- * Strictly align P&L tone class (`up` / `down` / `flat`) with the user's
- * active CN (Red-Up/Green-Down) or US (Green-Up/Red-Down) color scheme.
+ * Map P&L magnitude to semantic direction (`up` | `down` | `flat`).
+ * Color mapping for CN (Red-Up), INTL (Green-Up), and CVD (Blue-Up) is handled
+ * solely by CSS variables (`--up`, `--down`) so components never double-invert.
  */
 export function resolvePortfolioPnlClass(
   raw: string | number | null | undefined,
-  colorScheme: ColorScheme,
+  _colorScheme?: ColorScheme,
 ): 'up' | 'down' | 'flat' {
-  const num = Number(raw ?? 0);
-  if (!Number.isFinite(num) || Math.abs(num) < 1e-9) return 'flat';
-  const isGain = num > 0;
-  const upIsRed = colorScheme === 'CN';
-  return isGain === upIsRed ? 'up' : 'down';
+  return resolveMarketToneClass(raw);
 }
 
 export function inferDefaultCurrencyForSymbol(
@@ -143,4 +156,42 @@ export function listOverweightPositionSymbols(
       return Number.isFinite(w) && w > threshold;
     })
     .map((p) => p.symbol);
+}
+
+export type PortfolioHoldingsSortField = 'weight' | 'pnl' | 'pnl_pct' | 'qty' | 'symbol';
+export type SortDirection = 'desc' | 'asc';
+
+export function sortPortfolioPositions(
+  positions: readonly PortfolioPosition[],
+  field: PortfolioHoldingsSortField,
+  direction: SortDirection,
+): PortfolioPosition[] {
+  const list = [...positions];
+  const factor = direction === 'asc' ? 1 : -1;
+  list.sort((a, b) => {
+    if (field === 'symbol') {
+      return factor * a.symbol.localeCompare(b.symbol);
+    }
+    const readVal = (p: PortfolioPosition): number => {
+      if (field === 'weight') return Number(p.weight_pct || 0);
+      if (field === 'pnl') return Number(p.unrealized_pnl_base || 0);
+      if (field === 'pnl_pct') return Number(p.unrealized_pnl_pct || 0);
+      return Number(p.quantity || 0);
+    };
+    const av = readVal(a);
+    const bv = readVal(b);
+    if (av === bv) return a.symbol.localeCompare(b.symbol);
+    return factor * (av - bv);
+  });
+  return list;
+}
+
+export function formatPortfolioQty(raw: string | number | null | undefined): string {
+  const num = Number(raw ?? 0);
+  if (!Number.isFinite(num)) return '0';
+  const isWhole = Math.abs(num - Math.round(num)) < 1e-6;
+  return num.toLocaleString('en-US', {
+    minimumFractionDigits: 0,
+    maximumFractionDigits: isWhole ? 0 : 4,
+  });
 }

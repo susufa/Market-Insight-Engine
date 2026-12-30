@@ -1,9 +1,9 @@
 # Market Insight Engine (MIE)
 
-> **Version:** `0.7.7` (Python `0.7.7` · Web `0.7.7`) · **License:** [MIT](LICENSE) · **Language:** [简体中文](README_CN.md)
+> **Version:** `0.12.7` (Python `0.12.7` · Web `0.12.7` · SQLite Schema `V19`) · **License:** [MIT](LICENSE) · **Language:** [简体中文](README_CN.md)
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-v0.7.7-000000?labelColor=C8F135&style=flat-square" alt="Version v0.7.7">
+  <img src="https://img.shields.io/badge/Version-v0.12.7-000000?labelColor=C8F135&style=flat-square" alt="Version v0.12.7">
   <img src="https://img.shields.io/badge/Python-3.11%2B-1F2937?style=flat-square" alt="Python 3.11+">
   <img src="https://img.shields.io/badge/Node.js-20.19%2B%20%7C%2022%20LTS-339933?style=flat-square" alt="Node.js 20.19+ or 22 LTS">
   <img src="https://img.shields.io/badge/FastAPI-0.115%2B-009688?style=flat-square" alt="FastAPI">
@@ -13,9 +13,9 @@
 
 ## 1. Project Overview
 
-**Market Insight Engine (MIE) `v0.7.7`** is a local-first, privacy-focused quantitative market research, time-series forecasting, authoritative financial news analysis, and personal portfolio ledger workbench built for desktop and local web use.
+**Market Insight Engine (MIE) `v0.12.7`** is a local-first, privacy-focused quantitative market research, time-series forecasting, authoritative financial news analysis, and personal portfolio ledger workbench built for desktop and local web use.
 
-Its architecture combines a thin Windows native shell (`pywebview` / `MIE_Launcher.exe`), an asynchronous `FastAPI` service, a tiered HDD-friendly analytical store (`ZSTD Parquet` + read-only `DuckDB` + `SQLite WAL Schema V1–V10`), a strict anti-leakage ML & statistical forecasting pipeline, keyless/keyed direct financial news feeds paired with dual-LLM timeout failover, an exact `decimal.Decimal` local portfolio accounting engine, and a matte dual-theme `React 19` terminal.
+Its architecture combines a thin Windows native shell (`pywebview` / `MIE_Launcher.exe`), an asynchronous `FastAPI` service with full-stack in-memory observability (`src/core/metrics.py` + redacted diagnostics export), a tiered HDD-friendly analytical store (`ZSTD Parquet` streaming bucket compaction + read-only `DuckDB` + `SQLite WAL Schema V1–V19` with `FTS5`, semantic meta, alerts, audit logs, fundamentals, macro calendar, append-only simulation journal & reproducible research runs), a strict anti-leakage 29-feature ML & statistical forecasting pipeline with zero-trust approved subprocess plugin sandboxing, multi-active market providers with DNS Rebinding SSRF pinning, DPAPI/Keyring `SecretVault` & read-only share mode, keyless/keyed direct financial news feeds paired with dual-LLM timeout failover, an exact `decimal.Decimal` local portfolio accounting engine (`weighted_avg` / `fifo`, historical NAV/TWR/MWR & rebalance), vectorized strategy backtest lab & offline HTML/MD/PDF/CSV report exporter, and a matte dual-theme + Okabe-Ito CVD (`#4DA6FF`/`#FF9F43`, `#0B5CAD`/`#9F3F00`) `React 19` terminal.
 
 * **Local-First & Zero Telemetry**: All historical OHLCV bars, SQLite databases, API keys, and private portfolio ledgers stay strictly inside local disk storage with dynamic secret redaction (`SecretRedactingFilter`) across logs and diagnostic exports.
 * **No Generic Search Scraping**: Financial and AI news originate strictly from an allowlisted registry of official RSS/Atom feeds, direct domestic financial wires, `AIHOT`, and structured market news APIs.
@@ -23,19 +23,23 @@ Its architecture combines a thin Windows native shell (`pywebview` / `MIE_Launch
 
 ---
 
-## 2. Live Terminal Preview (`v0.7.7`)
+## 2. Live Terminal Preview (`v0.12.7`)
 
 | Dark Slate Terminal (`#000000` / `#C8F135`) | Warm Paper Light Theme (`#F7F5F0` / `#E86A24`) |
 | :---: | :---: |
 | ![Dark Slate Terminal](docs/assets/readme/dashboard-dark.png) | ![Warm Paper Light Theme](docs/assets/readme/dashboard-light.png) |
 
+| Immersive Collapsed Dock & Live Watchlist Popover | Standalone 8-Tab Settings Center |
+| :---: | :---: |
+| ![Immersive Collapsed Dock and Watchlist Popover](docs/assets/readme/dashboard-immersive-watchlist.png) | ![Standalone 8-Tab Settings Center](docs/assets/readme/settings-providers.png) |
+
 | Authoritative Live News & 5D AI Analysis | Private Portfolio & Risk Exposure Dashboard |
 | :---: | :---: |
 | ![Authoritative Live News Workspace](docs/assets/readme/news-workspace.png) | ![Private Portfolio Dashboard](docs/assets/readme/portfolio-dashboard.png) |
 
-| Global 6-Market Data Acquisition Modal | Keyless News & Cloud LLM Settings Modal |
-| :---: | :---: |
-| ![Global Data Acquisition Modal](docs/assets/readme/data-acquisition-monitor.png) | ![News and Dual-LLM Settings Modal](docs/assets/readme/settings-providers.png) |
+| Global 6-Market Data Acquisition Dialog |
+| :---: |
+| ![Global Data Acquisition Dialog](docs/assets/readme/data-acquisition-monitor.png) |
 
 ---
 
@@ -46,20 +50,21 @@ Its architecture combines a thin Windows native shell (`pywebview` / `MIE_Launch
 | Region | Market / Exchanges | Canonical Suffixes | Currency | Timezone | Bundled Offline Seed & Online Catalog Sync | Active Upstream Providers |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **CN** | China Mainland (`SSE`, `SZSE`, `BSE`) | `.SH`, `.SZ`, `.BJ` | `CNY` | `Asia/Shanghai` | `5,588` securities bundled (`cn_a_catalog_seed.json.gz`) | `BaoStockProvider` -> `AKShareProvider` (EastMoney w/ Sina failover) -> `YahooFinanceProvider` |
-| **HK** | Hong Kong (`HKEX`) | `.HK` | `HKD` | `Asia/Hong_Kong` | Bundled in `167`-entry global seed (`global_catalog_seed.json.gz`) | `YahooFinanceProvider` <-> `AKShareProvider` |
+| **HK** | Hong Kong (`HKEX`) | `.HK` | `HKD` | `Asia/Hong_Kong` | Bundled in `167`-entry global seed + live sync via **Sina HK / HKEX Official XLSX** | `YahooFinanceProvider` <-> `AKShareProvider` |
 | **US** | United States (`NYSE`, `NASDAQ`) | `.US`, `.NYSE`, `.NASDAQ`, `.N`, `.O` | `USD` | `America/New_York` | Bundled in global seed + live sync via **NASDAQ Trader / SEC EDGAR** | `YahooFinanceProvider` <-> `AKShareProvider` |
-| **TW** | Taiwan (`TWSE`, `TPEX`) | `.TW`, `.TWO` | `TWD` | `Asia/Taipei` | Bundled in global seed + live sync via **TWSE / TPEx OpenAPI** | `YahooFinanceProvider` *(single upstream provider)* |
-| **JP** | Japan (`TSE`) | `.T`, `.JP` | `JPY` | `Asia/Tokyo` | Bundled in global seed | `YahooFinanceProvider` *(single upstream provider)* |
-| **KR** | South Korea (`KRX`) | `.KS`, `.KQ`, `.KR` | `KRW` | `Asia/Seoul` | Bundled in global seed | `YahooFinanceProvider` *(single upstream provider)* |
+| **TW** | Taiwan (`TWSE`, `TPEX`) | `.TW`, `.TWO` | `TWD` | `Asia/Taipei` | Bundled in global seed + live sync via **TWSE / TPEx OpenAPI** (`STOCK_DAY_ALL` ETFs incl., warrants excl.) | `YahooFinanceProvider` *(configurable failover w/ `StooqProvider` & `CustomHttpProvider`)* |
+| **JP** | Japan (`TSE`) | `.T`, `.JP` | `JPY` | `Asia/Tokyo` | Bundled in global seed + live sync via **JPX Official `data_e.xlsx`** | `YahooFinanceProvider` *(configurable failover w/ `StooqProvider` & `CustomHttpProvider`)* |
+| **KR** | South Korea (`KRX`) | `.KS`, `.KQ`, `.KR` | `KRW` | `Asia/Seoul` | Bundled in global seed + live sync via **KRX KIND Official Directory** (`.KS` / `.KQ`) | `YahooFinanceProvider` *(configurable failover w/ `StooqProvider` & `CustomHttpProvider`)* |
 
 * **On-Demand Intraday K-Lines (`IntradayHotStore`)**: Supports `1m`, `5m`, `15m`, `30m`, `60m`, and `1h` single-symbol on-demand fetches stored under `data/parquet/intraday/` with LRU symbol/size caps and session-reset Polars VWAP.
 * **4-Tier Reference FX (`FxRateService`)**: Converts `CNY`, `USD`, `HKD`, `TWD`, `JPY`, and `KRW` across live Yahoo FX pairs -> `open.er-api.com` -> stale disk cache (`fx_rates_cache.json`) -> built-in static offline fallback.
 
 ### 3.2 Storage, Vectorized Analysis, Forecasting & Plugins (`src/storage/`, `src/analysis/`, `src/models/`)
 
-* **HDD-Friendly Tiered Engine**: 64-bucket `ZSTD` hot/cold Parquet partitioning + sequential bounded `WriteQueue` + sandboxed read-only `DuckDB` OLAP + `SQLite WAL` (`Schema V1–V10`) + `30s` short TTL read cache (`ShortTTLCache`).
+* **HDD-Friendly Tiered Engine**: 64-bucket `ZSTD` hot/cold Parquet partitioning + sequential bounded `WriteQueue` (batch-confirmed flushes) + sandboxed read-only `DuckDB` OLAP + `SQLite WAL` (`Schema V1–V19`) + `write_epoch`-invalidated `EpochMaterializedCache` & `30s` short TTL read cache (`ShortTTLCache`).
+* **Full-Stack Observability & Security (`v0.9.10`–`v0.12.7`)**: Zero-dependency `MetricsRegistry` (`deque(maxlen=512)` per latency series, `GET /api/v1/system/metrics`), deeply redacted diagnostics bundle (`GET /api/v1/system/diagnostics/export`, zero secrets/vault/portfolio leaks), DPAPI/Keyring `SecretVault` (supporting `MIE_VAULT_MASTER_KEY`), global read-only share mode (`MIE_READ_ONLY_MODE` -> `HTTP 403`), salted `scrypt` PIN lock, structured `audit_logs`, zero-trust approved subprocess plugin sandbox (`taskkill`/SIGKILL + outbound socket block), live market & unified job SSE (`/api/v1/market/stream`, `/api/v1/jobs/events`), 4-rule Alert Engine with optional global-off Webhook, and Okabe-Ito CVD colorblind-safe theme (`CN` / `INTL` / `CVD`). See [docs/UX_CHANGES_0.9.x.md](docs/UX_CHANGES_0.9.x.md) and [CHANGELOG.md](CHANGELOG.md) for full release history.
 * **Vectorized Indicators & Adjustments**: Polars calculation of `MA`, `EMA`, `MACD`, `RSI`, `KDJ`, `BOLL`, `ATR`, VWAP, market breadth, sector relative performance, `QFQ`/`HFQ` price adjustment, and formula-injection-safe CSV/Markdown/JSON exports.
-* **Anti-Leakage 29-Feature Quant Pipeline (`0.6.5.v1`)**: Verified by `LeakageGuard` (`gap >= horizon`, prefix invariance `< 1e-12`).
+* **Unified Anti-Leakage 29-Feature Model Plane (`0.6.5.v1` / `0.9.6`)**: Single 29-feature `QuantFeaturePipeline` + `DataView(adj_type="qfq")` shared across training, Walk-Forward evaluation, Arena, and inference (`models/__init__`, `ModelRegistry`, `WalkForwardEvaluator`, `TrainingTaskManager`), zero GET side effects on `/prediction/forecast` & `/prediction/walk-forward-report`, physical `inference_executor`/`training_executor` isolation, multi-horizon shared feature panels, vectorized `predict_batch`, `(mtime_ns, size)` warm artifact LRU caching, automatic/manual model pruning (`POST /api/v1/ml/models/prune`), and live ML SSE updates (`/api/v1/ml/tasks/{task_id}/events`), verified by `LeakageGuard` (`gap >= horizon`, prefix invariance `< 1e-12`).
 * **7 Built-in Predictors + Ensemble + Custom Plugins**:
   * Built-ins (`src/models/predictors/factory.py`): `lightgbm`, `xgboost`, `hist_gbm`, `catboost` (auto-fallback to `hist_gbm` if uninstalled), `ridge`, `elasticnet_vol`, `ets_arima`, plus dynamic weighted `ensemble_quant_model`.
   * Horizons & Calibration: `1D` / `5D` / `10D` / `20D` point forecasts with walk-forward out-of-sample `Conformal` `80%` and `95%` confidence fans.
@@ -67,8 +72,8 @@ Its architecture combines a thin Windows native shell (`pywebview` / `MIE_Launch
 
 ### 3.3 Authoritative News, Dual-LLM Failover, Portfolio Ledger & Desktop UI
 
-* **4-Page Matte Terminal (`web/`, `desktop/`)**: Fixed `56px` left icon rail (`Analytics & Forecast -> Live News -> Portfolio -> Logs`), `TopBar` with 6 customizable global indices & online symbol resolver, matte Dark Slate & Warm Paper themes (zero `backdropFilter`), `zh-CN` / `zh-TW` / `en-US`, strict CSP (`script-src 'self'`), and frameless `16:10` `pywebview` desktop windowing (`MIE_Launcher.exe` or `python -m desktop`).
-* **Private Local Portfolio Ledger (`src/portfolio/`)**: SQLite `V9–V10` double-entry ledger replaying chronological `BUY`, `SELL`, `DIVIDEND`, `CASH_IN`, and `CASH_OUT` events in pure `decimal.Decimal` arithmetic (zero float drift), oversell `HTTP 422` guards, single-stock & sector concentration soft alerts, per-symbol take-profit / stop-loss alerts, and a 3-pillar (`Holdings x Quant Forecast x 24h News`) AI Health Brief.
+* **5-Page Matte Terminal (`web/`, `desktop/`)**: Fixed `56px` left icon rail (`Analytics & Forecast -> Live News -> Portfolio -> Logs`, with `Settings` pinned cleanly at rail bottom), Chrome-tab-style `TopBar` global index strip (default `000001.SH` + `SPX.US`, `0–20` customizable toggle-pin indices with wheel horizontal scroll & quick-pick search popover), top-right `WatchlistPopover` portal with continuous `Alt+↑/↓` & popover `↑/↓` switching, pct sorting, optional pinned right rail (`mie.watchlistPinned`), and 5s Undo Toast (`GET /api/v1/market/watchlist?include_quotes=true`), full-width collapsible 5-tab `InsightDock` drawer (`DockToggleBar`, **default collapsed**, `Ctrl/Cmd+J` persisted via `mie.dockCollapsed`), keyboard-accessible `ChartWorkspace` (`role="img"`, dynamic `aria-label`, `ArrowLeft/Right`/`+`/`-`/`Home`/`End`, hover OHLC footer sync, persistent `mie.chart.overlay`/`sub`, per-symbol zoom/offset memory), unified modal Focus Trap (`inert` background + dirty-form guard), `ToastHost`, `.selectable` copy targets, WCAG `>= 4.5:1` / `>= 28px` hit targets, sortable multi-currency `PortfolioPage`, and date-grouped `j`/`k`/`Enter`/`o` `NewsPage` with 1-click keyless start, strict CSP (`script-src 'self'; font-src 'self' data:`), and resizable `pywebview` desktop windowing (`standard` preset `1600×1000`, min `1024×640`).
+* **Private Local Portfolio Ledger (`src/portfolio/`)**: SQLite `V9–V19` double-entry ledger replaying chronological `BUY`, `SELL`, `DIVIDEND`, `CASH_IN`, and `CASH_OUT` events in pure `decimal.Decimal` arithmetic (zero float drift), oversell `HTTP 422` guards, single-stock & sector concentration soft alerts, per-symbol take-profit / stop-loss alerts, append-only forward simulation journal (`paper_journal.py`, physically isolated `paper_*` tables), and a 3-pillar (`Holdings x Quant Forecast x 24h News`) AI Health Brief.
 
 ---
 
@@ -86,7 +91,7 @@ flowchart TD
     LLM["Cloud LLM Gateway & Proxy Router<br/>Primary + FailoverHardCancel · Smart DomesticBypass"]
     PORT["Private Portfolio Ledger<br/>Decimal Replay · 6-FX Valuation · Risk & Health Brief"]
 
-    STORE["Tiered Local Storage Engine<br/>ZSTD Parquet (Hot / Cold-64 / Intraday LRU) · DuckDB RO · SQLite WAL Schema V1-V10"]
+    STORE["Tiered Local Storage Engine<br/>ZSTD Parquet (Hot / Cold-64 / Intraday LRU) · DuckDB RO · SQLite WAL Schema V1-V19"]
     VAULT["Owner-ACL Local Config Vaults & Files<br/>data/config/*.json · data/models/custom/ · logs/"]
 
     UI <-->|"REST JSON & SSE Streams (/api/v1/*)"| API
@@ -106,12 +111,13 @@ Derived directly from [`pyproject.toml`](pyproject.toml) and [`web/package.json`
 | Layer | Group | Packages & Minimum Versions | Role in Architecture |
 | :--- | :--- | :--- | :--- |
 | **Python Core** | Web & Config | `fastapi>=0.115`, `uvicorn[standard]>=0.30`, `pydantic>=2.9`, `pydantic-settings>=2.5` | ASGI server, REST/SSE endpoints, typed `MIE_*` settings |
-| **Python Core** | Data & Storage | `numpy>=1.26`, `pandas>=2.0`, `polars>=1.12`, `pyarrow>=17`, `duckdb>=1.1`, `aiosqlite>=0.20` | Parquet columnar analytics, SQLite WAL `V1–V10`, OLAP |
+| **Python Core** | Data & Storage | `numpy>=1.26`, `pandas>=2.0`, `polars>=1.12`, `pyarrow>=17`, `duckdb>=1.1`, `aiosqlite>=0.20`, `openpyxl>=3.1` | Parquet columnar analytics, SQLite WAL `V1–V19`, OLAP, Excel import |
 | **Python Core** | Market & HTTP | `akshare>=1.14`, `baostock>=0.8.9`, `yfinance>=0.2.50`, `httpx>=0.27` | 6-market OHLCV/FX adapters, news & async Cloud LLM HTTP |
-| **Python Core** | Quant ML | `scikit-learn>=1.4`, `lightgbm>=4.3`, `xgboost>=2.1`, `scipy>=1.12` | Tree/linear/statistical predictors, conformal calibration |
-| **Python Core** | Desktop & Utils | `pywebview>=5.3`, `cachetools>=5.5`, `rich>=13.9`, `python-dotenv>=1.0`, `tzdata>=2024.1` | Native WebView2 windowing, caches, IANA timezones, logs |
+| **Python Core** | Quant ML | `scikit-learn>=1.5`, `lightgbm>=4.5`, `scipy>=1.12` | Tree/linear/statistical predictors, conformal calibration |
+| **Python Core** | Utils | `cachetools>=5.5`, `rich>=13.9`, `tzdata>=2024.1` | Caches, IANA timezones, structured logs (`python-dotenv` via `pydantic-settings`) |
+| **Optional Extras** | `[desktop]` | `pywebview>=5.3` | Embedded WebView2 native desktop shell window |
 | **Optional Extras** | `[build]` | `pyinstaller>=6.0`, `pillow>=10.0` | Compile thin root `MIE_Launcher.exe` & SVG-to-ICO icon |
-| **Optional Extras** | `[onnx]` / `[ml]` / `[gpu]` | `onnxruntime>=1.19`; `scikit-learn>=1.5`, `lightgbm>=4.5`; `torch>=2.5` | Optional external ONNX sequence model inference / extras |
+| **Optional Extras** | `[ml]` / `[onnx]` / `[gpu]` | `xgboost>=2.1`; `onnxruntime>=1.19`; `torch>=2.5` | Optional XGBoost backend, ONNX sequence inference & GPU extras |
 | **Optional Extras** | `[dev]` | `pytest>=8.3,<9.0`, `pytest-asyncio>=0.23,<1.0`, `pytest-cov>=5.0`, `ruff>=0.7`, `mypy>=1.12`, `pre-commit>=4.0` | Offline test suite, linting, strict mypy checks |
 | **Frontend Core** | Runtime (`web/`) | `react@^19.3.1`, `react-dom@^19.3.1`, `lucide-react@^1.72.0` | Matte dual-theme financial terminal & crisp vector icons |
 | **Frontend Toolchain** | Dev (`web/`) | `vite@^8.3.8`, `typescript@^7.0.2`, `tailwindcss@^4.3.5`, `@tailwindcss/vite@^4.3.5`, `@vitejs/plugin-react@^6.3.0`, `vitest@^5.1.2` | Strict TypeScript, CSS v4, CSP-compliant build & tests |
@@ -141,9 +147,9 @@ Clean GitHub source archives exclude `.cache/`, `web/node_modules/`, and `web/di
 # 1. Create virtual environment inside .cache\.venv and install runtime + build tools
 python -m venv .cache\.venv
 .\.cache\.venv\Scripts\python.exe -m pip install --upgrade pip
-.\.cache\.venv\Scripts\python.exe -m pip install -e ".[build]"
+.\.cache\.venv\Scripts\python.exe -m pip install -e ".[desktop,build]"
 # Add dev quality tools (pytest/ruff/mypy) if developing:
-# .\.cache\.venv\Scripts\python.exe -m pip install -e ".[dev,build]"
+# .\.cache\.venv\Scripts\python.exe -m pip install -e ".[dev,desktop,build]"
 # Optional China PyPI mirror: -i https://pypi.tuna.tsinghua.edu.cn/simple
 Copy-Item .env.example .env
 
@@ -179,7 +185,7 @@ Alternative direct Python launch modes (no `.exe` required):
 
 ### 7.2 Build & Run from Source on Linux / macOS
 
-> **Cross-Platform Lockfile Note (`web/`)**: The repository `web/package-lock.json` may record Windows optional native packages for Vite 8 / Rolldown. When cloning onto **Linux or macOS**, remove the Windows lockfile and run `npm install` (with **Node 20.19+ / 22 LTS**) so npm fetches your OS native binding cleanly (such as `@rolldown/binding-linux-x64-gnu`):
+> **Cross-Platform Lockfile Note (`web/`)**: `web/package-lock.json` includes `linux-x64` optional native bindings (`@rolldown/binding-linux-x64-gnu`, `@tailwindcss/oxide-linux-x64-gnu`, `lightningcss-linux-x64-gnu`). If targeting another Linux/macOS CPU architecture (e.g., `arm64`) with **Node 20.19+ / 22 LTS**, reinstall cleanly with `rm -rf node_modules package-lock.json && npm install`:
 
 ```bash
 # 1. Ensure Python >= 3.11, Node >= 20.19 / 22.12+, and on Debian/Ubuntu install libgomp1:
@@ -201,23 +207,25 @@ cd ..
 .cache/.venv/bin/python -m uvicorn api.app:create_app --factory --host 127.0.0.1 --port 8000
 ```
 
-### 7.3 Prebuilt Windows Portable Bundle (`Market_Insight_Engine_v0.7.7_win64_portable.zip`)
+### 7.3 Prebuilt Windows Portable Bundle (`Market_Insight_Engine_v0.12.7_win64_portable.zip`)
 
-1. Extract `Market_Insight_Engine_v0.7.7_win64_portable.zip` to a writable folder (contains `MIE_Launcher.exe`, embedded `runtime/python-embed/`, external `src/`, `desktop/`, `config/`, `web/dist/`, `docs/`).
+1. Extract `Market_Insight_Engine_v0.12.7_win64_portable.zip` to a writable folder (contains `MIE_Launcher.exe`, SHA-256 verified embedded `runtime/python-embed/`, external `src/`, `desktop/`, `config/`, `web/dist/`, `docs/`). Verify archive integrity against the companion `.sha256` file before running if desired.
 2. Double-click `MIE_Launcher.exe` (or run `.\MIE_Launcher.exe --self-test` in PowerShell).
 3. **Zero-Recompile Live Customization**:
    * Edit `config/custom_theme.css` and reload UI (`Cache-Control: no-cache`) to customize CSS tokens live.
    * Patch Python files inside external `src/` or `desktop/` and restart `MIE_Launcher.exe` without rebuilding `.exe`.
-   * Refer to [`UPGRADE.md`](UPGRADE.md) before in-place upgrades from `0.6.8` or earlier versions (`meta.db` upgrades non-destructively across SQLite `V7 -> V10`).
+   * Refer to [`UPGRADE.md`](UPGRADE.md) before in-place upgrades from `0.6.8` or earlier versions (`meta.db` upgrades non-destructively across SQLite `V7 -> V19`).
+4. **Python Package Note (`sdist` / `wheel`)**: Source distributions exclude compiled `web/dist/` and serve the FastAPI backend (`mie-api` / `mie-acquire`). Build `web/dist/` locally or use the Docker image / portable ZIP for the full Web UI.
 
 ### 7.4 Docker Compose One-Command Stack
 
 ```bash
 cp .env.example .env
+# Set a strong random MIE_API_TOKEN inside .env before starting
 docker compose up -d --build
 ```
 
-Once container healthcheck passes on `/api/v1/system/health`, open `http://127.0.0.1:8000/ui/`.
+The hardened Compose configuration binds `127.0.0.1:${MIE_HOST_PORT:-8000}:8000` by default with `read_only: true`, `tmpfs: /tmp`, `cap_drop: ALL`, `no-new-privileges:true`, named `mie-cache` volume, and `MIE_ENFORCE_API_TOKEN=true`. Once container healthcheck passes on `/api/v1/system/health`, open `http://127.0.0.1:8000/ui/`.
 
 ---
 
@@ -236,12 +244,13 @@ Once container healthcheck passes on `/api/v1/system/health`, open `http://127.0
 
 All backend settings read `MIE_*` process environment variables first and `.env` second (`env_prefix="MIE_"`). See [`.env.example`](.env.example). User-configured credentials from the UI persist strictly under local owner-ACL files (`data/config/providers.json`, `data/config/news_providers.json`, `data/config/llm_gateway.json`).
 
-### 9.1 Security Note on `MIE_API_TOKEN` & Local-Access Mode
+### 9.1 Security Note on Tiered Authentication (`MIE_ENFORCE_API_TOKEN` & `MIE_API_TOKEN`)
 
-* MIE Desktop and Local Web editions operate in **loopback open-access mode** (`MIE_HOST=127.0.0.1` by default). In this mode, `MIE_API_TOKEN` and `MIE_AUTH_REQUIRE_FOR_READS` are preserved purely as legacy/compatibility config fields (`effective_auth_require_for_reads` remains `false`; API write endpoints rely on loopback host binding, `TrustedHostMiddleware` via `MIE_ALLOWED_HOSTS`, and strict CSRF `Origin` / `Sec-Fetch-Site` enforcement via `require_auth`).
-* **Deployment Boundary**: **NEVER** expose `MIE_HOST=0.0.0.0` directly to an untrusted LAN or public internet without placing an authenticating reverse proxy (HTTPS + auth) in front and updating `MIE_ALLOWED_HOSTS` / `MIE_CORS_ORIGINS` / `MIE_TRUSTED_PROXIES`.
+* **Local Loopback Default (`127.0.0.1` / `localhost` / `::1`)**: When `MIE_HOST` is strictly loopback and `MIE_ENFORCE_API_TOKEN=false`, MIE runs in zero-barrier local desktop/web mode (protected by `TrustedHostMiddleware` via `MIE_ALLOWED_HOSTS` and strict CSRF `Origin` / `Sec-Fetch-Site` enforcement via `require_auth`, plus URL query credential rejection).
+* **Tiered Token & Cookie Session Enforcement**: Whenever `MIE_ENFORCE_API_TOKEN=true` **or** `MIE_HOST` binds outside loopback (`is_non_loopback_bind(host)` such as `0.0.0.0`, default in `docker-compose.yml`), `require_auth` protects `/api/v1/ml/*`, `/api/v1/portfolio/*`, `/api/v1/news/*`, `/api/v1/llm/*`, and `/api/v1/system/{info,provider-config,logs,storage}` using constant-time `hmac.compare_digest` verification on `Authorization: Bearer` or signed `HttpOnly; SameSite=Strict` cookies exchanged via `POST /api/v1/system/auth/session` (fail-closed if `MIE_API_TOKEN` is unset/empty). Desktop WebView sessions receive the token in memory only via `JsApi.get_desktop_context()`.
+* **Deployment Boundary**: Never expose `MIE_HOST=0.0.0.0` directly to an untrusted LAN or public internet without configuring a strong `MIE_API_TOKEN`, terminating TLS behind a reverse proxy, and tightening `MIE_ALLOWED_HOSTS` / `MIE_CORS_ORIGINS` / `MIE_TRUSTED_PROXIES`.
 
-### 9.2 Complete Environment Variable Table (All 59 `Settings` Fields)
+### 9.2 Complete Environment Variable Table (All 64 `Settings` Fields)
 
 | Environment Variable | Type | Default | Sensitive | Description |
 | :--- | :--- | :--- | :--- | :--- |
@@ -253,8 +262,10 @@ All backend settings read `MIE_*` process environment variables first and `.env`
 | `MIE_ALLOWED_HOSTS` | `list[str]` | `["127.0.0.1","localhost","testserver"]` | No | `TrustedHost` allowlist |
 | `MIE_CORS_ORIGINS` | `list[str]` | `["http://localhost:5173", ...]` | No | Allowed browser CORS origins |
 | `MIE_TRUSTED_PROXIES` | `list[str]` | `[]` | No | Trusted reverse proxy IPs for right-most `X-Forwarded-For` parsing |
-| `MIE_API_TOKEN` | `SecretStr \| None` | *(empty)* | **Yes** | Legacy/reserved token setting (open-local loopback mode uses `127.0.0.1` + CSRF Origin checks) |
-| `MIE_AUTH_REQUIRE_FOR_READS` | `bool` | `false` | No | Legacy/reserved compatibility flag (`effective_auth_require_for_reads` stays `false`) |
+| `MIE_API_TOKEN` | `SecretStr \| None` | *(empty)* | **Yes** | Bearer secret required when `MIE_ENFORCE_API_TOKEN=true` or non-loopback `MIE_HOST` is active |
+| `MIE_ENFORCE_API_TOKEN` | `bool` | `false` | No | Force constant-time `Authorization: Bearer` validation even on loopback `127.0.0.1` |
+| `MIE_AUTH_REQUIRE_FOR_READS` | `bool` | `false` | No | Also require Bearer token on `GET` read endpoints when token enforcement is active |
+| `MIE_READ_ONLY_MODE` | `bool` | `false` | No | Start in global read-only share mode blocking mutations, secret views & sensitive exports (`HTTP 403`) |
 | `MIE_RATE_LIMIT_ENABLED` | `bool` | `true` | No | Enable sliding-window HTTP rate limiter |
 | `MIE_RATE_LIMIT_WINDOW_SECONDS` | `int` | `60` | No | Sliding window duration in seconds (`1`–`3600`) |
 | `MIE_RATE_LIMIT_READ_MAX` | `int` | `120` | No | Max read requests per window |
@@ -271,6 +282,8 @@ All backend settings read `MIE_*` process environment variables first and `.env`
 | `MIE_META_DB_PATH` | `Path \| None` | *(empty)* | No | Custom SQLite DB path (defaults to `${MIE_DATA_ROOT}/meta.db`) |
 | `MIE_STORAGE_IO_PROFILE` | `Literal` | `auto` | No | Disk I/O profile (`hdd` / `ssd` / `auto`; defaults conservatively to HDD-safe on seek penalty/unknown) |
 | `MIE_STORAGE_DISK_QUOTA_GB` | `float` | `20.0` | No | Soft local disk usage threshold in GB |
+| `MIE_STORAGE_DISK_QUOTA_HARD_PCT` | `float` | `95.0` | No | Hard disk quota percentage triggering emergency cleanup and `HTTP 507` write protection (`50`–`100`) |
+| `MIE_STORAGE_RAW_ARCHIVE_QUEUE_MAX_SIZE` | `int` | `256` | No | Bounded async raw gzip archive writer queue size (`8`–`4096`) |
 | `MIE_STORAGE_HOT_RETENTION_DAYS` | `int` | `30` | No | Hot-tier daily Parquet delta retention window in days (`1`–`3650`) |
 | `MIE_STORAGE_INTRADAY_RETENTION_DAYS` | `int` | `30` | No | Intraday Parquet partition retention window in days (`1`–`365`) |
 | `MIE_STORAGE_INTRADAY_1M_RETENTION_DAYS` | `int` | `5` | No | High-frequency `1m` intraday retention window in days (`1`–`30`) |
@@ -304,8 +317,9 @@ All backend settings read `MIE_*` process environment variables first and `.env`
 | `MIE_MAX_CPU_PERCENT` | `float` | `75.0` | No | CPU scheduling guardrail percent (`10.0`–`100.0`) |
 | `MIE_ENABLE_GPU` | `bool` | `false` | No | GPU device preference toggle |
 | `MIE_NEWS_RETENTION_DAYS` | `int` | `90` | No | Local SQLite news retention window in days (`1`–`3650`, auto-pruned on sync) |
+| `MIE_SCHEDULER_ENABLED` | `bool` | `true` | No | Enable lifespan-managed background maintenance scheduler & startup catch-up |
 
-*(Optional external API key environment fallbacks checked when UI vaults have no key saved: `MIE_FINNHUB_API_KEY`, `MIE_ALPHAVANTAGE_API_KEY`, `MIE_MARKETAUX_API_KEY`, `MIE_LLM_PROVIDER_PRESET`, `MIE_LLM_BASE_URL`, `MIE_LLM_MODEL_NAME`, `MIE_LLM_API_KEY`.)*
+*(Optional external runtime environment overrides outside `Settings.model_fields`: `MIE_FINNHUB_API_KEY`, `MIE_ALPHAVANTAGE_API_KEY`, `MIE_MARKETAUX_API_KEY`, `MIE_LLM_PROVIDER_PRESET`, `MIE_LLM_BASE_URL`, `MIE_LLM_MODEL_NAME`, `MIE_LLM_API_KEY`, `MIE_LLM_FALLBACK_API_KEY`, `MIE_VAULT_BACKEND`, `MIE_VAULT_MASTER_KEY`, `MIE_APP_ROOT`, `MIE_CUSTOM_THEME_PATH`, `MIE_WEB_DIST_DIR`, `MIE_NEWS_ONNX_MODEL_PATH`, `MIE_ENFORCE_LOOPBACK_RATE_LIMIT`.)*
 
 ---
 
@@ -316,7 +330,7 @@ All backend settings read `MIE_*` process environment variables first and `.env`
   * **3 Optional Keyed Structured Channels**: `finnhub`, `alphavantage`, `marketaux` (API keys stored solely in `data/config/news_providers.json`).
   * Generic web search engines are rejected with HTTP `422`.
 * **Dual-LLM Failover (`src/llm/cloud_client.py`)**:
-  * Built directly on `httpx` (zero heavy LLM SDKs). Supports presets `deepseek`, `dashscope`, `openai`, `gemini_compat`, `zhipu`, and `custom`. Local runtime types (`ollama` / `vllm`) are reserved behind `LocalLLMClientStub` and return HTTP `422` in `0.7.x`.
+  * Built directly on `httpx` (zero heavy LLM SDKs). Supports presets `deepseek`, `dashscope`, `openai`, `gemini_compat`, `zhipu`, and `custom`. Local runtime types (`ollama` / `vllm`) are reserved behind `LocalLLMClientStub` and return HTTP `422` in `0.12.7`.
   * `FailoverCloudLLMClient` enforces per-request `asyncio.wait_for` hard cancellation on primary model timeout/error (`failover_timeout_seconds`) and transparently routes to your configured fallback model while surfacing triage codes (`llm_invalid_api`, `llm_network_proxy_required`).
 * **Smart Proxy Split (`src/core/network_proxy.py`)**: Domestic Chinese news/exchange/LLM domains (`cls.cn`, `sina.com.cn`, `eastmoney.com`, `sse.com.cn`, `szse.cn`, `bse.cn`, `aihot.news`, `baostock.com`, `api.deepseek.com`, `dashscope.aliyuncs.com`, `open.bigmodel.cn`, `api.moonshot.cn`, `api.baichuan-ai.com`, `ark.cn-beijing.volces.com`, loopback) force `proxy=None, trust_env=False` (direct connection, zero proxy hop). Overseas hosts automatically respect `MIE_PROXY_URL` / UI proxy config / OS proxy.
 
@@ -326,7 +340,7 @@ All backend settings read `MIE_*` process environment variables first and `.env`
 
 * **China Mainland Equities & Indices**: `BaoStockProvider` serves as primary stable historical/daily backbone; `AKShareProvider` tracks EastMoney (`push2`) and activates an automatic process cooldown circuit-breaker (`MIE_ACQ_EM_COOLDOWN_SECONDS=300`) that falls back directly to Sina Finance on connection drops/rate limits, with `YahooFinanceProvider` as tertiary backup.
 * **HK / US Equities & Indices**: Routed between `YahooFinanceProvider` and `AKShareProvider` (never BaoStock).
-* **TW / JP / KR Equities & Indices**: Currently served solely via `YahooFinanceProvider`.
+* **TW / JP / KR Equities & Indices**: Served by `YahooFinanceProvider` by default, with configurable multi-active failover across `StooqProvider` (daily CSV backup) and `CustomHttpProvider` (HTTPS JSON/CSV templates with pinned-IP SSRF protection).
 * **Quality Validation (`src/quality/validator.py`)**: Every ingested series passes OHLC ordering, price sanity (including stock-vs-index scale checks via `check_index_price_plausibility`), gap checks against region `TradingCalendar`, and checksum/audit logging (`PASS` -> tiered storage, critical anomalies -> `quarantine/`).
 
 ---
@@ -335,38 +349,39 @@ All backend settings read `MIE_*` process environment variables first and `.env`
 
 ```text
 Market_Insight_Engine/
-├── .github/                  # CI workflows (`ci.yml`) & tag release automation (`release.yml`)
 ├── config/                   # `settings.py` (MIE_*), `logging_config.py` (SecretRedactingFilter), `custom_theme.css`
-├── desktop/                  # `pywebview` shell (`__main__.py`, `launcher.py`, `launcher_stub.py`, `bridge.py`, `display.py`, `preflight.py`, `server.py`, `single_instance.py`, `assets/mie_icon.ico`)
+├── desktop/                  # `pywebview` resizable shell (`standard` 1600x1000, min 1024x640) with Win32 DPI, `window_state.json`, native Win32 tray & `PostMessageW` drag
 ├── docs/
-│   ├── assets/readme/        # 6 captured UI screenshots for documentation
-│   └── CUSTOM_MODEL_PLUGIN_SDK_CN.md
-├── scripts/                  # `build_portable_release.py`, `clean_cache.py`, `benchmark_hdd_storage.py`
-├── src/                      # Canonical src-layout backend packages
-│   ├── acquisition/          # Providers (`akshare`, `baostock`, `yahoo`, `mock`), CN/Global seeds, catalog sync, CLI & task manager
-│   ├── analysis/             # Polars indicators, breadth, sectors, relative performance, resample, adjustments
-│   ├── api/                  # FastAPI factory (`api.app:create_app`), CSRF Origin guard, rate limits & `/api/v1/*` routers
-│   ├── core/                 # Domain entities, error codes, `fx_service`, log ring buffer, `market_profile`, `network_proxy`, security & `version.py` (`0.7.7`)
-│   ├── llm/                  # OpenAI-compatible async client, `FailoverCloudLLMClient`, local stub & owner-ACL secret store
-│   ├── models/               # `QuantFeaturePipeline`, `LeakageGuard`, Conformal calibrator, 7+1 predictors, `WalkForwardArena`, Python/ONNX plugin SDK & templates
-│   ├── news/                 # 6 authoritative news providers (`aihot` + 5 core), 5D AI analyzer & price-reaction extractor
-│   ├── portfolio/            # Local `Decimal` double-entry ledger, multi-currency valuation, risk alerts & 3-pillar Health Brief
-│   ├── quality/              # `TradingCalendar` (2021–2027) & bar integrity validator
-│   └── storage/              # `CompositeStorageEngine` (Hot/Cold-64/Intraday ZSTD Parquet, DuckDB RO, SQLite WAL `V1–V10`, `WriteQueue`)
-├── tests/                    # Automated security & offline unit test suites (`tests/security/`, `tests/unit/`)
-├── web/                      # React 19 + TypeScript + Tailwind v4 + Vite 8 + Vitest frontend (`0.7.7`)
+│   ├── assets/readme/        # 7 refreshed UI screenshots for documentation
+│   ├── CUSTOM_MODEL_PLUGIN_SDK_CN.md
+│   └── UX_CHANGES_0.9.x.md
+├── scripts/                  # `build_portable_release.py` (SHA-256 verified), `clean_cache.py`, `benchmark_hdd_storage.py`
+├── src/                      # Canonical src-layout backend packages (`222` `.py` files, all <= `788` lines)
+│   ├── acquisition/          # Providers (`akshare`, `baostock`, `yahoo`, `tushare`, `stooq`, `custom_http`, `mock`), seeds, scheduler, CLI & task manager
+│   ├── alerts/               # 4-rule local Alert Engine & optional async pinned-SSRF Webhook delivery
+│   ├── analysis/             # Polars indicators, breadth, sectors, relative performance, vectorized backtest lab (`backtest.py` + `backtest_engine.py`), offline MD/HTML/PDF/CSV exporter (`report_exporter.py`), resample & adjustments
+│   ├── api/                  # FastAPI factory (`api.app:create_app`), `AppContainer` DI, SSE hubs (`MarketStreamHub`, `UnifiedJobsHub`), CSRF/auth/rate-limit & `/api/v1/*` routers
+│   ├── core/                 # Domain entities, error codes, bounded `executors`, `data_view`, `fx_service`, `metrics`, `secret_vault`, `audit_log`, `network_proxy`, `provider_url_guard` & `version.py` (`0.12.7`)
+│   ├── llm/                  # OpenAI-compatible async client (pooled HTTP + SSRF redirect guard), `FailoverCloudLLMClient`, local stub & owner-ACL secret store
+│   ├── models/               # 29-feature `QuantFeaturePipeline`, `LeakageGuard`, Conformal calibrator, 7+1 predictors, `WalkForwardArena`, Python/ONNX plugin AST/sandbox SDK & templates
+│   ├── news/                 # 6 authoritative news providers (`aihot` + 5 core), offline RRF semantic search, 5D AI analyzer & `event_study.py`
+│   ├── portfolio/            # Local `Decimal` ledger (`weighted_avg` / `fifo`), trade batch importer (`openpyxl`), historical NAV/TWR/XIRR, rebalance & append-only `paper_journal.py`
+│   ├── quality/              # Multi-market `TradingCalendar` (through 2028) & bar integrity validator
+│   └── storage/              # `CompositeStorageEngine` (Hot/Cold-64 ZSTD Parquet, `WriteQueue`, DuckDB RO, SQLite WAL `V1–V19` + `FTS5` + `paper_*` + `research_runs`)
+├── tests/                    # Domain-grouped offline security & unit test suites (`tests/security/`, `tests/unit/`)
+├── web/                      # React 19 + TypeScript + Tailwind v4 + Vite 8 + Vitest frontend (`0.12.7`, 17 split `types/` modules, lazy i18n chunks, 5-tab `InsightDock`, 8-tab Settings, `TaskDrawer`, `TradeImportModal`, `PortfolioNavCard`, `BacktestLabModal`, local `public/fonts/*.woff2`)
 ├── .dockerignore             # Minimal container context exclusions
-├── .env.example              # Verified 59-variable environment configuration template
-├── .gitattributes            # Cross-platform line-ending rules
-├── .gitignore                # Excludes `.cache/`, `data/`, `logs/`, `web/node_modules/`, `web/dist/`, `*.exe`
-├── Dockerfile                # Multi-stage Node 22 Alpine + Python 3.11-slim (`libgomp1`) container
-├── docker-compose.yml        # One-command containerized deployment (`market-insight-engine:0.7.7`)
+├── .env.example              # Verified 64-variable environment template + optional overrides
+├── .gitignore                # Excludes `.cache/`, `/data/`, `/logs/`, secrets, keys, DBs, `web/node_modules/`, `web/dist/`, `*.exe`
+├── CHANGELOG.md              # Full `v0.10.x`–`v0.12.7` change log
+├── Dockerfile                # Digest-pinned Node 22 Alpine + Python 3.11.9-slim (`libgomp1`), read-only app dirs
+├── docker-compose.yml        # Hardened loopback-default deployment (`market-insight-engine:0.12.7`)
 ├── LICENSE                   # MIT License
-├── MANIFEST.in               # Source distribution rules
-├── pyproject.toml            # Packaging metadata (`0.7.7`), Ruff, Mypy & Pytest configuration
+├── MANIFEST.in               # Source distribution rules (includes docs, UPGRADE.md & CHANGELOG.md)
+├── pyproject.toml            # Packaging metadata (`0.12.7`), Ruff, Mypy & Pytest/Coverage config
 ├── README.md                 # English documentation (this file)
 ├── README_CN.md              # Simplified Chinese documentation ([README_CN.md](README_CN.md))
-└── UPGRADE.md                # In-place upgrade (`0.6.8 -> 0.7.7`) & hot-customization guide
+└── UPGRADE.md                # In-place upgrade (`0.6.8 -> 0.12.7`), backup & rollback guide
 ```
 
 ---
@@ -377,16 +392,19 @@ Verified directly against `src/api/app.py` and `src/api/v1/*.py`:
 
 | Domain | Method & Path | Purpose |
 | :--- | :--- | :--- |
-| **System & Logs** | `GET /api/v1/system/health`, `GET /api/v1/system/info`, `GET /api/v1/system/overview` | Service health (`version: "0.7.7"`), environment diagnostics, catalog & bar summary |
+| **System & Logs** | `GET /api/v1/system/{health,auth-status,info,overview,metrics,diagnostics/quick-check,diagnostics/export}`, `POST/DELETE /api/v1/system/auth/session`, `POST /api/v1/system/cache/clear` | Service health (`version: "0.12.7"`), HttpOnly cookie auth session, observability metrics, redacted diagnostics bundle & multi-layer cache eviction |
+| **Jobs Center** | `GET /api/v1/jobs`, `GET /api/v1/jobs/events` | Unified active-first task snapshot & shared SSE broadcast hub across acquisition, training & prediction |
+| **Drawings & Alerts** | `GET/POST/DELETE /api/v1/market/drawings`, `GET/POST/PATCH/DELETE /api/v1/alerts/rules`, `GET /api/v1/alerts/events`, `GET/PUT /api/v1/alerts/webhook` | Case-sensitive chart drawing persistence (`1M` vs `1m`), 4-rule local alerts & optional global-off Webhook |
+| **Schedules & DQ** | `GET/PUT /api/v1/system/schedules`, `POST /api/v1/system/schedules/{job_id}/run`, `GET /api/v1/system/quality/{summary,reports}`, `GET /api/v1/system/quarantine`, `POST /api/v1/system/quarantine/{id}/{refetch,release,dismiss}` | Automated maintenance schedules, DQ inspection audit & quarantine re-fetch/release/dismiss workflow |
 | **System & Config** | `GET/PUT /api/v1/system/provider-config`, `GET /api/v1/system/logs`, `GET /api/v1/system/logs/stream`, `POST /api/v1/system/logs/export` | Sanitized data-source/proxy config, SSE log streaming & `.zip`/`.txt` diagnostics |
 | **Storage** | `GET /api/v1/system/storage/stats`, `POST /api/v1/system/storage/compact`, `POST /api/v1/system/storage/intraday/prune` | Tiered Parquet/SQLite metrics, HDD compaction & intraday LRU pruning |
 | **Market & FX** | `GET /api/v1/market/{profiles,securities,securities/counts,bars,quote,fx/rates}`, `POST /api/v1/market/intraday/fetch` | 6-market profiles, security catalog, OHLCV bars, quotes, 6-currency FX & intraday fetch |
-| **Catalog & Watchlist** | `GET/POST/DELETE /api/v1/market/watchlist`, `GET/PUT /api/v1/market/indices/config`, `GET /api/v1/market/indices/summary`, `POST /api/v1/market/securities/sync-catalog`, `GET /api/v1/market/securities/resolve`, `POST /api/v1/market/securities/register` | Watchlist CRUD, 6 TopBar index slots, online catalog sync & symbol resolution |
+| **Catalog & Watchlist** | `GET/POST/DELETE /api/v1/market/watchlist` (`?include_quotes=true`), `GET/PUT /api/v1/market/indices/config`, `GET /api/v1/market/indices/summary`, `POST /api/v1/market/securities/sync-catalog`, `GET /api/v1/market/securities/resolve`, `POST /api/v1/market/securities/register` | Watchlist CRUD & local D1 quote snapshots, Chrome-tab TopBar index strip (`0–20` items), online catalog sync & symbol resolution |
 | **Acquisition** | `GET /api/v1/acquisition/pools`, `POST /api/v1/acquisition/preflight`, `POST /api/v1/acquisition/tasks`, `GET /api/v1/acquisition/tasks/{task_id}/events` | Preset pools, Preflight ETA/lane estimates, async task lifecycle & live SSE progress |
-| **Analytics** | `GET /api/v1/analysis/{indicators,breadth,sectors,relative-performance}` | Vectorized technical indicators, breadth counts, sector rotation & relative return |
-| **ML & Forecasting** | `GET /api/v1/prediction/forecast`, `POST /api/v1/prediction/run`, `GET /api/v1/ml/plugins`, `POST /api/v1/ml/plugins/scan`, `POST /api/v1/ml/train`, `POST /api/v1/ml/arena/run`, `GET /api/v1/ml/arena/{leaderboard,export}` | `1D`–`20D` probabilistic forecasts, custom Python/ONNX plugin AST audit, model training & Arena export |
-| **News & LLM** | `GET /api/v1/news/{providers,config,status,items,events}`, `PUT /api/v1/news/{config,providers/{provider_id}}`, `POST /api/v1/news/{sync,test-source,brief,{news_id}/analyze}`, `GET/PUT/DELETE /api/v1/llm/config`, `POST /api/v1/llm/test-connection` | Keyless/keyed news ingestion, cached 5D AI analysis, daily briefs, chart events & dual-LLM config |
-| **Portfolio Ledger** | `GET/POST/PUT/DELETE /api/v1/portfolio/accounts`, `GET/POST/PUT/DELETE /api/v1/portfolio/trades`, `GET /api/v1/portfolio/{summary,export,risk-config}`, `PUT /api/v1/portfolio/{risk-config,alerts/{symbol}}`, `POST /api/v1/portfolio/health-brief` | Private accounts, chronological trades, FX valuation summary, CSV/JSON backup, risk thresholds, TP/SL alerts & AI Health Brief |
+| **Analytics & Backtest** | `GET /api/v1/analysis/{indicators,breadth,sectors,relative-performance,backtest/templates,backtest/runs/{run_id}}`, `POST /api/v1/analysis/{backtest/run,reports/export}` | Vectorized technical indicators, breadth counts, sector rotation, multi-symbol vectorized backtest w/ A-share limit/T+1 guards, `run_id` replay & offline MD/HTML/PDF/CSV report export |
+| **ML & Forecasting** | `GET /api/v1/prediction/{forecast,artifacts,walk-forward-report}`, `POST /api/v1/prediction/run`, `GET /api/v1/ml/{status,models,plugins}`, `GET /api/v1/ml/tasks/{task_id}/events`, `POST /api/v1/ml/{train,arena/run,models/prune,plugins/scan,plugins/{id}/trust,plugins/{id}/disable,plugins/{id}/self-test}`, `GET /api/v1/ml/arena/{leaderboard,export}` | Read-only `1D`–`20D` forecasts & unified model registry catalog, static AST scan, explicit SHA-256 trust & sandboxed self-test, async training/Arena w/ live SSE progress & pruning |
+| **News & Event Study** | `GET /api/v1/news/{providers,config,status,items,events,search,event-study,event-study/samples}`, `PUT /api/v1/news/{config,providers/{provider_id}}`, `POST /api/v1/news/{sync,test-source,brief,semantic-index/rebuild,{news_id}/analyze}`, `GET/PUT/DELETE /api/v1/llm/config`, `POST /api/v1/llm/test-connection` | Authoritative news ingestion, 100% offline FTS5 + `tfidf_svd` RRF hybrid search, Event Study (`T-1..T+5` CAR w/ symbol-calendar-first alignment), cached 5D AI analysis, daily briefs & dual-LLM config |
+| **Portfolio & Paper** | `GET/POST/PUT/DELETE /api/v1/portfolio/accounts`, `PATCH /api/v1/portfolio/accounts/{id}/cost-method`, `GET /api/v1/portfolio/accounts/{id}/nav`, `POST /api/v1/portfolio/accounts/{id}/rebalance`, `GET/POST/PUT/DELETE /api/v1/portfolio/trades`, `POST /api/v1/portfolio/trades/import/{parse,preview,commit}`, `GET/POST /api/v1/portfolio/paper/{state,signals,fills}`, `POST /api/v1/portfolio/paper/unfreeze`, `GET /api/v1/portfolio/{summary,export,risk-config}`, `PUT /api/v1/portfolio/{risk-config,alerts/{symbol}}`, `POST /api/v1/portfolio/health-brief` | Private accounts (`weighted_avg` / `fifo`), historical NAV/TWR/XIRR, target rebalance/DCA, 2,000-row CSV/Excel trade batch import, append-only simulation journal (`is_simulation: true`), FX valuation summary, backup, risk thresholds & AI Health Brief |
 
 ---
 
@@ -425,19 +443,26 @@ assert not re.search(r"<script(?![^>]*\bsrc=)[^>]*>", html, re.I)
 assert pathlib.Path("web/dist/theme-init.js").exists()
 ```
 
-### Verified Offline Test & Gate Coverage (`0.7.7`)
+### `v0.12.x` & `v0.11.x` Release Highlights (Summary)
+* **`v0.12.7` (Coordinated Release, `UI21`–`UI22`)**: Adopted `useFormDraft` reducer for portfolio risk limits (`PortfolioPage.tsx`), added late-init & request-guard protection for `NewsLlmConfigForm` / `ProviderSettingsForm`, aligned trilingual dictionaries (`1,865` keys, `0` placeholder mismatches), fixed relative-UTC date fixture in `test_alerts_and_backtest.py`, and synchronized release version **`0.12.7`** across Python, Web, Docker, and docs (SQLite Schema remains **`V19`**, zero migrations).
+* **`v0.12.1`–`v0.12.6` (Correctness, Async Consistency & UX Hardening)**: Unified portfolio account scope & immutable import snapshots, single-mapping delta tones, `createRequestGuard` + `AbortSignal` async isolation across Market/Prediction/Event Study/i18n, authoritative unified job counts & 3-state close guard, command palette keyboard/mouse/IME parity, hysteresis responsive layout (`1179/1180px`) & focus mode, 5 onboarding states, dual-layer Canvas rendering (hover never rebuilds base layer), acquisition preflight revision locks, 50-row semantic import table / 250-row logs window, portfolio drilldown & optional amount masking, prediction provenance & frozen backtest diff, and news/event-study round-trip state.
+* **`v0.11.1`–`v0.11.6` (Zero-Trust Security, `V19` Paper Journal & Hardened Packaging)**: Pure-AST scan + explicit SHA-256 trust + isolated subprocess plugin sandbox, DNS-rebinding pinned SSRF guard, `MIE_VAULT_MASTER_KEY`, SQLite `V18 -> V19` append-only `paper_*` simulation journal & `research_runs`, `open_to_open` 1D target mode & Wilder RSI/Sortino alignment, `UnifiedJobsHub` real-time snapshot versioning, lazy i18n chunks, `ruff`/`mypy --strict` zero errors, SHA-256 pinned Python embeddable builder, and hardened read-only Docker Compose defaults.
+* **Earlier `v0.9.x` Milestones**: Secret Vault (DPAPI/Keyring), read-only share mode, PIN lock, SSE market stream, 4-rule Alert Engine, Event Study, offline `tfidf_svd`+FTS5 RRF hybrid search, and CVD colorblind-safe theme are documented in [`docs/UX_CHANGES_0.9.x.md`](docs/UX_CHANGES_0.9.x.md) and [`CHANGELOG.md`](CHANGELOG.md).
 
-* **Backend Lint & Type Check**: `ruff check config src desktop tests scripts` (0 issues); `mypy config src desktop` strict type check across 134 source files (0 issues).
-* **Offline Test Suite**: `pytest tests/ -m "not live" --no-cov` covers **283** deterministic offline unit & security tests across 55 test files (`tests/security/*` & `tests/unit/*`, including canary zero-leakage privacy audit, offline graceful fallback, 1D/5D/10D/20D forecast calibration, dual-LLM failover triage, and Decimal portfolio replay). *Note: `@pytest.mark.live` network tests are excluded in default offline CI runs.*
-* **Frontend Gates**: `npx tsc --noEmit` (0 errors), `vitest run` (`15` test files, `52` passed unit tests), `vite build` & external `theme-init.js` CSP verification (`CSP_OK`).
+### Verified Offline Test & Gate Coverage (`0.12.7`)
+
+* **Backend Lint & Type Check**: `ruff check config src desktop tests scripts --no-fix` (`0` issues); `mypy --strict --explicit-package-bases config src desktop` (`0` issues across **236** source files).
+* **Offline Test Suite**: `pytest tests/unit tests/security -m "not live" --no-cov -q --tb=short` → **503/503 passed** (initial run `502 passed, 1 failed` due to hardcoded date `2026-12-10` aging out of `AlertEngine._read_recent_bars`'s 20-day window on `2026-12-30`; fixed to relative UTC date and re-verified `20/20` targeted pass), `1` upstream warning (`StarletteDeprecationWarning`). *Note: live network tests marked `live` are excluded in offline runs.*
+* **Frontend Gates**: `npm run typecheck` (`0` errors), `vitest run` (**29** test files, **214** passed, `1.18s`), `vite build` & external `theme-init.js` CSP verification (`CSP_OK`, default `zh-CN` entry 7-asset gzip **`230,430` B** ≤ `235,000` B, headroom **`4,570` B**; `App.tsx` = **379 lines**).
+* **Desktop, Portable & Compose Smoke**: `python -m desktop --self-test` (`SELF_TEST_OK`), `scripts/build_portable_release.py --dry-run` (`DRY_RUN_OK version=0.12.7`, zero writes), and `docker compose config --quiet` (`COMPOSE_CONFIG_OK`).
 
 ---
 
 ## 15. Known Limitations & Engineering Boundaries
 
-* **Single Upstream Channel for TW / JP / KR**: Equities and indices in `TW`, `JP`, and `KR` currently rely solely on `YahooFinanceProvider` (with mock blocked outside `development`/`test` and offline catalog fallback only). Adding redundant local exchange adapters for those markets is planned for future releases.
-* **Cloud-Only LLM Execution in `0.7.x`**: `0.7.2`–`0.7.7` support cloud OpenAI-compatible gateways only; `provider_type="local"` (`ollama`/`vllm`) is reserved via `LocalLLMClientStub` and returns HTTP `422`.
-* **Portfolio Equity-Curve Replay**: Portfolio summary and ledger track exact multi-currency cash, realized/unrealized P&L, dividends, allocation ratios, and soft concentration/TP-SL warnings; historical mark-to-market daily portfolio NAV curve rendering is outside `0.7.7` scope.
+* **Multi-Active Failover for TW / JP / KR**: Equities and indices in `TW`, `JP`, and `KR` support configurable failover across `YahooFinanceProvider`, `StooqProvider` (daily CSV backup), and `CustomHttpProvider` (HTTPS JSON/CSV templates guarded by DNS-rebinding pinned-IP SSRF protection). Real-time intraday bars remain dependent on upstream support.
+* **Cloud-Only LLM Execution**: Supports cloud OpenAI-compatible gateways only; `provider_type="local"` (`ollama`/`vllm`) is reserved via `LocalLLMClientStub` and returns HTTP `422`.
+* **Portfolio Equity & Backtest Basis**: Historical portfolio NAV replay (`TWR` / `XIRR`), `FIFO` vs `weighted_avg` accounting, and vectorized multi-symbol strategy backtesting run locally on `DataView(adj_type="qfq")` bars and offline SQLite ledgers without transmitting holdings externally.
 * **Market Breadth & Survivorship Caveat**: Market breadth and offline catalog scans depend on bundled/synced active security rosters (`cn_a_catalog_seed.json.gz` & `global_catalog_seed.json.gz`) and display an explicit survivorship-bias notice in the UI.
 * **Loopback Security Model**: Default access relies on `127.0.0.1` loopback binding, `TrustedHost`, and CSRF `Origin`/`Sec-Fetch-Site` validation rather than user login accounts; do not publish ports directly to untrusted networks without external reverse-proxy authentication.
 
@@ -449,7 +474,8 @@ assert pathlib.Path("web/dist/theme-init.js").exists()
 * **Research Disclaimer**: Market Insight Engine is strictly an engineering and quantitative data workbench. Data quality, upstream availability, forecasts, news sentiment scores, and AI portfolio health briefs are informational only and **do not constitute financial, tax, legal, or investment advice**. Use at your own risk.
 * **Related Documents**:
   * [README_CN.md](README_CN.md) — Simplified Chinese documentation
-  * [UPGRADE.md](UPGRADE.md) — In-place upgrade guide (`0.6.8 -> 0.7.7`) & hot-customization instructions
+  * [UPGRADE.md](UPGRADE.md) — In-place upgrade, backup & rollback guide (`0.6.8 -> 0.12.7`)
+  * [CHANGELOG.md](CHANGELOG.md) — Release history across `v0.10.x`, `v0.11.x`, and `v0.12.x` (`v0.12.7`)
   * [docs/CUSTOM_MODEL_PLUGIN_SDK_CN.md](docs/CUSTOM_MODEL_PLUGIN_SDK_CN.md) — Python AST-audited SDK & ONNX custom predictor plugin guide
   * [.env.example](.env.example) — Environment variable template
   * [pyproject.toml](pyproject.toml) — Package metadata, scripts, and tooling configuration

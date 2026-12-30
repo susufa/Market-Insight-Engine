@@ -15,7 +15,6 @@ Security & Resilience Guarantees:
 
 from __future__ import annotations
 
-import ast
 import hashlib
 import importlib.util
 import json
@@ -23,20 +22,37 @@ import sys
 import threading
 from abc import ABC, abstractmethod
 from collections.abc import Callable
-from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, TypeVar
 from uuid import uuid4
 
 import numpy as np
-import polars as pl
 from pydantic import BaseModel, Field, field_validator
 
 from config import get_settings
 from core.security import resolve_safe_path, sanitize_path_component
 from core.version import APP_VERSION
-from models.artifact_security import atomic_write_text, compute_sha256_file, safe_read_bytes
+from models.artifact_security import (
+    atomic_write_text,
+    compute_sha256_bytes,
+    compute_sha256_file,
+    load_json_payload,
+    save_json_payload,
+)
+from models.plugin_ast import (
+    PluginASTAuditor,
+    PluginAuditError,
+    PluginExecutionError,
+    PluginExecutionTimeoutError,
+)
+from models.plugin_ast import (
+    _extract_plugin_metadata_from_ast as _extract_meta_ast_impl,
+)
+from models.plugin_sandbox import (
+    run_in_subprocess_sandbox,
+    verify_plugin_bytes_for_execution,
+)
 from models.predictors.base import QuantPredictorAdapter
 from models.predictors.onnx_predictor import (
     ONNXSequencePredictor,
@@ -50,84 +66,6 @@ _TEMPLATE_FILENAME = "example_momentum_plugin.py.template"
 _SOURCE_TEMPLATE_PATH = (
     Path(__file__).resolve().parent / "templates" / _TEMPLATE_FILENAME
 )
-
-_FORBIDDEN_MODULES: frozenset[str] = frozenset(
-    {
-        "os",
-        "sys",
-        "subprocess",
-        "shutil",
-        "ctypes",
-        "winreg",
-        "socket",
-        "importlib",
-        "pty",
-        "fcntl",
-        "resource",
-        "multiprocessing",
-        "urllib",
-        "http",
-        "requests",
-        "httpx",
-        "pickle",
-        "marshal",
-        "shelve",
-        "dill",
-        "cloudpickle",
-        "builtins",
-    }
-)
-
-_FORBIDDEN_BUILTIN_CALLS: frozenset[str] = frozenset(
-    {
-        "eval",
-        "exec",
-        "compile",
-        "__import__",
-        "open",
-        "breakpoint",
-    }
-)
-
-_FORBIDDEN_DANGEROUS_ATTRS: frozenset[str] = frozenset(
-    {
-        "system",
-        "popen",
-        "remove",
-        "unlink",
-        "rmdir",
-        "removedirs",
-        "rmtree",
-        "execv",
-        "execl",
-        "execve",
-        "spawnl",
-        "spawnv",
-        "load_library",
-        "cdll",
-        "windll",
-        "__subclasses__",
-        "__globals__",
-        "__builtins__",
-        "__code__",
-        "__closure__",
-        "__import__",
-        "__loader__",
-    }
-)
-
-
-class PluginAuditError(ValueError):
-    """Raised when a custom Python plugin fails static AST security or contract audit."""
-
-
-class PluginExecutionTimeoutError(TimeoutError):
-    """Raised when custom plugin loading, fitting, or inference exceeds configured timeout."""
-
-
-class PluginExecutionError(RuntimeError):
-    """Raised when a verified custom plugin raises an unhandled exception at runtime."""
-
 
 class PluginMetadata(BaseModel):
     """Metadata descriptor returned by `CustomPredictorPlugin.metadata()`."""
@@ -182,225 +120,6 @@ class CustomPredictorPlugin(ABC):
     @abstractmethod
     def predict(self, panel_df: Any, horizon: int) -> PluginPrediction | dict[str, Any]:
         """Predict next-horizon expected return strictly from causal inputs (`<= T`)."""
-
-
-@dataclass(frozen=True)
-class ASTViolation:
-    line: int
-    symbol: str
-    reason: str
-
-
-@dataclass(frozen=True)
-class ASTAuditResult:
-    passed: bool
-    plugin_class_name: str | None
-    violations: list[ASTViolation]
-
-    @property
-    def first_error(self) -> str | None:
-        if not self.violations:
-            return None
-        v = self.violations[0]
-        return f"{v.reason} (line {v.line})" if v.line > 0 else v.reason
-
-
-def _dotted_name(node: ast.AST) -> str:
-    if isinstance(node, ast.Name):
-        return node.id
-    if isinstance(node, ast.Attribute):
-        prefix = _dotted_name(node.value)
-        return f"{prefix}.{node.attr}" if prefix else node.attr
-    return ""
-
-
-class PluginASTAuditor:
-    """Strict AST static security & signature validator for custom Python plugins."""
-
-    def audit_source(self, source: str, *, filename: str = "<plugin>") -> ASTAuditResult:
-        try:
-            tree = ast.parse(source, filename=filename)
-        except SyntaxError as exc:
-            return ASTAuditResult(
-                passed=False,
-                plugin_class_name=None,
-                violations=[
-                    ASTViolation(
-                        line=int(exc.lineno or 1),
-                        symbol="SyntaxError",
-                        reason=f"Syntax error in plugin source: {exc.msg}",
-                    )
-                ],
-            )
-
-        violations: list[ASTViolation] = []
-        imported_aliases: dict[str, str] = {}
-
-        # First collect explicit dangerous calls & attributes (ordered cleanly by line)
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Call):
-                if isinstance(node.func, ast.Name) and node.func.id in _FORBIDDEN_BUILTIN_CALLS:
-                    violations.append(
-                        ASTViolation(
-                            line=int(getattr(node, "lineno", 1)),
-                            symbol=node.func.id,
-                            reason=f"Forbidden builtin call '{node.func.id}' blocked by AST audit",
-                        )
-                    )
-                elif isinstance(node.func, ast.Attribute):
-                    full = _dotted_name(node.func)
-                    attr = node.func.attr
-                    if attr in _FORBIDDEN_DANGEROUS_ATTRS:
-                        violations.append(
-                            ASTViolation(
-                                line=int(getattr(node, "lineno", 1)),
-                                symbol=full or attr,
-                                reason=(
-                                    f"Forbidden call '{full or attr}' blocked by AST audit"
-                                ),
-                            )
-                        )
-                if (
-                    isinstance(node.func, ast.Name)
-                    and node.func.id == "getattr"
-                    and len(node.args) >= 2
-                    and isinstance(node.args[1], ast.Constant)
-                    and isinstance(node.args[1].value, str)
-                    and node.args[1].value in _FORBIDDEN_DANGEROUS_ATTRS
-                ):
-                    violations.append(
-                        ASTViolation(
-                            line=int(getattr(node, "lineno", 1)),
-                            symbol=f"getattr:{node.args[1].value}",
-                            reason=(
-                                f"Forbidden dynamic getattr '{node.args[1].value}' blocked by AST"
-                            ),
-                        )
-                    )
-            elif isinstance(node, ast.Attribute) and node.attr in {
-                "__subclasses__",
-                "__globals__",
-                "__builtins__",
-                "__code__",
-                "__closure__",
-                "__import__",
-                "__loader__",
-            }:
-                violations.append(
-                    ASTViolation(
-                        line=int(getattr(node, "lineno", 1)),
-                        symbol=node.attr,
-                        reason=f"Forbidden reflection attribute '{node.attr}' blocked by AST audit",
-                    )
-                )
-
-        # Inspect imports
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    root_mod = alias.name.split(".", 1)[0]
-                    if alias.asname:
-                        imported_aliases[alias.asname] = alias.name
-                    if root_mod in _FORBIDDEN_MODULES:
-                        violations.append(
-                            ASTViolation(
-                                line=int(getattr(node, "lineno", 1)),
-                                symbol=alias.name,
-                                reason=f"Forbidden import '{alias.name}' blocked by AST audit",
-                            )
-                        )
-            elif isinstance(node, ast.ImportFrom):
-                mod_name = str(node.module or "")
-                root_mod = mod_name.split(".", 1)[0]
-                if root_mod in _FORBIDDEN_MODULES:
-                    for alias in node.names:
-                        target_sym = f"{mod_name}.{alias.name}" if mod_name else alias.name
-                        violations.append(
-                            ASTViolation(
-                                line=int(getattr(node, "lineno", 1)),
-                                symbol=target_sym,
-                                reason=f"Forbidden import '{target_sym}' blocked by AST audit",
-                            )
-                        )
-
-        # Structural check: find non-empty subclass of CustomPredictorPlugin
-        plugin_cls_name: str | None = None
-        for node in tree.body:
-            if not isinstance(node, ast.ClassDef):
-                continue
-            inherits_plugin = any(
-                (isinstance(base, ast.Name) and base.id == "CustomPredictorPlugin")
-                or (isinstance(base, ast.Attribute) and base.attr == "CustomPredictorPlugin")
-                for base in node.bases
-            )
-            if not inherits_plugin:
-                continue
-
-            methods: dict[str, ast.FunctionDef] = {
-                item.name: item for item in node.body if isinstance(item, ast.FunctionDef)
-            }
-            missing = [m for m in ("metadata", "fit", "predict") if m not in methods]
-            if missing:
-                violations.append(
-                    ASTViolation(
-                        line=int(getattr(node, "lineno", 1)),
-                        symbol=node.name,
-                        reason=(
-                            f"Class '{node.name}' missing required methods: {', '.join(missing)}"
-                        ),
-                    )
-                )
-                continue
-
-            fit_args = len(methods["fit"].args.args)
-            pred_args = len(methods["predict"].args.args)
-            meta_args = len(methods["metadata"].args.args)
-            if meta_args < 1 or fit_args < 3 or pred_args < 3:
-                violations.append(
-                    ASTViolation(
-                        line=int(getattr(node, "lineno", 1)),
-                        symbol=node.name,
-                        reason=(
-                            f"Class '{node.name}' has invalid method signatures; expected "
-                            "metadata(self), fit(self, panel_df, horizon), "
-                            "predict(self, panel_df, horizon)"
-                        ),
-                    )
-                )
-                continue
-
-            plugin_cls_name = node.name
-            break
-
-        if plugin_cls_name is None and not violations:
-            violations.append(
-                ASTViolation(
-                    line=1,
-                    symbol="CustomPredictorPlugin",
-                    reason=(
-                        "Plugin must define a CustomPredictorPlugin subclass implementing "
-                        "metadata(self), fit(self, panel_df, horizon), and "
-                        "predict(self, panel_df, horizon)"
-                    ),
-                )
-            )
-
-        # Sort explicit call violations before module-level import violations when same cause
-        violations.sort(
-            key=lambda v: (
-                0 if "Forbidden call" in v.reason or "builtin" in v.reason else 1,
-                v.line,
-            )
-        )
-        return ASTAuditResult(
-            passed=len(violations) == 0 and plugin_cls_name is not None,
-            plugin_class_name=plugin_cls_name,
-            violations=violations,
-        )
-
-    def audit_file(self, py_path: Path) -> ASTAuditResult:
-        source = py_path.read_text(encoding="utf-8-sig")
-        return self.audit_source(source, filename=str(py_path))
 
 
 def run_plugin_with_timeout(
@@ -501,6 +220,51 @@ def ensure_example_template(custom_dir: Path) -> Path:
     return dest
 
 
+def _extract_plugin_metadata_from_ast(
+    source: str,
+    *,
+    class_name: str,
+    fallback_id: str,
+) -> PluginMetadata:
+    """Statically extract PluginMetadata literals via models.plugin_ast."""
+    res: PluginMetadata = _extract_meta_ast_impl(
+        source,
+        class_name=class_name,
+        fallback_id=fallback_id,
+        metadata_cls=PluginMetadata,
+    )
+    return res
+
+
+def _load_trust_map_sync(db_path: Path | None = None) -> dict[str, dict[str, Any]]:
+    """Read persisted `plugin_trust` table synchronously in read-only mode (fail-closed)."""
+    import sqlite3  # noqa: PLC0415
+
+    target_db = db_path or (get_settings().data_root / "meta.db")
+    if not target_db.is_file():
+        return {}
+    trust_map: dict[str, dict[str, Any]] = {}
+    try:
+        uri = f"file:{target_db.resolve().as_posix()}?mode=ro"
+        con = sqlite3.connect(uri, uri=True, timeout=2.0)
+        try:
+            cur = con.execute(
+                "SELECT plugin_id, sha256, status, trusted_at FROM plugin_trust;"
+            )
+            for row in cur.fetchall():
+                trust_map[str(row[0])] = {
+                    "plugin_id": str(row[0]),
+                    "sha256": str(row[1]),
+                    "status": str(row[2]),
+                    "trusted_at": str(row[3]) if row[3] else None,
+                }
+        finally:
+            con.close()
+    except Exception:
+        return {}
+    return trust_map
+
+
 def scan_custom_plugins(
     custom_dir: Path,
     *,
@@ -508,8 +272,10 @@ def scan_custom_plugins(
 ) -> dict[str, Any]:
     """
     Scan `custom_dir` (`data/models/custom/`) for Python SDK plugins (`*.py`) and
-    ONNX packages (`<dir>/manifest.json`), performing AST static safety audit & integrity checks.
+    ONNX packages (`<dir>/manifest.json`), performing pure static AST safety audit &
+    metadata extraction WITHOUT ever executing plugin code in-process.
     """
+    _ = timeout_seconds
     template_path = ensure_example_template(custom_dir)
     auditor = PluginASTAuditor()
     plugins: list[dict[str, Any]] = []
@@ -541,7 +307,10 @@ def scan_custom_plugins(
         if entry.is_file() and entry.suffix == ".py" and not entry.name.startswith("_"):
             try:
                 verified_py = resolve_safe_path(custom_dir, entry.name, allow_symlinks=False)
-                audit = auditor.audit_file(verified_py)
+                raw_bytes = verified_py.read_bytes()
+                file_sha = compute_sha256_bytes(raw_bytes)
+                source_txt = raw_bytes.decode("utf-8-sig")
+                audit = auditor.audit_source(source_txt, filename=str(verified_py))
                 if not audit.passed or audit.plugin_class_name is None:
                     first_v = audit.violations[0] if audit.violations else None
                     plugins.append(
@@ -558,15 +327,15 @@ def scan_custom_plugins(
                             "description": "",
                             "onnx_runtime_available": is_onnxruntime_available(),
                             "file_path": str(verified_py),
-                            "sha256": compute_sha256_file(verified_py),
+                            "sha256": file_sha,
                         }
                     )
                     continue
 
-                _, meta = _instantiate_python_plugin(
-                    verified_py,
+                meta = _extract_plugin_metadata_from_ast(
+                    source_txt,
                     class_name=audit.plugin_class_name,
-                    timeout_seconds=timeout_seconds,
+                    fallback_id=entry.stem,
                 )
                 if meta.plugin_id in seen_ids:
                     raise PluginAuditError(
@@ -587,7 +356,7 @@ def scan_custom_plugins(
                         "description": meta.description,
                         "onnx_runtime_available": is_onnxruntime_available(),
                         "file_path": str(verified_py),
-                        "sha256": compute_sha256_file(verified_py),
+                        "sha256": file_sha,
                     }
                 )
             except Exception as exc:
@@ -661,17 +430,20 @@ class CustomPythonPluginAdapter(QuantPredictorAdapter):
         timeout_seconds: float | None = None,
         horizon: int = 5,
         model_version: str = APP_VERSION,
+        custom_dir: Path | None = None,
+        trust_map: dict[str, dict[str, Any]] | None = None,
     ) -> None:
         self.plugin_id = sanitize_path_component(plugin_id, field_name="plugin_id")
         self.plugin_path = plugin_path
         self.class_name = class_name
         self.plugin_meta = meta
         self.timeout_seconds = timeout_seconds
+        self.custom_dir = custom_dir
+        self._explicit_trust_map = trust_map
         self.model_family = f"custom:{self.plugin_id}"
         self.model_name = f"custom_{self.plugin_id}"
         super().__init__(horizon=horizon, model_version=model_version)
         self.effective_family = self.model_family
-        self._plugin: CustomPredictorPlugin | None = None
         self._fit_state: dict[str, Any] = {}
         self._source_sha256: str = compute_sha256_file(plugin_path)
 
@@ -682,22 +454,46 @@ class CustomPythonPluginAdapter(QuantPredictorAdapter):
             "source_sha256": self._source_sha256[:16],
         }
 
-    def _ensure_plugin(self) -> CustomPredictorPlugin:
-        if self._plugin is None:
-            audit = PluginASTAuditor().audit_file(self.plugin_path)
-            if not audit.passed or audit.plugin_class_name is None:
-                raise PluginAuditError(
-                    f"Plugin '{self.plugin_id}' failed AST re-audit: {audit.first_error}"
-                )
-            inst, _ = _instantiate_python_plugin(
-                self.plugin_path,
-                class_name=audit.plugin_class_name,
-                timeout_seconds=self.timeout_seconds,
+    def _effective_custom_dir(self) -> Path:
+        return self.custom_dir or get_settings().custom_models_dir
+
+    def _load_and_verify_source(self) -> tuple[str, str]:
+        """Read plugin bytes once, enforce zero-trust SHA-256 & AST audit (zero in-process exec)."""
+        eff_dir = self._effective_custom_dir()
+        safe_name = sanitize_path_component(self.plugin_path.name, field_name="plugin_path")
+        verified_py = resolve_safe_path(eff_dir, safe_name, allow_symlinks=False)
+        raw_bytes = verified_py.read_bytes()
+        trust_map = (
+            self._explicit_trust_map
+            if self._explicit_trust_map is not None
+            else _load_trust_map_sync()
+        )
+        allowed, _t_status, current_sha, err_code = verify_plugin_bytes_for_execution(
+            self.plugin_id, raw_bytes, trust_map
+        )
+        if not allowed:
+            raise PluginAuditError(
+                f"Plugin '{self.plugin_id}' execution blocked ({err_code})."
             )
-            if self._fit_state:
-                inst.load_state(self._fit_state)
-            self._plugin = inst
-        return self._plugin
+        if self._source_sha256 and current_sha.lower() != self._source_sha256.lower():
+            raise PluginAuditError(
+                f"Plugin '{self.plugin_id}' SHA-256 mismatch against pinned artifact digest."
+            )
+        source_txt = raw_bytes.decode("utf-8-sig")
+        audit = PluginASTAuditor().audit_source(source_txt, filename=safe_name)
+        if not audit.passed or audit.plugin_class_name is None:
+            raise PluginAuditError(
+                f"Plugin '{self.plugin_id}' failed AST re-audit: {audit.first_error}"
+            )
+        self.class_name = audit.plugin_class_name
+        return source_txt, current_sha
+
+    def _eff_timeout(self) -> float:
+        return (
+            float(self.timeout_seconds)
+            if self.timeout_seconds is not None
+            else float(get_settings().ml_plugin_timeout_seconds)
+        )
 
     def fit_fold(
         self,
@@ -707,48 +503,65 @@ class CustomPythonPluginAdapter(QuantPredictorAdapter):
         feature_names: list[str],
     ) -> None:
         self.feature_names = list(feature_names)
-        plugin = self._ensure_plugin()
-        train_df = pl.DataFrame(
-            np.atleast_2d(np.asarray(X, dtype=float)),
-            schema=self.feature_names,
-        ).with_columns(pl.Series("forward_return", np.asarray(y, dtype=float)))
+        source_txt, current_sha = self._load_and_verify_source()
+        self._source_sha256 = current_sha
 
-        def _do_fit() -> dict[str, Any]:
-            res = plugin.fit(train_df, self.horizon)
-            if res is None:
-                return dict(getattr(plugin, "state_", {}) or {})
-            return dict(res)
-
-        raw_state = run_plugin_with_timeout(
-            _do_fit, timeout_seconds=self.timeout_seconds, op_name=f"fit:{self.plugin_id}"
+        x_arr = np.atleast_2d(np.asarray(X, dtype=float))
+        y_arr = np.asarray(y, dtype=float).reshape(-1, 1)
+        merged = np.hstack([x_arr, y_arr])
+        table = {
+            "columns": [*self.feature_names, "forward_return"],
+            "data": merged.tolist(),
+        }
+        res = run_in_subprocess_sandbox(
+            code=source_txt,
+            mode="fit",
+            class_name=self.class_name,
+            horizon=self.horizon,
+            payload=table,
+            timeout_seconds=self._eff_timeout(),
         )
-        # Validate pure JSON compatibility cleanly (zero pickle)
-        self._fit_state = json.loads(json.dumps(raw_state))
-        plugin.load_state(self._fit_state)
+        if res.timed_out:
+            raise PluginExecutionTimeoutError(
+                res.error or f"Plugin fit '{self.plugin_id}' timed out."
+            )
+        if not res.ok:
+            raise PluginExecutionError(
+                res.error or f"Plugin fit '{self.plugin_id}' failed."
+            )
+        self._fit_state = json.loads(json.dumps(res.output or {}))
 
     def predict_raw(self, X: np.ndarray) -> np.ndarray:
-        plugin = self._ensure_plugin()
+        source_txt, _sha = self._load_and_verify_source()
         arr = np.atleast_2d(np.asarray(X, dtype=float))
-        pred_df = pl.DataFrame(arr, schema=self.feature_names)
-        n_rows = arr.shape[0]
-
-        def _do_pred() -> np.ndarray:
-            res = plugin.predict(pred_df, self.horizon)
-            vec = _extract_predictions_array(res, n_rows)
-            if vec is not None:
-                return vec
-            # Scalar-only plugin fallback: evaluate strict causal prefix rows `0..i`
-            out = np.zeros(n_rows, dtype=float)
-            for row_i in range(n_rows):
-                sub = pred_df.slice(0, row_i + 1)
-                sub_res = plugin.predict(sub, self.horizon)
-                sub_vec = _extract_predictions_array(sub_res, 1)
-                out[row_i] = float(sub_vec[0]) if sub_vec is not None else 0.0
-            return out
-
-        return run_plugin_with_timeout(
-            _do_pred, timeout_seconds=self.timeout_seconds, op_name=f"predict:{self.plugin_id}"
+        table = {
+            "columns": list(self.feature_names),
+            "data": arr.tolist(),
+        }
+        res = run_in_subprocess_sandbox(
+            code=source_txt,
+            mode="predict",
+            class_name=self.class_name,
+            horizon=self.horizon,
+            payload=table,
+            fit_state=self._fit_state,
+            timeout_seconds=self._eff_timeout(),
         )
+        if res.timed_out:
+            raise PluginExecutionTimeoutError(
+                res.error or f"Plugin predict '{self.plugin_id}' timed out."
+            )
+        if not res.ok:
+            raise PluginExecutionError(
+                res.error or f"Plugin predict '{self.plugin_id}' failed."
+            )
+        vec = np.asarray([float(v) for v in (res.output or [])], dtype=float)
+        if len(vec) != arr.shape[0]:
+            raise PluginExecutionError(
+                f"Plugin '{self.plugin_id}' returned {len(vec)} predictions "
+                f"for {arr.shape[0]} rows."
+            )
+        return np.asarray(np.where(np.isfinite(vec), vec, 0.0), dtype=float)
 
     def raw_feature_importances(self) -> np.ndarray:
         return np.ones(max(1, len(self.feature_names)), dtype=float)
@@ -766,35 +579,50 @@ class CustomPythonPluginAdapter(QuantPredictorAdapter):
 
     def _save_model_payload(self, directory: Path) -> str:
         safe_id = sanitize_path_component(self.plugin_id, field_name="plugin_id")
+        safe_plugin_filename = sanitize_path_component(
+            self.plugin_path.name, field_name="plugin_path"
+        )
         fname = f"custom_{safe_id}_{self.model_version}.json"
-        target = Path(resolve_safe_path(directory, fname, allow_symlinks=False))
         payload = {
             "serialization_format": self.serialization_format,
             "plugin_id": self.plugin_id,
-            "plugin_path": str(self.plugin_path),
+            "plugin_path": safe_plugin_filename,
             "class_name": self.class_name,
             "metadata": self.plugin_meta.model_dump(mode="json"),
             "fit_state": self._fit_state,
             "source_sha256": self._source_sha256,
         }
-        atomic_write_text(
-            target,
-            json.dumps(payload, indent=2, ensure_ascii=False),
-            allowed_root=directory,
-        )
-        return fname
+        return save_json_payload(directory, fname, payload, indent=2, ensure_ascii=False)
 
     def _load_model_payload(self, directory: Path, primary_filename: str) -> None:
-        target = Path(resolve_safe_path(directory, primary_filename, allow_symlinks=False))
-        data = json.loads(safe_read_bytes(target, allowed_root=directory).decode("utf-8"))
-        self.plugin_id = str(data["plugin_id"])
-        self.plugin_path = Path(str(data["plugin_path"]))
+        data = load_json_payload(directory, primary_filename)
+        self.plugin_id = sanitize_path_component(str(data["plugin_id"]), field_name="plugin_id")
+        raw_plugin_path = str(data.get("plugin_path") or "").strip()
+        if (
+            not raw_plugin_path
+            or "/" in raw_plugin_path
+            or "\\" in raw_plugin_path
+            or ":" in raw_plugin_path
+            or ".." in raw_plugin_path
+            or Path(raw_plugin_path).is_absolute()
+        ):
+            raise PluginAuditError(
+                "Serialized plugin_path must be a relative filename inside custom models dir."
+            )
+        safe_name = sanitize_path_component(raw_plugin_path, field_name="plugin_path")
+        eff_dir = self._effective_custom_dir()
+        resolved_path = resolve_safe_path(eff_dir, safe_name, allow_symlinks=False)
+        expected_sha = str(data.get("source_sha256") or "").strip().lower()
+        if not expected_sha:
+            raise PluginAuditError(
+                f"Serialized plugin '{self.plugin_id}' is missing required source_sha256."
+            )
+        self.plugin_path = resolved_path
         self.class_name = str(data["class_name"])
         self.plugin_meta = PluginMetadata.model_validate(data["metadata"])
         self._fit_state = dict(data.get("fit_state", {}))
-        self._source_sha256 = str(data.get("source_sha256", ""))
-        self._plugin = None
-        self._ensure_plugin()
+        self._source_sha256 = expected_sha
+        self._load_and_verify_source()
 
 
 def resolve_custom_predictor(
@@ -804,8 +632,9 @@ def resolve_custom_predictor(
     horizon: int = 5,
     model_version: str = APP_VERSION,
     timeout_seconds: float | None = None,
+    trust_map: dict[str, dict[str, Any]] | None = None,
 ) -> QuantPredictorAdapter:
-    """Resolve `custom:<plugin_id>` cleanly into an audited Python SDK or ONNX adapter."""
+    """Resolve `custom:<plugin_id>` into a zero-trust sandboxed Python SDK or ONNX adapter."""
     raw = str(family_or_id).strip()
     pid = raw[7:] if raw.lower().startswith("custom:") else raw
     clean_pid = sanitize_path_component(pid, field_name="plugin_id")
@@ -831,16 +660,29 @@ def resolve_custom_predictor(
             model_version=model_version,
         )
 
-    py_path = Path(str(match["file_path"]))
-    audit = PluginASTAuditor().audit_file(py_path)
+    py_path = resolve_safe_path(
+        custom_dir, Path(str(match["file_path"])).name, allow_symlinks=False
+    )
+    raw_bytes = py_path.read_bytes()
+    eff_trust = trust_map if trust_map is not None else _load_trust_map_sync()
+    allowed, _t_status, _sha, err_code = verify_plugin_bytes_for_execution(
+        clean_pid, raw_bytes, eff_trust
+    )
+    if not allowed:
+        raise PluginAuditError(
+            f"Custom plugin '{clean_pid}' execution blocked ({err_code}). "
+            "Trust the plugin SHA-256 before loading or training."
+        )
+    source_txt = raw_bytes.decode("utf-8-sig")
+    audit = PluginASTAuditor().audit_source(source_txt, filename=py_path.name)
     if not audit.passed or audit.plugin_class_name is None:
         raise PluginAuditError(
             f"Custom plugin '{clean_pid}' failed AST audit: {audit.first_error}"
         )
-    _, meta = _instantiate_python_plugin(
-        py_path,
+    meta = _extract_plugin_metadata_from_ast(
+        source_txt,
         class_name=audit.plugin_class_name,
-        timeout_seconds=timeout_seconds,
+        fallback_id=clean_pid,
     )
     return CustomPythonPluginAdapter(
         plugin_id=meta.plugin_id,
@@ -850,8 +692,24 @@ def resolve_custom_predictor(
         timeout_seconds=timeout_seconds,
         horizon=horizon,
         model_version=model_version,
+        custom_dir=custom_dir,
+        trust_map=trust_map,
     )
 
 
 def compute_plugin_payload_digest(raw_payload: bytes) -> str:
     return hashlib.sha256(raw_payload).hexdigest()
+
+__all__ = [
+    "PluginASTAuditor",
+    "PluginAuditError",
+    "PluginExecutionError",
+    "PluginExecutionTimeoutError",
+    "CustomPredictorPlugin",
+    "CustomPythonPluginAdapter",
+    "PluginMetadata",
+    "PluginPrediction",
+    "ensure_example_template",
+    "resolve_custom_predictor",
+    "scan_custom_plugins",
+]

@@ -1,6 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ArrowLeft,
   ArrowDownToLine,
   Check,
   Copy,
@@ -9,7 +8,6 @@ import {
   PauseCircle,
   PlayCircle,
   RefreshCw,
-  ScrollText,
   Search,
   Trash2,
 } from 'lucide-react';
@@ -23,6 +21,7 @@ interface LogsPageProps {
 }
 
 const MAX_LOG_ROWS = 1500;
+const LOG_RENDER_WINDOW = 250;
 
 type LevelFilter = 'ALL' | 'INFO' | 'WARNING' | 'ERROR';
 type ModuleFilter = 'all' | SystemLogModule;
@@ -77,7 +76,7 @@ function renderHighlighted(text: string, needle: string): React.ReactNode {
 }
 
 export const LogsPage: React.FC<LogsPageProps> = ({
-  onBackToMarket,
+  onBackToMarket: _onBackToMarket,
 }) => {
   const { locale, t } = useI18n();
   const [entries, setEntries] = useState<SystemLogEntry[]>([]);
@@ -92,31 +91,37 @@ export const LogsPage: React.FC<LogsPageProps> = ({
   const [searchQuery, setSearchQuery] = useState('');
   const [clearedAfterId, setClearedAfterId] = useState(0);
   const [autoScroll, setAutoScroll] = useState(true);
-  const [streamStatus, setStreamStatus] = useState<
-    'connecting' | 'live' | 'reconnecting' | 'error'
-  >('connecting');
+  const [pendingWhilePaused, setPendingWhilePaused] = useState(0);
+  const [renderWindow, setRenderWindow] = useState(LOG_RENDER_WINDOW);
   const [notice, setNotice] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [exporting, setExporting] = useState(false);
 
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const seenIdsRef = useRef<Set<number>>(new Set());
+  const mountedRef = useRef(true);
+  const autoScrollRef = useRef(true);
+  autoScrollRef.current = autoScroll;
 
   const loadSnapshot = useCallback(async () => {
     try {
       const res = await fetchSystemLogs({ limit: 500, suppressAuthEvent: true });
+      if (!mountedRef.current) return;
       const seen = new Set<number>();
       for (const item of res.items) seen.add(item.id);
       seenIdsRef.current = seen;
       setEntries(res.items.slice(-MAX_LOG_ROWS));
       setCounts(res.counts);
+      setNotice(null);
     } catch (err) {
-      const friendly = parseApiError(err);
-      setNotice(friendly.message);
+      if (!mountedRef.current) return;
+      const friendly = parseApiError(err, locale);
+      setNotice((prev) => (prev === friendly.message ? prev : friendly.message));
     }
-  }, []);
+  }, [locale]);
 
   useEffect(() => {
+    mountedRef.current = true;
     seenIdsRef.current.clear();
     void loadSnapshot();
 
@@ -138,13 +143,19 @@ export const LogsPage: React.FC<LogsPageProps> = ({
           ALL: (prev.ALL ?? 0) + 1,
           [entry.level]: (prev[entry.level] ?? 0) + 1,
         }));
+        if (!autoScrollRef.current) {
+          setPendingWhilePaused((n) => n + 1);
+        }
       },
       (status) => {
-        setStreamStatus(status);
+        if (status === 'live') {
+          setNotice(null);
+        }
       },
     );
 
     return () => {
+      mountedRef.current = false;
       unsub();
     };
   }, [loadSnapshot]);
@@ -166,13 +177,22 @@ export const LogsPage: React.FC<LogsPageProps> = ({
     });
   }, [entries, clearedAfterId, levelFilter, moduleFilter, searchQuery]);
 
+  const renderedEntries = useMemo(
+    () =>
+      visibleEntries.length > renderWindow
+        ? visibleEntries.slice(visibleEntries.length - renderWindow)
+        : visibleEntries,
+    [visibleEntries, renderWindow],
+  );
+  const hiddenEarlierCount = Math.max(0, visibleEntries.length - renderedEntries.length);
+
   // Auto-follow newest log lines when enabled
   useEffect(() => {
     if (!autoScroll) return;
     const el = viewportRef.current;
     if (!el) return;
     el.scrollTop = el.scrollHeight;
-  }, [visibleEntries, autoScroll]);
+  }, [renderedEntries, autoScroll]);
 
   const handleViewportScroll = () => {
     const el = viewportRef.current;
@@ -182,11 +202,13 @@ export const LogsPage: React.FC<LogsPageProps> = ({
       setAutoScroll(false);
     } else if (distanceFromBottom <= 12 && !autoScroll) {
       setAutoScroll(true);
+      setPendingWhilePaused(0);
     }
   };
 
   const jumpToBottom = () => {
     setAutoScroll(true);
+    setPendingWhilePaused(0);
     const el = viewportRef.current;
     if (el) el.scrollTop = el.scrollHeight;
   };
@@ -194,6 +216,8 @@ export const LogsPage: React.FC<LogsPageProps> = ({
   const handleClearView = () => {
     const maxId = entries.reduce((acc, cur) => Math.max(acc, cur.id), clearedAfterId);
     setClearedAfterId(maxId);
+    setPendingWhilePaused(0);
+    setRenderWindow(LOG_RENDER_WINDOW);
     setNotice(t('logs.clearNotice'));
   };
 
@@ -264,49 +288,9 @@ export const LogsPage: React.FC<LogsPageProps> = ({
   return (
     <section className="logs-page" aria-label={t('logs.aria')}>
       <div className="logs-toolbar">
-        <div className="flex flex-wrap items-center gap-2.5">
-          <button
-            type="button"
-            className="moss-pill"
-            onClick={onBackToMarket}
-            title={t('logs.backTitle')}
-          >
-            <ArrowLeft size={11} />
-            <span>{t('logs.backBtn')}</span>
-          </button>
-
-          <div className="flex items-center gap-2">
-            <ScrollText size={15} style={{ color: 'var(--accent)' }} />
-            <div className="flex flex-col">
-              <span className="eyebrow">{t('logs.eyebrow')}</span>
-              <span className="text-[0.8rem] font-semibold text-[var(--ink)]">
-                {t('logs.title')}
-              </span>
-            </div>
-          </div>
-
-          <span className="moss-pill">
-            <span
-              className={
-                'led ' +
-                (streamStatus === 'live'
-                  ? 'led--live'
-                  : streamStatus === 'error'
-                    ? 'led--off'
-                    : 'led--warn')
-              }
-            />
-            <span>
-              {streamStatus === 'live'
-                ? t('logs.sseLive')
-                : streamStatus === 'reconnecting'
-                  ? t('logs.sseReconnecting')
-                  : streamStatus === 'error'
-                    ? t('logs.sseError')
-                    : t('logs.sseConnecting')}
-            </span>
-          </span>
-        </div>
+        <h1 className="text-[0.95rem] font-semibold text-[var(--ink)]">
+          {t('logs.title')}
+        </h1>
 
         <div className="flex flex-wrap items-center gap-1.5">
 
@@ -320,9 +304,18 @@ export const LogsPage: React.FC<LogsPageProps> = ({
           </button>
 
           {!autoScroll && (
-            <button type="button" className="moss-pill" onClick={jumpToBottom}>
+            <button
+              type="button"
+              className="moss-pill"
+              data-testid="logs-resume-new-btn"
+              onClick={jumpToBottom}
+            >
               <ArrowDownToLine size={11} />
-              <span>{t('logs.jumpBottom')}</span>
+              <span>
+                {pendingWhilePaused > 0
+                  ? t('logs.resumeWithNew', { count: pendingWhilePaused })
+                  : t('logs.jumpBottom')}
+              </span>
             </button>
           )}
 
@@ -364,7 +357,7 @@ export const LogsPage: React.FC<LogsPageProps> = ({
               onClick={() => setLevelFilter(opt.id)}
             >
               <span>{opt.label}</span>
-              <span className="num text-[0.58rem] text-[var(--ink-faint)]">
+              <span className="num text-[0.75rem] text-[var(--ink-faint)]">
                 {counts[opt.id] ?? 0}
               </span>
             </button>
@@ -392,7 +385,7 @@ export const LogsPage: React.FC<LogsPageProps> = ({
           />
           <input
             type="text"
-            className="input pl-7 py-1 text-[0.7rem]"
+            className="input pl-7 py-1 text-[length:var(--text-xs)]"
             placeholder={t('logs.searchPlaceholder')}
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
@@ -401,7 +394,7 @@ export const LogsPage: React.FC<LogsPageProps> = ({
       </div>
 
       {notice && (
-        <div className="note note--info flex items-center justify-between gap-2 px-3 py-1.5 text-[0.68rem]">
+        <div className="note note--info selectable flex items-center justify-between gap-2 px-3 py-1.5 text-[length:var(--text-xs)]">
           <span>{notice}</span>
           <button
             type="button"
@@ -414,30 +407,58 @@ export const LogsPage: React.FC<LogsPageProps> = ({
       )}
 
       <div
+        className="flex flex-wrap items-center justify-between gap-2 px-1 text-[length:var(--text-xs)] text-[var(--ink-faint)] num"
+        data-testid="logs-meta-bar"
+      >
+        <span>
+          {t('logs.retentionSummary', {
+            visible: visibleEntries.length,
+            retained: entries.length,
+            cap: MAX_LOG_ROWS,
+          })}
+        </span>
+        <span>{t('logs.exportSemantics')}</span>
+      </div>
+
+      <div
         ref={viewportRef}
-        className="logs-viewport"
+        className="logs-viewport selectable"
         onScroll={handleViewportScroll}
         role="log"
         aria-live="polite"
       >
         {visibleEntries.length === 0 ? (
-          <div className="grid h-full place-items-center text-center text-[0.72rem] text-[var(--ink-faint)]">
+          <div className="grid h-full place-items-center text-center text-[length:var(--text-xs)] text-[var(--ink-faint)]">
             <span>{t('logs.emptyText')}</span>
           </div>
         ) : (
-          visibleEntries.map((entry) => (
-            <div key={entry.id} className="logs-line">
-              <span className="num text-[var(--ink-faint)]">{fmtLogClock(entry.ts)}</span>
-              <span className={levelBadgeClass(entry.level)}>{entry.level}</span>
-              <span className="logs-mod-tag">{t(moduleLabelKey(entry.module))}</span>
-              <span className="logs-line__logger truncate text-[var(--ink-muted)]" title={entry.logger}>
-                {renderHighlighted(entry.logger, searchQuery)}
-              </span>
-              <span className="min-w-0 break-all text-[var(--ink-soft)]">
-                {renderHighlighted(entry.message, searchQuery)}
-              </span>
-            </div>
-          ))
+          <>
+            {hiddenEarlierCount > 0 && (
+              <div className="flex justify-center py-1.5 border-b border-[var(--line)]">
+                <button
+                  type="button"
+                  className="moss-pill text-[length:var(--text-xs)]"
+                  data-testid="logs-load-earlier-btn"
+                  onClick={() => setRenderWindow((w) => w + LOG_RENDER_WINDOW)}
+                >
+                  {t('logs.loadEarlierBtn', { count: hiddenEarlierCount })}
+                </button>
+              </div>
+            )}
+            {renderedEntries.map((entry) => (
+              <div key={entry.id} className="logs-line">
+                <span className="num text-[var(--ink-faint)]">{fmtLogClock(entry.ts)}</span>
+                <span className={levelBadgeClass(entry.level)}>{entry.level}</span>
+                <span className="logs-mod-tag">{t(moduleLabelKey(entry.module))}</span>
+                <span className="logs-line__logger truncate text-[var(--ink-muted)]" title={entry.logger}>
+                  {renderHighlighted(entry.logger, searchQuery)}
+                </span>
+                <span className="min-w-0 break-all text-[var(--ink-soft)]">
+                  {renderHighlighted(entry.message, searchQuery)}
+                </span>
+              </div>
+            ))}
+          </>
         )}
       </div>
     </section>

@@ -10,10 +10,12 @@ High-performance analytics endpoints:
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request, Response
 from pydantic import BaseModel
 
 from analysis.adjustment import compute_adjusted_bars
@@ -24,7 +26,8 @@ from analysis.resample import aggregate_bars
 from analysis.sectors import SectorConstituentQuote, analyze_sectors
 from api.auth import require_read_auth_if_configured
 from api.rate_limit import rate_limit_heavy, rate_limit_read
-from api.v1.market import get_storage
+from api.v1 import analysis_backtest as _analysis_backtest
+from api.v1.market import _matches_etag, get_storage
 from config import get_settings
 from core.entities import (
     AdjustType,
@@ -32,6 +35,7 @@ from core.entities import (
     MarketBar,
     Timeframe,
 )
+from core.executors import run_in_compute_executor
 from core.market_profile import get_market_profile, infer_listing_region
 from core.security import validate_symbol
 from storage.composite_engine import CompositeStorageEngine
@@ -43,9 +47,14 @@ router = APIRouter(
     tags=["Analytics & Technical Indicators"],
     dependencies=[Depends(require_read_auth_if_configured)],
 )
+router.include_router(_analysis_backtest.router)
 
-# Global analytics cache manager
-_analytics_cache = AnalyticsCacheManager(maxsize=512, ttl=300)
+# Global analytics cache manager synchronized with runtime settings
+_init_settings = get_settings()
+_analytics_cache = AnalyticsCacheManager(
+    maxsize=max(64, int(_init_settings.cache_max_size)),
+    ttl=max(30, int(_init_settings.cache_ttl_seconds)),
+)
 
 
 # =========================================================================== #
@@ -170,6 +179,33 @@ class RelativePerformanceResponse(BaseModel):
 # =========================================================================== #
 
 
+_INDICATOR_TAIL_COLUMNS: tuple[str, ...] = (
+    "symbol",
+    "ts",
+    "open",
+    "high",
+    "low",
+    "close",
+    "volume",
+    "amount",
+    "source_id",
+)
+
+
+def _compute_raw_tail_budget(timeframe: Timeframe, limit: int) -> int:
+    """Compute bounded daily/intraday bar count needed to produce `limit` full bars (`M02`)."""
+    n = max(10, int(limit))
+    if timeframe == Timeframe.W1:
+        return n * 6 + 90
+    if timeframe == Timeframe.MN1:
+        return n * 24 + 120
+    if timeframe == Timeframe.Q1:
+        return n * 68 + 180
+    if timeframe == Timeframe.Y1:
+        return n * 265 + 320
+    return n + 60
+
+
 async def _load_bars(
     storage: CompositeStorageEngine,
     symbol: str,
@@ -181,17 +217,34 @@ async def _load_bars(
 ) -> list[MarketBar]:
     clean_sym = validate_symbol(symbol)
     is_intraday = timeframe.is_intraday()
-    range_start = start or (
-        datetime.now(UTC) - timedelta(days=90) if is_intraday else datetime(2015, 1, 1, tzinfo=UTC)
-    )
     range_end = end or datetime.now(UTC)
 
-    raw_df = await storage.read_bars(
-        symbol=clean_sym,
-        timeframe=timeframe if is_intraday else Timeframe.D1,
-        start=range_start,
-        end=range_end,
+    use_tail_pushdown = (
+        start is None
+        and adj_type != AdjustType.HFQ
+        and hasattr(storage, "aread_tail")
     )
+    if use_tail_pushdown:
+        tail_budget = _compute_raw_tail_budget(timeframe, limit)
+        raw_df = await storage.aread_tail(
+            clean_sym,
+            timeframe if is_intraday else Timeframe.D1,
+            tail_budget,
+            columns=_INDICATOR_TAIL_COLUMNS,
+            end=range_end,
+        )
+    else:
+        range_start = start or (
+            datetime.now(UTC) - timedelta(days=90)
+            if is_intraday
+            else datetime(2015, 1, 1, tzinfo=UTC)
+        )
+        raw_df = await storage.read_bars(
+            symbol=clean_sym,
+            timeframe=timeframe if is_intraday else Timeframe.D1,
+            start=range_start,
+            end=range_end,
+        )
 
     if raw_df.is_empty():
         return []
@@ -216,11 +269,16 @@ async def _load_bars(
     if is_intraday:
         return raw_bars[-limit:] if len(raw_bars) > limit else raw_bars
 
-    # Adjust
+    # Adjust (for QFQ tail pushdown, query only events >= tail start date boundary)
     if adj_type != AdjustType.NONE:
+        ev_start = (
+            raw_bars[0].ts.replace(hour=0, minute=0, second=0, microsecond=0)
+            if use_tail_pushdown
+            else datetime(2000, 1, 1, tzinfo=UTC)
+        )
         events = await storage.read_adjustment_events(
             symbol=clean_sym,
-            start=datetime(2000, 1, 1, tzinfo=UTC),
+            start=ev_start,
             end=range_end,
         )
         adjusted_bars = compute_adjusted_bars(raw_bars, events, adj_type)
@@ -329,48 +387,84 @@ async def get_indicators(
     dependencies=[Depends(rate_limit_heavy)],
 )
 async def get_market_breadth(
+    request: Request,
+    response: Response,
     market: Market = Query(default=Market.CN_A, description="Target market"),
     trade_date: datetime | None = Query(
         default=None, description="Trade date UTC (defaults to latest)"
     ),
-) -> BreadthResponse:
+) -> Any:
     """
     Compute cross-sectional market breadth and return distribution statistics.
     """
     storage = await get_storage()
     target_dt = trade_date or datetime.now(UTC)
+    epoch_cache = getattr(storage, "epoch_cache", None)
+    write_epoch = int(getattr(storage, "write_epoch", 0))
+    cache_key = f"{market.value}:{target_dt.strftime('%Y-%m-%d') if trade_date else 'latest'}"
+    if epoch_cache is not None:
+        hit_br, cached = epoch_cache.get(write_epoch, "breadth", cache_key)
+        if hit_br and cached is not None:
+            cached_resp, etag = cached
+            if _matches_etag(request, etag):
+                return Response(
+                    status_code=304,
+                    headers={"ETag": etag, "Cache-Control": "no-cache"},
+                )
+            response.headers["ETag"] = etag
+            response.headers["Cache-Control"] = "no-cache"
+            return cached_resp
 
     # 1. Fetch securities in the market up to configured resource limit
     settings = get_settings()
-    sql_sec = "SELECT symbol FROM securities WHERE market = ? ORDER BY symbol ASC LIMIT ?"
-    async with storage.sqlite.conn.execute(
-        sql_sec, (market.value, settings.max_breadth_symbols)
-    ) as cur:
-        sec_rows = await cur.fetchall()
-        symbols = [r[0] for r in sec_rows]
-
-    covered = await storage.sqlite.get_coverage_map(Timeframe.D1.value)
-    has_parquet = bool(covered) or any(
-        storage.parquet.hot_dir.glob("*.parquet")
-    ) or any(
-        storage.parquet.cold_dir.rglob("*.parquet")
+    symbols = await storage.sqlite.list_symbols_by_market(
+        market.value, limit=settings.max_breadth_symbols
     )
 
-    snapshots: list[StockSnapshot] = []
+    covered = await storage.sqlite.get_coverage_map(Timeframe.D1.value)
+    if covered:
+        has_parquet = True
+    elif hasattr(storage, "_run_io"):
+        has_parquet = await storage._run_io(
+            lambda: any(storage.parquet.hot_dir.glob("*.parquet"))
+            or any(storage.parquet.cold_dir.rglob("*.parquet"))
+        )
+    else:
+        has_parquet = any(storage.parquet.hot_dir.glob("*.parquet")) or any(
+            storage.parquet.cold_dir.rglob("*.parquet")
+        )
 
+    active_symbols = [
+        sym for sym in symbols if has_parquet and (not covered or sym in covered)
+    ]
+    tails_map: dict[str, Any] = {}
+    if active_symbols:
+        if hasattr(storage, "aread_tail_batch"):
+            tails_map = await storage.aread_tail_batch(
+                active_symbols,
+                Timeframe.D1,
+                2,
+                columns=("symbol", "ts", "open", "close", "volume"),
+                end=target_dt,
+            )
+        else:
+            for sym in active_symbols:
+                tails_map[sym] = await storage.read_bars(
+                    symbol=sym,
+                    timeframe=Timeframe.D1,
+                    start=datetime(2020, 1, 1, tzinfo=UTC),
+                    end=target_dt,
+                )
+
+    snapshots: list[StockSnapshot] = []
     for sym in symbols:
-        if (covered and sym not in covered) or not has_parquet:
+        if not has_parquet or (covered and sym not in covered):
             snapshots.append(
                 StockSnapshot(symbol=sym, close=0.0, prev_close=0.0, volume=0.0, is_missing=True)
             )
             continue
-        df = await storage.read_bars(
-            symbol=sym,
-            timeframe=Timeframe.D1,
-            start=datetime(2020, 1, 1, tzinfo=UTC),
-            end=target_dt,
-        )
-        if df.is_empty():
+        df = tails_map.get(sym)
+        if df is None or df.is_empty():
             snapshots.append(
                 StockSnapshot(symbol=sym, close=0.0, prev_close=0.0, volume=0.0, is_missing=True)
             )
@@ -399,9 +493,14 @@ async def get_market_breadth(
                     )
                 )
 
-    report = compute_market_breadth(snapshots, trade_date=target_dt, market=market)
+    report = await run_in_compute_executor(
+        compute_market_breadth,
+        snapshots,
+        trade_date=target_dt,
+        market=market,
+    )
 
-    return BreadthResponse(
+    resp = BreadthResponse(
         trade_date=report.trade_date,
         market=report.market.value,
         total_universe_count=report.total_universe_count,
@@ -421,6 +520,21 @@ async def get_market_breadth(
         coverage_rate=report.coverage_rate,
         survivorship_bias_warning=report.survivorship_bias_warning,
     )
+    etag_src = (
+        f"breadth:{write_epoch}:{market.value}:{report.total_universe_count}:"
+        f"{report.active_traded_count}:{report.advance_count}:{report.decline_count}"
+    )
+    etag = f'W/"br-{write_epoch}-{hashlib.sha256(etag_src.encode("utf-8")).hexdigest()[:16]}"'
+    if epoch_cache is not None:
+        epoch_cache.set(write_epoch, "breadth", cache_key, (resp, etag))
+    if _matches_etag(request, etag):
+        return Response(
+            status_code=304,
+            headers={"ETag": etag, "Cache-Control": "no-cache"},
+        )
+    response.headers["ETag"] = etag
+    response.headers["Cache-Control"] = "no-cache"
+    return resp
 
 
 @router.get(
@@ -429,19 +543,24 @@ async def get_market_breadth(
     dependencies=[Depends(rate_limit_heavy)],
 )
 async def get_sectors(
+    request: Request,
+    response: Response,
     benchmark_symbol: str = Query(
         default="000001.SH", description="Benchmark symbol for relative comparison"
     ),
-) -> SectorsResponse:
+) -> Any:
     """
     Retrieve sector rankings, constituent distributions, and relative strength.
     """
     clean_benchmark = validate_symbol(benchmark_symbol)
     storage = await get_storage()
+    epoch_cache = getattr(storage, "epoch_cache", None)
+    write_epoch = int(getattr(storage, "write_epoch", 0))
 
     sector_mapping = await storage.sqlite.list_sector_constituents()
     constituents_source = "动态行业板块映射 (SQLite)"
     hint: str | None = None
+    mapping_sig = f"sec:{len(sector_mapping)}:{sum(len(v) for v in sector_mapping.values())}"
 
     if not sector_mapping:
         watchlist_items = await storage.sqlite.list_watchlist()
@@ -454,6 +573,7 @@ async def get_sectors(
             }
             constituents_source = "本地自选股分组 (未同步行业映射)"
             hint = "当前展示基于本地自选股分组；可通过元数据同步接口导入完整行业板块成分。"
+            mapping_sig = "wl:" + ",".join(str(item["symbol"]) for item in watchlist_items)
         else:
             return SectorsResponse(
                 benchmark_symbol=clean_benchmark,
@@ -462,25 +582,71 @@ async def get_sectors(
                 hint="尚未同步行业板块成分，可通过元数据同步接口或添加自选股后查看",
             )
 
-    quotes: list[SectorConstituentQuote] = []
-    covered_sec = await storage.sqlite.get_coverage_map(Timeframe.D1.value)
-    has_parquet_sec = bool(covered_sec) or any(
-        storage.parquet.hot_dir.glob("*.parquet")
-    ) or any(
-        storage.parquet.cold_dir.rglob("*.parquet")
-    )
+    cache_key = f"{clean_benchmark}:{mapping_sig}"
+    if epoch_cache is not None:
+        hit_sec, cached = epoch_cache.get(write_epoch, "sectors", cache_key)
+        if hit_sec and cached is not None:
+            cached_resp, etag = cached
+            if _matches_etag(request, etag):
+                return Response(
+                    status_code=304,
+                    headers={"ETag": etag, "Cache-Control": "no-cache"},
+                )
+            response.headers["ETag"] = etag
+            response.headers["Cache-Control"] = "no-cache"
+            return cached_resp
 
+    covered_sec = await storage.sqlite.get_coverage_map(Timeframe.D1.value)
+    if covered_sec:
+        has_parquet_sec = True
+    elif hasattr(storage, "_run_io"):
+        has_parquet_sec = await storage._run_io(
+            lambda: any(storage.parquet.hot_dir.glob("*.parquet"))
+            or any(storage.parquet.cold_dir.rglob("*.parquet"))
+        )
+    else:
+        has_parquet_sec = any(storage.parquet.hot_dir.glob("*.parquet")) or any(
+            storage.parquet.cold_dir.rglob("*.parquet")
+        )
+
+    needed_syms: list[str] = []
+    seen_syms: set[str] = set()
+    for stocks in sector_mapping.values():
+        for sym, _ in stocks:
+            if has_parquet_sec and (not covered_sec or sym in covered_sec) and sym not in seen_syms:
+                needed_syms.append(sym)
+                seen_syms.add(sym)
+    if clean_benchmark not in seen_syms:
+        needed_syms.append(clean_benchmark)
+
+    now_utc = datetime.now(UTC)
+    tails_map: dict[str, Any] = {}
+    if needed_syms:
+        if hasattr(storage, "aread_tail_batch"):
+            tails_map = await storage.aread_tail_batch(
+                needed_syms,
+                Timeframe.D1,
+                2,
+                columns=("symbol", "ts", "open", "close", "volume", "amount"),
+                end=now_utc + timedelta(days=1),
+            )
+        else:
+            start_dt = datetime(2023, 1, 1, tzinfo=UTC)
+            for sym in needed_syms:
+                tails_map[sym] = await storage.read_bars(
+                    symbol=sym,
+                    timeframe=Timeframe.D1,
+                    start=start_dt,
+                    end=now_utc,
+                )
+
+    quotes: list[SectorConstituentQuote] = []
     for sec_name, stocks in sector_mapping.items():
         for sym, name in stocks:
-            if (covered_sec and sym not in covered_sec) or not has_parquet_sec:
+            if not has_parquet_sec or (covered_sec and sym not in covered_sec):
                 continue
-            df = await storage.read_bars(
-                symbol=sym,
-                timeframe=Timeframe.D1,
-                start=datetime(2023, 1, 1, tzinfo=UTC),
-                end=datetime.now(UTC),
-            )
-            if df.is_empty():
+            df = tails_map.get(sym)
+            if df is None or df.is_empty():
                 # Never fabricate placeholder prices when real market bars are missing
                 continue
             tail = df.tail(2).to_dicts()
@@ -499,20 +665,16 @@ async def get_sectors(
             )
 
     bench_ret_pct = 0.0
-    bench_df = await storage.read_bars(
-        symbol=clean_benchmark,
-        timeframe=Timeframe.D1,
-        start=datetime(2023, 1, 1, tzinfo=UTC),
-        end=datetime.now(UTC),
-    )
-    if not bench_df.is_empty():
+    bench_df = tails_map.get(clean_benchmark)
+    if bench_df is not None and not bench_df.is_empty():
         bench_tail = bench_df.tail(2).to_dicts()
         b_latest = float(bench_tail[-1]["close"])
         b_prev = float(bench_tail[-2]["close"] if len(bench_tail) >= 2 else bench_tail[-1]["open"])
         if b_prev > 0:
             bench_ret_pct = ((b_latest - b_prev) / b_prev) * 100.0
 
-    summaries = analyze_sectors(
+    summaries = await run_in_compute_executor(
+        analyze_sectors,
         quotes,
         benchmark_return_pct=bench_ret_pct,
         constituents_source=constituents_source,
@@ -544,12 +706,27 @@ async def get_sectors(
     if not items and hint is None:
         hint = "已存在板块映射，但成分股尚无本地行情数据，请先下载对应日线数据。"
 
-    return SectorsResponse(
+    resp = SectorsResponse(
         benchmark_symbol=clean_benchmark,
         total_sectors=len(items),
         sectors=items,
         hint=hint,
     )
+    etag_src = (
+        f"sectors:{write_epoch}:{clean_benchmark}:{mapping_sig}:"
+        f"{len(items)}:{sum(it.active_count for it in items)}"
+    )
+    etag = f'W/"sec-{write_epoch}-{hashlib.sha256(etag_src.encode("utf-8")).hexdigest()[:16]}"'
+    if epoch_cache is not None:
+        epoch_cache.set(write_epoch, "sectors", cache_key, (resp, etag))
+    if _matches_etag(request, etag):
+        return Response(
+            status_code=304,
+            headers={"ETag": etag, "Cache-Control": "no-cache"},
+        )
+    response.headers["ETag"] = etag
+    response.headers["Cache-Control"] = "no-cache"
+    return resp
 
 
 @router.get(

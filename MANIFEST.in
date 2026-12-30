@@ -2,19 +2,26 @@
 include LICENSE
 include README.md
 include README_CN.md
+include UPGRADE.md
+include CHANGELOG.md
 include pyproject.toml
 include .env.example
 include .gitignore
-include .gitattributes
+include .dockerignore
+include Dockerfile
+include docker-compose.yml
 
 recursive-include config *.py *.css
 recursive-include desktop *.py *.ico
-recursive-include src *.py *.gz
+recursive-include docs *.md *.png
+recursive-include src *.py *.gz *.template
 
-global-exclude __pycache__/* *.py[cod] *.pyo *.so *.dll *.tmp *.log .DS_Store Thumbs.db
+global-exclude __pycache__/* *.py[cod] *.pyo *.so *.dll *.tmp *.log .DS_Store Thumbs.db *.db *.db-wal *.db-shm *.sqlite *.sqlite3 *.key *.pem *.p12 *.pfx *.bak
 prune .git
+prune .github
 prune .venv
 prune .runtime
+prune runtime
 prune .cache
 prune .pytest_cache
 prune .mypy_cache
@@ -22,10 +29,12 @@ prune .ruff_cache
 prune artifacts
 prune backups
 prune data
+graft src/acquisition/data
 prune logs
 prune reports
 prune build
 prune dist
+prune dist_release
 prune web/node_modules
 prune web/dist
 prune web/.vite

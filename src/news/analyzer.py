@@ -20,14 +20,27 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel
 
 from config.settings import Settings, get_settings
-from core.entities import Timeframe
 from core.exceptions import InvalidRequestError
-from core.market_profile import get_market_profile, infer_listing_region, to_exchange_trade_date
+from core.market_profile import get_market_profile
 from core.security import validate_symbol
 from llm.entities import LLMJsonResponse
+from news.analyzer_schemas import (
+    MajorNewsEventDay,
+    MajorNewsEventItem,
+    MajorNewsEventsResponse,
+    NewsAnalysisResult,
+    NewsBriefKeyEvent,
+    NewsBriefLLMOutput,
+    NewsBriefMover,
+    NewsBriefResult,
+    NewsLLMStructuredOutput,
+    PricePointSnapshot,
+    SymbolPriceReactionSnapshot,
+)
+from news.price_reaction import PriceReactionExtractor
 from storage.composite_engine import CompositeStorageEngine
 from storage.sqlite_meta import SQLiteMetadataManager
 
@@ -48,221 +61,6 @@ ReactionRegime = Literal[
 ]
 
 _IMPORTANCE_RANK: dict[str, int] = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
-
-
-class PricePointSnapshot(BaseModel):
-    """Single trading day OHLCV + volume-ratio snapshot."""
-
-    trade_date: str
-    open: float | None = None
-    close: float
-    pct_change: float | None = None
-    volume: float | None = None
-    volume_ratio: float | None = None
-
-
-class SymbolPriceReactionSnapshot(BaseModel):
-    """Real local `T-1` / `T0` / `T+1` market feedback window for one linked ticker."""
-
-    symbol: str
-    region: str
-    data_available: bool = False
-    event_trade_date: str
-    after_hours: bool = False
-    t_minus_1: PricePointSnapshot | None = None
-    t_0: PricePointSnapshot | None = None
-    t_plus_1: PricePointSnapshot | None = None
-    latest_close: float | None = None
-    latest_trade_date: str | None = None
-    t_plus_1_is_latest_fallback: bool = False
-    note: str = ""
-
-
-class NewsLLMStructuredOutput(BaseModel):
-    """Strict 5-dimensional structured schema expected from the cloud LLM."""
-
-    model_config = ConfigDict(extra="ignore")
-
-    credibility_score: float = Field(ge=0.0, le=100.0)
-    credibility_grade: CredibilityGrade = "medium"
-    credibility_rationale: str = Field(default="", min_length=1)
-    importance_level: ImportanceLevel = "P2"
-    event_type: str = Field(default="常规资讯", min_length=1)
-    sentiment: SentimentPolarity = "neutral"
-    core_logic: str = Field(default="", min_length=1)
-    risk_warnings: list[str] = Field(default_factory=list)
-    affected_symbols: list[str] = Field(default_factory=list)
-    affected_sectors: list[str] = Field(default_factory=list)
-    reaction_regime: ReactionRegime = "pending_market"
-    reaction_summary: str = Field(default="", min_length=1)
-
-    @field_validator("credibility_score", mode="before")
-    @classmethod
-    def _coerce_score(cls, v: Any) -> float:
-        num = float(v)
-        if 0.0 < num <= 1.0:
-            num = num * 100.0
-        return round(max(0.0, min(100.0, num)), 1)
-
-    @field_validator("credibility_grade", mode="before")
-    @classmethod
-    def _coerce_grade(cls, v: Any) -> str:
-        low = str(v or "").strip().lower()
-        return low if low in ("high", "medium", "low") else "medium"
-
-    @field_validator("importance_level", mode="before")
-    @classmethod
-    def _coerce_importance(cls, v: Any) -> str:
-        up = str(v or "").strip().upper()
-        return up if up in ("P0", "P1", "P2", "P3") else "P2"
-
-    @field_validator("sentiment", mode="before")
-    @classmethod
-    def _coerce_sentiment(cls, v: Any) -> str:
-        low = str(v or "").strip().lower()
-        return low if low in ("bullish", "neutral", "bearish") else "neutral"
-
-    @field_validator("reaction_regime", mode="before")
-    @classmethod
-    def _coerce_regime(cls, v: Any) -> str:
-        low = str(v or "").strip().lower()
-        allowed = (
-            "priced_in",
-            "capital_resonance",
-            "divergence_warning",
-            "pending_market",
-        )
-        return low if low in allowed else "pending_market"
-
-    @field_validator("risk_warnings", "affected_symbols", "affected_sectors", mode="before")
-    @classmethod
-    def _coerce_str_list(cls, v: Any) -> list[str]:
-        if isinstance(v, list):
-            return [str(x).strip() for x in v if str(x).strip()]
-        if isinstance(v, str) and v.strip():
-            return [v.strip()]
-        return []
-
-
-class NewsAnalysisResult(BaseModel):
-    """Complete cached/fresh 5-dimensional AI analysis response for one news item."""
-
-    analysis_id: str
-    news_id: str
-    model_provider: str = ""
-    model_name: str = ""
-    credibility_score: float = Field(ge=0.0, le=100.0)
-    credibility_grade: CredibilityGrade
-    credibility_rationale: str
-    importance_level: ImportanceLevel
-    event_type: str
-    sentiment: SentimentPolarity
-    core_logic: str
-    risk_warnings: list[str] = Field(default_factory=list)
-    affected_symbols: list[str] = Field(default_factory=list)
-    affected_sectors: list[str] = Field(default_factory=list)
-    reaction_regime: ReactionRegime
-    reaction_summary: str
-    symbol_snapshots: list[SymbolPriceReactionSnapshot] = Field(default_factory=list)
-    cached: bool = False
-    tokens_used: int = 0
-    latency_ms: float = 0.0
-    used_fallback: bool = False
-    failover_reason: str | None = None
-    primary_model_provider: str | None = None
-    primary_model_name: str | None = None
-    created_at: str
-
-
-class NewsBriefKeyEvent(BaseModel):
-    """Structured highlight item inside the daily watchlist news brief."""
-
-    model_config = ConfigDict(extra="ignore")
-
-    title: str
-    importance_level: ImportanceLevel = "P1"
-    sentiment: SentimentPolarity = "neutral"
-    related_symbols: list[str] = Field(default_factory=list)
-    takeaway: str = ""
-
-
-class NewsBriefMover(BaseModel):
-    """Spotlight symbol noted inside the watchlist brief."""
-
-    model_config = ConfigDict(extra="ignore")
-
-    symbol: str
-    reason: str = ""
-
-
-class NewsBriefLLMOutput(BaseModel):
-    """Strict structured JSON schema expected from Cloud LLM for daily brief."""
-
-    model_config = ConfigDict(extra="ignore")
-
-    headline_summary: str = Field(default="", min_length=1)
-    overall_sentiment: SentimentPolarity = "neutral"
-    key_events: list[NewsBriefKeyEvent] = Field(default_factory=list)
-    movers_to_watch: list[NewsBriefMover] = Field(default_factory=list)
-    risk_warnings: list[str] = Field(default_factory=list)
-
-
-class NewsBriefResult(BaseModel):
-    """Persisted & cached daily brief payload returned by `POST /api/v1/news/brief`."""
-
-    brief_id: str
-    target_date: str
-    hours: int
-    symbols: list[str] = Field(default_factory=list)
-    news_count: int = 0
-    latest_news_id: str = ""
-    model_provider: str = ""
-    model_name: str = ""
-    headline_summary: str
-    overall_sentiment: SentimentPolarity = "neutral"
-    key_events: list[NewsBriefKeyEvent] = Field(default_factory=list)
-    movers_to_watch: list[NewsBriefMover] = Field(default_factory=list)
-    risk_warnings: list[str] = Field(default_factory=list)
-    cached: bool = False
-    tokens_used: int = 0
-    used_fallback: bool = False
-    failover_reason: str | None = None
-    primary_model_provider: str | None = None
-    primary_model_name: str | None = None
-    created_at: str
-
-
-class MajorNewsEventItem(BaseModel):
-    """Single major news event pin rendered inside K-line marker cards."""
-
-    news_id: str
-    title: str
-    source_name: str
-    published_at: str
-    trade_date: str
-    importance_level: ImportanceLevel
-    credibility_score: float
-    sentiment: SentimentPolarity
-    reaction_regime: ReactionRegime
-
-
-class MajorNewsEventDay(BaseModel):
-    """Per-trade-date aggregated major news marker payload."""
-
-    trade_date: str
-    highest_importance: ImportanceLevel
-    dominant_sentiment: SentimentPolarity
-    event_count: int
-    events: list[MajorNewsEventItem]
-
-
-class MajorNewsEventsResponse(BaseModel):
-    """Response contract for `GET /api/v1/news/events`."""
-
-    symbol: str
-    min_importance: ImportanceLevel
-    days: list[MajorNewsEventDay]
-    total_events: int
 
 
 def _parse_utc_datetime(raw: datetime | str) -> datetime:
@@ -296,193 +94,6 @@ def _compute_volume_ratio(volumes: Sequence[float], idx: int) -> float | None:
     if ma20 <= 0:
         return None
     return round(cur_vol / ma20, 2)
-
-
-class PriceReactionExtractor:
-    """
-    Extracts real local `T-1`, `T0`, and `T+1` price-volume snapshots from
-    `CompositeStorageEngine` aligned to each symbol's `MarketProfile` timezone.
-    Never invents OHLCV values when local market bars are absent.
-    """
-
-    async def extract(
-        self,
-        related_symbols: Sequence[str],
-        published_at: datetime | str,
-        storage: CompositeStorageEngine | None,
-        *,
-        max_symbols: int = 5,
-    ) -> list[SymbolPriceReactionSnapshot]:
-        pub_dt = _parse_utc_datetime(published_at)
-        cleaned: list[str] = []
-        for raw_sym in related_symbols:
-            s = str(raw_sym or "").strip().upper()
-            if not s or s in cleaned:
-                continue
-            with contextlib.suppress(Exception):
-                cleaned.append(validate_symbol(s))
-            if len(cleaned) >= max_symbols:
-                break
-
-        snapshots: list[SymbolPriceReactionSnapshot] = []
-        for sym in cleaned:
-            snapshots.append(await self._extract_symbol(sym, pub_dt, storage))
-        return snapshots
-
-    async def _extract_symbol(
-        self,
-        symbol: str,
-        pub_dt: datetime,
-        storage: CompositeStorageEngine | None,
-    ) -> SymbolPriceReactionSnapshot:
-        region = infer_listing_region(symbol)
-        event_trade_date = to_exchange_trade_date(pub_dt, region)
-        profile = get_market_profile(region)
-        local_pub = pub_dt.astimezone(profile.zoneinfo())
-        close_h, close_m = _exchange_close_hm(region)
-        after_hours = (local_pub.hour, local_pub.minute) > (close_h, close_m)
-
-        if storage is None:
-            return SymbolPriceReactionSnapshot(
-                symbol=symbol,
-                region=region,
-                data_available=False,
-                event_trade_date=event_trade_date,
-                after_hours=after_hours,
-                note="尚无本地行情数据（待拉取日线后验证）。",
-            )
-
-        start_dt = pub_dt - timedelta(days=75)
-        end_dt = max(pub_dt + timedelta(days=25), datetime.now(UTC) + timedelta(days=1))
-        try:
-            df = await storage.read_bars(symbol, Timeframe.D1, start_dt, end_dt)
-        except Exception as exc:
-            logger.debug("PriceReactionExtractor read_bars(%s) missed: %s", symbol, exc)
-            return SymbolPriceReactionSnapshot(
-                symbol=symbol,
-                region=region,
-                data_available=False,
-                event_trade_date=event_trade_date,
-                after_hours=after_hours,
-                note="尚无本地行情数据（待拉取日线后验证）。",
-            )
-
-        if df is None or df.height == 0:
-            return SymbolPriceReactionSnapshot(
-                symbol=symbol,
-                region=region,
-                data_available=False,
-                event_trade_date=event_trade_date,
-                after_hours=after_hours,
-                note="尚无本地行情数据（待拉取日线后验证）。",
-            )
-
-        rows = sorted(df.to_dicts(), key=lambda r: str(r.get("ts") or ""))
-        trade_dates: list[str] = []
-        closes: list[float] = []
-        opens: list[float] = []
-        volumes: list[float] = []
-        for r in rows:
-            try:
-                td = to_exchange_trade_date(r["ts"], region)
-            except Exception:
-                td = str(r.get("ts") or "")[:10]
-            trade_dates.append(td)
-            closes.append(float(r.get("close") or 0.0))
-            opens.append(float(r.get("open") or r.get("close") or 0.0))
-            volumes.append(float(r.get("volume") or 0.0))
-
-        def _make_point(idx: int) -> PricePointSnapshot | None:
-            if idx < 0 or idx >= len(rows):
-                return None
-            c = closes[idx]
-            prev_c = closes[idx - 1] if idx > 0 else None
-            pct = (
-                round(((c - prev_c) / prev_c) * 100.0, 2)
-                if prev_c is not None and prev_c > 0
-                else None
-            )
-            return PricePointSnapshot(
-                trade_date=trade_dates[idx],
-                open=round(opens[idx], 4),
-                close=round(c, 4),
-                pct_change=pct,
-                volume=round(volumes[idx], 2),
-                volume_ratio=_compute_volume_ratio(volumes, idx),
-            )
-
-        t0_idx: int | None = None
-        for idx, td in enumerate(trade_dates):
-            if td == event_trade_date:
-                if after_hours:
-                    if idx + 1 < len(trade_dates):
-                        t0_idx = idx + 1
-                    else:
-                        # Published after close on last bar -> T-1 is close, T0 pending.
-                        return SymbolPriceReactionSnapshot(
-                            symbol=symbol,
-                            region=region,
-                            data_available=True,
-                            event_trade_date=event_trade_date,
-                            after_hours=True,
-                            t_minus_1=_make_point(idx),
-                            t_0=None,
-                            t_plus_1=None,
-                            latest_close=round(closes[-1], 4),
-                            latest_trade_date=trade_dates[-1],
-                            note="盘后发布，下一反应交易日（T0）行情尚待更新验证。",
-                        )
-                else:
-                    t0_idx = idx
-                break
-            if td > event_trade_date:
-                t0_idx = idx
-                break
-
-        if t0_idx is None:
-            # All stored bars precede `event_trade_date` -> T0 not yet synced locally
-            return SymbolPriceReactionSnapshot(
-                symbol=symbol,
-                region=region,
-                data_available=False,
-                event_trade_date=event_trade_date,
-                after_hours=after_hours,
-                t_minus_1=_make_point(len(rows) - 1),
-                latest_close=round(closes[-1], 4),
-                latest_trade_date=trade_dates[-1],
-                note=(
-                    f"本地最新行情仅至 {trade_dates[-1]}，"
-                    f"事件日（{event_trade_date}）行情尚未拉取/待验证。"
-                ),
-            )
-
-        t_minus_1 = _make_point(t0_idx - 1) if t0_idx - 1 >= 0 else None
-        t_0 = _make_point(t0_idx)
-        t_plus_1 = _make_point(t0_idx + 1) if t0_idx + 1 < len(rows) else None
-        is_fallback = False
-        note_parts: list[str] = []
-        if after_hours:
-            note_parts.append(f"盘后发布，已对齐次一交易日 {trade_dates[t0_idx]} 为 T0。")
-        if t_plus_1 is None:
-            note_parts.append("T+1 交易日行情尚未到来或未同步。")
-            if t0_idx < len(rows) - 1:
-                t_plus_1 = _make_point(len(rows) - 1)
-                is_fallback = True
-
-        return SymbolPriceReactionSnapshot(
-            symbol=symbol,
-            region=region,
-            data_available=True,
-            event_trade_date=event_trade_date,
-            after_hours=after_hours,
-            t_minus_1=t_minus_1,
-            t_0=t_0,
-            t_plus_1=t_plus_1,
-            latest_close=round(closes[-1], 4),
-            latest_trade_date=trade_dates[-1],
-            t_plus_1_is_latest_fallback=is_fallback,
-            note=" ".join(note_parts) if note_parts else "已提取完整 T-1/T0/T+1 本地量价快照。",
-        )
 
 
 def _row_to_analysis_result(
@@ -1022,3 +633,19 @@ class NewsAIAnalyzer:
             days=days,
             total_events=sum(d.event_count for d in days),
         )
+
+__all__ = [
+    "MajorNewsEventDay",
+    "MajorNewsEventItem",
+    "MajorNewsEventsResponse",
+    "NewsAIAnalyzer",
+    "NewsAnalysisResult",
+    "NewsBriefKeyEvent",
+    "NewsBriefLLMOutput",
+    "NewsBriefMover",
+    "NewsBriefResult",
+    "NewsLLMStructuredOutput",
+    "PricePointSnapshot",
+    "PriceReactionExtractor",
+    "SymbolPriceReactionSnapshot",
+]

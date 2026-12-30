@@ -11,9 +11,11 @@ import asyncio
 import contextlib
 import logging
 import socket
+import sys
 import threading
 import time
 import urllib.request
+from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -43,8 +45,22 @@ class EmbeddedBackendServer:
         for dynamic_origin in (f"http://{self.host}:{self.port}", f"http://localhost:{self.port}"):
             if dynamic_origin not in self._settings.cors_origins:
                 self._settings.cors_origins.append(dynamic_origin)
-        self._token = ""
-        self._token_source = "open_local"
+        configured_tok = (
+            self._settings.api_token.get_secret_value().strip()
+            if self._settings.api_token is not None
+            else ""
+        )
+        if configured_tok:
+            self._token = configured_tok
+            self._token_source = "env"
+        else:
+            if getattr(self._settings, "enforce_api_token", False):
+                logger.warning(
+                    "MIE_ENFORCE_API_TOKEN is enabled but no API token is configured; "
+                    "protected endpoints will reject unauthenticated requests."
+                )
+            self._token = ""
+            self._token_source = "open_local"
         self._server: uvicorn.Server | None = None
         self._thread: threading.Thread | None = None
         self._stopped = False
@@ -69,14 +85,57 @@ class EmbeddedBackendServer:
     def logs_dir(self) -> Path:
         return (self._settings.data_root.parent / "logs").resolve()
 
-    def start(self, *, timeout_seconds: float = 15.0) -> None:
+    def start(
+        self,
+        *,
+        timeout_seconds: float = 15.0,
+        on_stage: Callable[[str], None] | None = None,
+    ) -> None:
         """Start Uvicorn in a non-daemon worker thread and wait for /health == 200."""
         import uvicorn  # noqa: PLC0415
+
+        if on_stage is not None:
+            on_stage("engine")
+
+        src_dir = str((Path(__file__).resolve().parent.parent / "src").resolve())
+        if src_dir not in sys.path:
+            sys.path.insert(0, src_dir)
 
         from api.app import create_app  # noqa: PLC0415
 
         self._stopped = False
         app = create_app()
+        if self._token:
+            from api.auth import (  # noqa: PLC0415
+                MIE_SESSION_COOKIE_NAME,
+                MIE_SESSION_TTL_SECONDS,
+                create_session_cookie_value,
+            )
+
+            settings_ref = self._settings
+
+            @app.middleware("http")
+            async def _desktop_session_cookie_middleware(request: Any, call_next: Any) -> Any:
+                response = await call_next(request)
+                if (
+                    request.url.path.startswith("/ui")
+                    and request.query_params.get("desktop") == "1"
+                    and MIE_SESSION_COOKIE_NAME not in request.cookies
+                ):
+                    cookie_val = create_session_cookie_value(
+                        settings_ref, ttl_seconds=MIE_SESSION_TTL_SECONDS
+                    )
+                    response.set_cookie(
+                        key=MIE_SESSION_COOKIE_NAME,
+                        value=cookie_val,
+                        max_age=MIE_SESSION_TTL_SECONDS,
+                        path="/",
+                        httponly=True,
+                        samesite="strict",
+                        secure=(request.url.scheme == "https"),
+                    )
+                return response
+
         cfg = uvicorn.Config(
             app=app,
             host=self.host,
@@ -104,15 +163,22 @@ class EmbeddedBackendServer:
         )
         self._thread.start()
 
+        if on_stage is not None:
+            on_stage("database")
+
         health_url = f"{self.base_url}/api/v1/system/health"
+        # Bypass system HTTP proxies for loopback readiness probe (DSK-11).
+        no_proxy_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         deadline = time.monotonic() + timeout_seconds
         last_err: Exception | None = None
         while time.monotonic() < deadline:
             if not self._thread.is_alive():
                 raise RuntimeError(f"Embedded backend exited unexpectedly ({last_err}).")
             try:
-                with urllib.request.urlopen(health_url, timeout=1.0) as resp:
+                with no_proxy_opener.open(health_url, timeout=1.0) as resp:
                     if resp.status == 200:
+                        if on_stage is not None:
+                            on_stage("ready")
                         return
             except Exception as exc:
                 last_err = exc

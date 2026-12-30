@@ -25,7 +25,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from math import sqrt
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import polars as pl
@@ -200,6 +200,48 @@ class CausalScalerState:
         )
 
 
+TargetMode = Literal["close_to_close", "open_to_open"]
+
+
+def validate_target_mode(target_mode: str, horizon: int) -> TargetMode:
+    """Validate label target mode (`close_to_close` default or `open_to_open` 1-day only)."""
+    mode = str(target_mode or "close_to_close").strip().lower()
+    if mode not in ("close_to_close", "open_to_open"):
+        raise ValueError(f"Unsupported target_mode: {target_mode!r}")
+    if mode == "open_to_open" and int(horizon) != 1:
+        raise ValueError(
+            "open_to_open target_mode is currently defined only for horizon=1 "
+            f"(got horizon={horizon})."
+        )
+    return mode  # type: ignore[return-value]
+
+
+def compute_target_columns_expr(horizon: int, target_mode: TargetMode) -> tuple[pl.Expr, pl.Expr]:
+    """Return `(target_return_expr, label_end_ts_expr)` strictly scoped per symbol."""
+    h = max(1, int(horizon))
+    if target_mode == "open_to_open":
+        if h != 1:
+            raise ValueError("open_to_open target_mode supports horizon=1 only.")
+        entry_open = pl.col("open").shift(-1).over("symbol")
+        exit_open = pl.col("open").shift(-2).over("symbol")
+        target_expr = (
+            pl.when(entry_open > 0.0)
+            .then((exit_open / entry_open) - 1.0)
+            .otherwise(None)
+            .alias("target_return")
+        )
+        end_ts_expr = pl.col("ts").shift(-2).over("symbol").alias("__label_end_ts")
+        return target_expr, end_ts_expr
+    target_expr = (
+        pl.when(pl.col("close") > 0.0)
+        .then((pl.col("close").shift(-h).over("symbol") / pl.col("close")) - 1.0)
+        .otherwise(None)
+        .alias("target_return")
+    )
+    end_ts_expr = pl.col("ts").shift(-h).over("symbol").alias("__label_end_ts")
+    return target_expr, end_ts_expr
+
+
 class QuantFeaturePipeline:
     """
     Point-in-time unified feature engineering pipeline built atop `MarketDatasetReader`.
@@ -210,12 +252,23 @@ class QuantFeaturePipeline:
     feature_names: list[str] = list(FEATURE_NAMES)
     schema_hash: str = FEATURE_SCHEMA_HASH
 
-    def __init__(self, horizon: int = 5, *, standardize: bool = True) -> None:
+    def __init__(
+        self,
+        horizon: int = 5,
+        *,
+        standardize: bool = True,
+        target_mode: TargetMode = "close_to_close",
+        adj_type: str = "qfq",
+    ) -> None:
         self.horizon = max(1, min(60, int(horizon)))
+        self.target_mode: TargetMode = validate_target_mode(target_mode, self.horizon)
+        self.adj_type: str = str(adj_type or "qfq").strip().lower()
         self.standardize = bool(standardize)
         self.engine = IndicatorEngine()
         self.scaler = CausalScalerState(feature_names=list(FEATURE_NAMES))
         self.last_metadata: dict[str, Any] = {}
+        self.last_label_end_dates: list[datetime] = []
+        self.last_non_finite_dropped: int = 0
 
     @staticmethod
     def _bars_to_panel(bars: Sequence[MarketBar] | pl.DataFrame) -> pl.DataFrame:
@@ -391,6 +444,7 @@ class QuantFeaturePipeline:
         if bench_returns is not None and not bench_returns.is_empty():
             work = work.join(bench_returns, on="__trade_date", how="left").with_columns(
                 [
+                    pl.col("__bench_ret_1d").is_not_null().alias("__bench_cov"),
                     (pl.col("ret_1d") - pl.col("__bench_ret_1d").fill_null(0.0)).alias(
                         "excess_ret_1d"
                     ),
@@ -402,6 +456,7 @@ class QuantFeaturePipeline:
         else:
             work = work.with_columns(
                 [
+                    pl.lit(False).alias("__bench_cov"),
                     pl.col("ret_1d").alias("excess_ret_1d"),
                     pl.col("ret_20d").alias("excess_ret_20d"),
                 ]
@@ -409,14 +464,20 @@ class QuantFeaturePipeline:
 
         if breadth_df is not None and not breadth_df.is_empty():
             work = work.join(breadth_df, on="__trade_date", how="left").with_columns(
-                pl.col("__breadth_pct").fill_null(0.0).alias("market_breadth_pct")
+                [
+                    pl.col("__breadth_pct").is_not_null().alias("__breadth_cov"),
+                    pl.col("__breadth_pct").fill_null(0.0).alias("market_breadth_pct"),
+                ]
             ).drop("__breadth_pct")
         else:
             work = work.with_columns(
-                pl.when(pl.col("close") > pl.col("ma_20"))
-                .then(1.0)
-                .otherwise(0.0)
-                .alias("market_breadth_pct")
+                [
+                    pl.lit(False).alias("__breadth_cov"),
+                    pl.when(pl.col("close") > pl.col("ma_20"))
+                    .then(1.0)
+                    .otherwise(0.0)
+                    .alias("market_breadth_pct"),
+                ]
             )
 
         return work.drop("__trade_date")
@@ -515,12 +576,36 @@ class QuantFeaturePipeline:
         out_df = pl.concat(frames) if len(frames) > 1 else frames[0]
         DataLeakageGuard.assert_no_target_in_features(FEATURE_NAMES)
 
+        total_rows = int(out_df.height)
+        bench_cov_rows = (
+            int(out_df["__bench_cov"].sum()) if "__bench_cov" in out_df.columns else 0
+        )
+        breadth_cov_rows = (
+            int(out_df["__breadth_cov"].sum()) if "__breadth_cov" in out_df.columns else 0
+        )
+        drop_cols = [c for c in ("__bench_cov", "__breadth_cov") if c in out_df.columns]
+        if drop_cols:
+            out_df = out_df.drop(drop_cols)
+
+        eff_bench_fallback = bool(bench_fallback or bench_cov_rows == 0)
+        eff_breadth_fallback = bool(breadth_fallback or breadth_cov_rows == 0)
         self.last_metadata = {
             "schema_version": FEATURE_SCHEMA_VERSION,
             "schema_hash": FEATURE_SCHEMA_HASH,
             "feature_count": len(FEATURE_NAMES),
-            "benchmark_fallback": bench_fallback,
-            "breadth_fallback": breadth_fallback,
+            "target_mode": self.target_mode,
+            "adj_type": self.adj_type,
+            "benchmark_fallback": eff_bench_fallback,
+            "breadth_fallback": eff_breadth_fallback,
+            "total_rows": total_rows,
+            "benchmark_covered_rows": bench_cov_rows,
+            "benchmark_coverage_ratio": (
+                round(bench_cov_rows / total_rows, 4) if total_rows else 0.0
+            ),
+            "breadth_covered_rows": breadth_cov_rows,
+            "breadth_coverage_ratio": (
+                round(breadth_cov_rows / total_rows, 4) if total_rows else 0.0
+            ),
         }
         return out_df
 
@@ -589,22 +674,26 @@ class QuantFeaturePipeline:
         if df.is_empty():
             return np.empty((0, len(FEATURE_NAMES))), np.empty((0,)), [], list(FEATURE_NAMES)
 
-        df_target = df.with_columns(
-            ((pl.col("close").shift(-self.horizon).over("symbol") / pl.col("close")) - 1.0).alias(
-                "target_return"
-            )
-        )
-        clean_df = df_target.drop_nulls(subset=FEATURE_NAMES + ["target_return"])
+        df_target_expr, end_ts_expr = compute_target_columns_expr(self.horizon, self.target_mode)
+        df_target = df.with_columns([df_target_expr, end_ts_expr])
+        clean_df = df_target.drop_nulls(subset=FEATURE_NAMES + ["target_return", "__label_end_ts"])
         if clean_df.height == 0:
+            self.last_label_end_dates = []
+            self.last_non_finite_dropped = 0
             return np.empty((0, len(FEATURE_NAMES))), np.empty((0,)), [], list(FEATURE_NAMES)
 
         X_raw = clean_df.select(FEATURE_NAMES).to_numpy().astype(np.float64)
         y = clean_df["target_return"].to_numpy().astype(np.float64)
         finite_mask = np.all(np.isfinite(X_raw), axis=1) & np.isfinite(y)
+        dropped_non_finite = int(len(finite_mask) - int(np.sum(finite_mask)))
+        self.last_non_finite_dropped = dropped_non_finite
+        self.last_metadata["non_finite_dropped"] = dropped_non_finite
         X_raw = X_raw[finite_mask]
         y = y[finite_mask]
         ts_all = [_coerce_datetime_utc(t) for t in clean_df["ts"].to_list()]
+        end_ts_all = [_coerce_datetime_utc(t) for t in clean_df["__label_end_ts"].to_list()]
         dates = [ts_all[idx] for idx, ok in enumerate(finite_mask) if ok]
+        self.last_label_end_dates = [end_ts_all[idx] for idx, ok in enumerate(finite_mask) if ok]
 
         if len(dates) == 0:
             return np.empty((0, len(FEATURE_NAMES))), np.empty((0,)), [], list(FEATURE_NAMES)

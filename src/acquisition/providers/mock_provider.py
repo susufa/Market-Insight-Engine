@@ -13,7 +13,15 @@ from datetime import UTC, datetime, timedelta
 import pandas as pd
 
 from acquisition.base import BaseProvider, RawProviderResponse, VolumeUnit
-from core.entities import AssetType, ListingStatus, Market, Security, Timeframe
+from core.entities import (
+    AssetType,
+    DataOrigin,
+    ListingStatus,
+    Market,
+    MarketBar,
+    Security,
+    Timeframe,
+)
 
 
 class MockProvider(BaseProvider):
@@ -42,6 +50,50 @@ class MockProvider(BaseProvider):
     @property
     def supported_timeframes(self) -> list[Timeframe]:
         return [Timeframe.D1, Timeframe.H1, Timeframe.M5]
+
+    @staticmethod
+    def generate_synthetic_bars(
+        symbol: str,
+        *,
+        days: int = 700,
+        source_id: str = "mock_synth",
+        source_interface: str = "offline_synthetic_generator",
+        checksum: str = "mock_synth_checksum",
+    ) -> list[MarketBar]:
+        """Generate deterministic weekday synthetic daily bars for offline dev/test mode."""
+        base_price = 1500.0 if "600519" in symbol else 100.0
+        now = datetime.now(tz=UTC)
+        bars_synth: list[MarketBar] = []
+        price = base_price
+        for i in range(max(1, int(days))):
+            dt = now - timedelta(days=days - i)
+            if dt.weekday() in (5, 6):
+                continue
+            drift = 0.0003 + 0.012 * ((i % 17) - 8) / 8.0
+            price = max(10.0, price * (1.0 + drift))
+            high = price * 1.015
+            low = price * 0.985
+            open_p = price * 0.998
+            vol = 2000000.0 + (i % 10) * 150000.0
+            bars_synth.append(
+                MarketBar(
+                    symbol=symbol,
+                    ts=dt,
+                    timeframe=Timeframe.D1,
+                    open=round(open_p, 2),
+                    high=round(high, 2),
+                    low=round(low, 2),
+                    close=round(price, 2),
+                    volume=round(vol, 0),
+                    amount=round(vol * price, 2),
+                    market=Market.CN_A,
+                    source_id=source_id,
+                    source_interface=source_interface,
+                    data_origin=DataOrigin.SYNTHETIC_TEST,
+                    checksum=checksum,
+                )
+            )
+        return bars_synth
 
     async def check_health(self) -> bool:
         return not self._should_fail

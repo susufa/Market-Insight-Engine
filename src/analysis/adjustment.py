@@ -8,7 +8,11 @@ at query time without mutating underlying unadjusted raw storage bars.
 
 from __future__ import annotations
 
+from datetime import date
+from typing import Any
+
 from core.entities import AdjustmentEvent, AdjustType, MarketBar
+from core.market_profile import infer_listing_region, to_exchange_trade_date
 
 
 def compute_adjusted_bars(
@@ -19,63 +23,73 @@ def compute_adjusted_bars(
     """
     Apply corporate action adjustments dynamically to a list of raw MarketBars.
 
-    Parameters
-    ----------
-    bars     : Raw (unadjusted) MarketBars sorted chronologically.
-    events   : AdjustmentEvent records for the symbol.
-    adj_type : Requested adjustment type (NONE, QFQ, HFQ).
-
-    Returns
-    -------
-    New list of MarketBars with adjusted prices and volumes.
-    Underlying input bars are not mutated.
+    ANL-04 guarantees:
+    - Aggregates same-day cash dividends/bonus/rights before computing split ratio.
+    - Aligns `ex_date` to the symbol's listing exchange local trading date.
+    - Excludes corporate actions strictly before the first bar's local date (never moves
+      pre-window events onto bar 0).
+    - Preserves original `adj_type` when `events` is empty.
     """
     if not bars:
         return []
 
     if adj_type == AdjustType.NONE or not events:
-        # Return copies with adj_type=NONE
-        return [
-            b.model_copy(update={"adj_type": AdjustType.NONE})
-            if b.adj_type != AdjustType.NONE
-            else b
-            for b in bars
-        ]
+        # Preserve original bar adj_type when no corporate action events apply
+        return [b.model_copy() for b in bars]
 
     # Ensure bars are sorted by timestamp
     sorted_bars = sorted(bars, key=lambda b: b.ts)
-    # Ensure events are sorted by ex_date
-    sorted_events = sorted(events, key=lambda ev: ev.ex_date)
+    region = infer_listing_region(sorted_bars[0].symbol)
 
-    # Precompute cumulative backward-adjustment multiplier (HFQ factor) for each bar
-    # Factor starts at 1.0 and multiplies at each ex-dividend date
+    def _local_date(ts: Any) -> date:
+        d_str = to_exchange_trade_date(ts, region)
+        return date.fromisoformat(d_str)
+
+    first_bar_date = _local_date(sorted_bars[0].ts)
+
+    # Aggregate events by local exchange ex_date; ignore events strictly before first bar
+    grouped: dict[date, tuple[float, float, float, float]] = {}
+    for ev in sorted(events, key=lambda item: item.ex_date):
+        ex_local = _local_date(ev.ex_date)
+        if ex_local < first_bar_date:
+            continue
+        prev_cash, prev_bonus, prev_rights, prev_r_weighted = grouped.get(
+            ex_local, (0.0, 0.0, 0.0, 0.0)
+        )
+        grouped[ex_local] = (
+            prev_cash + float(ev.cash_dividend),
+            prev_bonus + float(ev.bonus_ratio),
+            prev_rights + float(ev.rights_ratio),
+            prev_r_weighted + float(ev.rights_ratio) * float(ev.rights_price),
+        )
+
+    if not grouped:
+        return [b.model_copy() for b in bars]
+
+    sorted_ex_dates = sorted(grouped.keys())
     n = len(sorted_bars)
     hfq_factors = [1.0] * n
-
-    # Map each ex-date to split factor
     cum_factor = 1.0
-    event_idx = 0
-    num_events = len(sorted_events)
+    ev_idx = 0
+    num_ex = len(sorted_ex_dates)
 
     for i in range(n):
-        bar_date = sorted_bars[i].ts.date()
+        bar_date = _local_date(sorted_bars[i].ts)
 
-        # Advance events up to this bar's date
-        while event_idx < num_events and sorted_events[event_idx].ex_date.date() <= bar_date:
-            ev = sorted_events[event_idx]
-            # Prior trading day's close price P_cum
-            p_cum = sorted_bars[i - 1].close if i > 0 else sorted_bars[0].open
-
-            # Ex-dividend price formula: P_ex = (P_cum - D + R * P_r) / (1 + B + R)
-            denom = 1.0 + ev.bonus_ratio + ev.rights_ratio
-            numer = p_cum - ev.cash_dividend + (ev.rights_ratio * ev.rights_price)
-
-            if denom > 0 and numer > 0 and p_cum > 0:
-                p_ex = numer / denom
-                split_ratio = p_cum / p_ex
-                cum_factor *= split_ratio
-
-            event_idx += 1
+        while ev_idx < num_ex and sorted_ex_dates[ev_idx] <= bar_date:
+            cash_div, bonus_ratio, rights_ratio, rights_proceeds = grouped[
+                sorted_ex_dates[ev_idx]
+            ]
+            # Prior trading day's close price P_cum (skip ex-date on bar 0 without prior close)
+            if i > 0:
+                p_cum = sorted_bars[i - 1].close
+                denom = 1.0 + bonus_ratio + rights_ratio
+                numer = p_cum - cash_div + rights_proceeds
+                if denom > 0 and numer > 0 and p_cum > 0:
+                    p_ex = numer / denom
+                    split_ratio = p_cum / p_ex
+                    cum_factor *= split_ratio
+            ev_idx += 1
 
         hfq_factors[i] = cum_factor
 

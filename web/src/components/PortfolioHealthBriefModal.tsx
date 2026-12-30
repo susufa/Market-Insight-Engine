@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   Activity,
@@ -46,7 +46,8 @@ export const PortfolioHealthBriefModal: React.FC<PortfolioHealthBriefModalProps>
   onSelectMarketSymbol,
 }) => {
   const { locale, t } = useI18n();
-  useModalBehavior(isOpen, onClose);
+  const modalRef = useRef<HTMLDivElement | null>(null);
+  useModalBehavior(isOpen, onClose, { containerRef: modalRef });
 
   const [brief, setBrief] = useState<PortfolioHealthBriefResponse | null>(null);
   const [loading, setLoading] = useState(false);
@@ -140,7 +141,8 @@ export const PortfolioHealthBriefModal: React.FC<PortfolioHealthBriefModalProps>
       }}
     >
       <div
-        className="dialog"
+        ref={modalRef}
+        className="dialog selectable"
         role="dialog"
         aria-modal="true"
         aria-label={t('portfolio.briefTitle')}
@@ -161,7 +163,7 @@ export const PortfolioHealthBriefModal: React.FC<PortfolioHealthBriefModalProps>
             <Activity size={15} style={{ color: 'var(--accent)' }} />
             <div>
               <h2 className="dialog__title">{t('portfolio.briefTitle')}</h2>
-              <p className="text-[0.68rem] text-[var(--ink-soft)]">{t('portfolio.briefSubtitle')}</p>
+              <p className="text-[length:var(--text-xs)] text-[var(--ink-soft)]">{t('portfolio.briefSubtitle')}</p>
             </div>
           </div>
           <button
@@ -176,7 +178,7 @@ export const PortfolioHealthBriefModal: React.FC<PortfolioHealthBriefModalProps>
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line)] bg-[var(--surface-sunk)] px-4 py-2">
-          <div className="flex flex-wrap items-center gap-2 text-[0.7rem]">
+          <div className="flex flex-wrap items-center gap-2 text-[length:var(--text-xs)]">
             <span className="chip chip--quiet font-mono">
               {accountId ? `${baseCurrency}` : `${t('portfolio.scopeAll')} · ${baseCurrency}`}
             </span>
@@ -201,7 +203,7 @@ export const PortfolioHealthBriefModal: React.FC<PortfolioHealthBriefModalProps>
 
           <button
             type="button"
-            className="btn btn--primary h-7 px-3 text-[0.7rem]"
+            className="btn btn--primary h-7 px-3 text-[length:var(--text-xs)]"
             data-testid="portfolio-brief-refresh-btn"
             disabled={loading || !hasCloudLlmReady}
             onClick={() => void loadBrief(true)}
@@ -230,7 +232,7 @@ export const PortfolioHealthBriefModal: React.FC<PortfolioHealthBriefModalProps>
               <p className="text-[0.76rem] text-[var(--ink-soft)]">{t('portfolio.briefNeedLlm')}</p>
               <button
                 type="button"
-                className="btn btn--primary h-7 px-3 text-[0.72rem]"
+                className="btn btn--primary h-7 px-3 text-[length:var(--text-xs)]"
                 data-testid="portfolio-brief-go-settings"
                 onClick={() => {
                   onClose();
@@ -243,7 +245,7 @@ export const PortfolioHealthBriefModal: React.FC<PortfolioHealthBriefModalProps>
             </div>
           ) : error ? (
             <div
-              className="flex flex-col gap-2.5 rounded-lg border border-[var(--err-ink)] bg-[var(--surface-sunk)] p-3.5 text-[0.74rem]"
+              className="flex flex-col gap-2.5 rounded-lg border border-[var(--err-ink)] bg-[var(--surface-sunk)] p-3.5 text-[length:var(--text-xs)]"
               data-testid="portfolio-brief-error"
             >
               <div className="flex items-start gap-2">
@@ -256,7 +258,7 @@ export const PortfolioHealthBriefModal: React.FC<PortfolioHealthBriefModalProps>
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  className="btn btn--primary h-7 px-3 text-[0.7rem]"
+                  className="btn btn--primary h-7 px-3 text-[length:var(--text-xs)]"
                   onClick={() => {
                     onClose();
                     onOpenLlmSettings();
@@ -266,7 +268,7 @@ export const PortfolioHealthBriefModal: React.FC<PortfolioHealthBriefModalProps>
                 </button>
                 <button
                   type="button"
-                  className="btn btn--quiet h-7 px-3 text-[0.7rem]"
+                  className="btn btn--quiet h-7 px-3 text-[length:var(--text-xs)]"
                   onClick={() => void loadBrief(true)}
                 >
                   {t('portfolio.briefRegenerateBtn')}
@@ -287,7 +289,7 @@ export const PortfolioHealthBriefModal: React.FC<PortfolioHealthBriefModalProps>
                     );
                   })()}
                   {brief.model_name && (
-                    <span className="inline-flex items-center gap-1 font-mono text-[0.65rem] text-[var(--ink-faint)]">
+                    <span className="inline-flex items-center gap-1 font-mono text-[length:var(--text-xs)] text-[var(--ink-faint)]">
                       <Cpu size={11} />
                       <span>
                         {brief.model_provider} · {brief.model_name}
@@ -312,11 +314,11 @@ export const PortfolioHealthBriefModal: React.FC<PortfolioHealthBriefModalProps>
 
               {brief.risk_highlights.length > 0 && (
                 <div className="rounded-lg border border-[var(--line)] bg-[var(--surface-sunk)] p-3">
-                  <div className="mb-1.5 flex items-center gap-1.5 text-[0.72rem] font-semibold text-[var(--warn-ink)]">
+                  <div className="mb-1.5 flex items-center gap-1.5 text-[length:var(--text-xs)] font-semibold text-[var(--warn-ink)]">
                     <ShieldAlert size={13} />
                     <span>{t('portfolio.briefRisksTitle')}</span>
                   </div>
-                  <ul className="flex list-disc flex-col gap-1 pl-4 text-[0.74rem] text-[var(--ink-soft)]">
+                  <ul className="flex list-disc flex-col gap-1 pl-4 text-[length:var(--text-xs)] text-[var(--ink-soft)]">
                     {brief.risk_highlights.map((rw, idx) => (
                       <li key={`${rw}-${idx}`}>{rw}</li>
                     ))}
@@ -337,7 +339,7 @@ export const PortfolioHealthBriefModal: React.FC<PortfolioHealthBriefModalProps>
                           <div className="flex items-center gap-2">
                             <button
                               type="button"
-                              className="chip chip--quiet font-mono text-[0.72rem] hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                              className="chip chip--quiet font-mono text-[length:var(--text-xs)] hover:border-[var(--accent)] hover:text-[var(--accent-text)]"
                               onClick={() => {
                                 onClose();
                                 onSelectMarketSymbol(card.symbol);
@@ -349,11 +351,11 @@ export const PortfolioHealthBriefModal: React.FC<PortfolioHealthBriefModalProps>
                             <span className="text-[0.76rem] font-medium text-[var(--ink)]">
                               {card.name}
                             </span>
-                            <span className="chip chip--quiet font-mono text-[0.65rem] num">
+                            <span className="chip chip--quiet font-mono text-[length:var(--text-xs)] num">
                               {card.weight_pct}%
                             </span>
                             <span
-                              className={`font-mono text-[0.7rem] num ${resolvePortfolioPnlClass(
+                              className={`font-mono text-[length:var(--text-xs)] num ${resolvePortfolioPnlClass(
                                 card.unrealized_pnl_pct,
                                 colorScheme,
                               )}`}
@@ -361,12 +363,12 @@ export const PortfolioHealthBriefModal: React.FC<PortfolioHealthBriefModalProps>
                               {formatSignedPct(card.unrealized_pnl_pct)}
                             </span>
                           </div>
-                          <span className="chip chip--quiet text-[0.66rem]">
+                          <span className="chip chip--quiet text-[length:var(--text-xs)]">
                             {forecastLabel(card.forecast_direction)}
                           </span>
                         </div>
 
-                        <div className="mt-1.5 flex flex-wrap items-center gap-3 text-[0.7rem] text-[var(--ink-soft)]">
+                        <div className="mt-1.5 flex flex-wrap items-center gap-3 text-[length:var(--text-xs)] text-[var(--ink-soft)]">
                           <span className="font-mono">{card.forecast_summary}</span>
                           <span>·</span>
                           <span>
@@ -377,7 +379,7 @@ export const PortfolioHealthBriefModal: React.FC<PortfolioHealthBriefModalProps>
                         </div>
 
                         {card.top_news_title && (
-                          <div className="mt-1 truncate text-[0.71rem] text-[var(--ink-soft)]">
+                          <div className="mt-1 truncate text-[length:var(--text-xs)] text-[var(--ink-soft)]">
                             {card.news_importance ? `[${card.news_importance}] ` : ''}
                             {card.top_news_title}
                           </div>
@@ -395,7 +397,7 @@ export const PortfolioHealthBriefModal: React.FC<PortfolioHealthBriefModalProps>
               )}
 
               <div
-                className="rounded-md border border-[var(--hairline)] bg-[var(--surface)] px-3 py-2 text-[0.68rem] text-[var(--ink-faint)]"
+                className="rounded-md border border-[var(--hairline)] bg-[var(--surface)] px-3 py-2 text-[length:var(--text-xs)] text-[var(--ink-faint)]"
                 data-testid="portfolio-brief-disclaimer"
               >
                 {brief.compliance_disclaimer}

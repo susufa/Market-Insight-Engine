@@ -30,7 +30,12 @@ from core.exceptions import (
     LLMGatewayError,
 )
 from core.log_stream import register_sensitive_secret, sanitize_log_text
-from core.network_proxy import resolve_httpx_proxy_kwargs
+from core.metrics import get_metrics_registry
+from core.network_proxy import (
+    borrow_shared_async_client,
+    send_with_ssrf_redirect_guard,
+)
+from core.provider_config import validate_external_api_url
 from core.version import APP_VERSION
 from llm.base import BaseLLMClient, parse_and_validate_json
 from llm.entities import (
@@ -40,6 +45,34 @@ from llm.entities import (
     LLMJsonResponse,
 )
 from news.providers.base import resolve_effective_proxy
+
+
+def _record_llm_error_metric(exc: BaseException, elapsed_ms: float) -> None:
+    reg = get_metrics_registry()
+    reg.observe_latency("llm.latency_ms", elapsed_ms)
+    msg = str(exc).lower()
+    if (
+        isinstance(exc, (TimeoutError, asyncio.TimeoutError, httpx.TimeoutException))
+        or "timeout" in msg
+    ):
+        bucket = "timeout"
+    elif isinstance(exc, DataSourceRateLimitError) or "429" in msg or "rate_limit" in msg:
+        bucket = "rate_limit"
+    elif "401" in msg or "403" in msg or "invalid_api" in msg or "auth" in msg:
+        bucket = "auth"
+    elif (
+        isinstance(
+            exc,
+            (httpx.ConnectError, httpx.ProxyError, ssl.SSLError, socket.gaierror, ConnectionError),
+        )
+        or "proxy" in msg
+    ):
+        bucket = "network"
+    elif isinstance(exc, (ValueError, ValidationError)):
+        bucket = "parse"
+    else:
+        bucket = "other"
+    reg.inc_counter(f"llm.errors.{bucket}", 1)
 
 
 def _is_network_proxy_exception(exc: BaseException) -> bool:
@@ -278,38 +311,40 @@ class CloudOpenAICompatibleClient(BaseLLMClient):
             "Content-Type": "application/json",
             "User-Agent": f"MarketInsightEngine-LLMGateway/{APP_VERSION}",
         }
-        timeout = httpx.Timeout(float(self._config.timeout_seconds))
-        proxy_kwargs = resolve_httpx_proxy_kwargs(self._endpoint_url, self._proxy_url)
         last_exc: Exception | None = None
 
-        async with self._semaphore, httpx.AsyncClient(
-            **proxy_kwargs,
-            timeout=timeout,
-            follow_redirects=True,
-        ) as client:
-            for attempt in range(self._max_retries + 1):
+        for attempt in range(self._max_retries + 1):
+            backoff_delay: float | None = None
+            async with self._semaphore, borrow_shared_async_client(
+                self._endpoint_url,
+                self._proxy_url,
+                timeout_seconds=float(self._config.timeout_seconds),
+            ) as client:
                 await self._acquire_rate_slot()
                 try:
-                    resp = await client.post(
+                    resp = await send_with_ssrf_redirect_guard(
+                        client,
+                        "POST",
                         self._endpoint_url,
                         headers=headers,
-                        json=payload,
+                        json_body=payload,
+                        url_validator=validate_external_api_url,
                     )
                     if resp.status_code == 429:
                         if attempt < self._max_retries:
-                            await asyncio.sleep(min(4.0, 0.5 * (2**attempt)))
-                            continue
-                        raise LLMGatewayError(
-                            ErrorCode.LLM_RATE_LIMITED.value,
-                            (
-                                f"云端模型服务 ({self._config.provider_preset}) "
-                                "请求触发限流 (HTTP 429)，请稍后重试。"
-                            ),
-                            http_status=429,
-                            provider_preset=self._config.provider_preset,
-                            meta={"http_status": 429, "retry_after": 30.0},
-                        )
-                    if resp.status_code in (401, 403):
+                            backoff_delay = min(4.0, 0.5 * (2**attempt))
+                        else:
+                            raise LLMGatewayError(
+                                ErrorCode.LLM_RATE_LIMITED.value,
+                                (
+                                    f"云端模型服务 ({self._config.provider_preset}) "
+                                    "请求触发限流 (HTTP 429)，请稍后重试。"
+                                ),
+                                http_status=429,
+                                provider_preset=self._config.provider_preset,
+                                meta={"http_status": 429, "retry_after": 30.0},
+                            )
+                    elif resp.status_code in (401, 403):
                         raise LLMGatewayError(
                             ErrorCode.LLM_INVALID_API.value,
                             (
@@ -320,7 +355,7 @@ class CloudOpenAICompatibleClient(BaseLLMClient):
                             provider_preset=self._config.provider_preset,
                             meta={"http_status": resp.status_code},
                         )
-                    if resp.status_code == 404:
+                    elif resp.status_code == 404:
                         raise LLMGatewayError(
                             ErrorCode.LLM_INVALID_API.value,
                             "请配置正确 API：当前大模型接口地址或模型名称不存在 (HTTP 404)。",
@@ -328,45 +363,48 @@ class CloudOpenAICompatibleClient(BaseLLMClient):
                             provider_preset=self._config.provider_preset,
                             meta={"http_status": 404},
                         )
-                    if resp.status_code == 400 and "response_format" in payload:
-                        # Caller handles fallback retry without response_format
+                    elif resp.status_code == 400 and "response_format" in payload:
                         raise ValueError(
                             _scrub_secret(
                                 f"HTTP 400 response_format rejected: {resp.text[:240]}",
                                 self._api_key,
                             )
                         )
-                    if resp.status_code >= 500:
+                    elif resp.status_code >= 500:
                         if attempt < self._max_retries:
-                            await asyncio.sleep(min(4.0, 0.4 * (2**attempt)))
-                            continue
-                        raise LLMGatewayError(
-                            ErrorCode.LLM_UPSTREAM_ERROR.value,
-                            f"云端大模型服务端返回异常 HTTP {resp.status_code}。",
-                            http_status=502,
-                            provider_preset=self._config.provider_preset,
-                            meta={"http_status": resp.status_code},
-                        )
-                    resp.raise_for_status()
-                    decoded: dict[str, Any] = resp.json()
-                    return decoded
+                            backoff_delay = min(4.0, 0.4 * (2**attempt))
+                        else:
+                            raise LLMGatewayError(
+                                ErrorCode.LLM_UPSTREAM_ERROR.value,
+                                f"云端大模型服务端返回异常 HTTP {resp.status_code}。",
+                                http_status=502,
+                                provider_preset=self._config.provider_preset,
+                                meta={"http_status": resp.status_code},
+                            )
+                    else:
+                        resp.raise_for_status()
+                        decoded: dict[str, Any] = resp.json()
+                        return decoded
                 except (
                     LLMGatewayError,
                     DataSourceRateLimitError,
                     DataSourceUnavailableError,
+                    InvalidRequestError,
                     ValueError,
                 ):
                     raise
                 except httpx.TimeoutException as exc:
                     last_exc = exc
                     if attempt < self._max_retries:
-                        await asyncio.sleep(min(4.0, 0.4 * (2**attempt)))
-                        continue
+                        backoff_delay = min(4.0, 0.4 * (2**attempt))
                 except (httpx.HTTPError, OSError) as exc:
                     last_exc = exc
                     if attempt < self._max_retries:
-                        await asyncio.sleep(min(4.0, 0.4 * (2**attempt)))
-                        continue
+                        backoff_delay = min(4.0, 0.4 * (2**attempt))
+
+            # Retry backoff sleep runs strictly OUTSIDE `self._semaphore` to avoid starvation
+            if backoff_delay is not None:
+                await asyncio.sleep(backoff_delay)
 
         raise classify_llm_exception(
             last_exc or RuntimeError("cloud LLM request failed"),
@@ -412,16 +450,35 @@ class CloudOpenAICompatibleClient(BaseLLMClient):
             raw_resp = await self._post_completion(base_payload)
         except ValueError as exc:
             if "response_format" not in str(exc):
+                get_metrics_registry().inc_counter("llm.errors.parse", 1)
+                get_metrics_registry().observe_latency(
+                    "llm.latency_ms", (time.perf_counter() - started) * 1000.0
+                )
                 raise
             used_fallback = True
             fallback_payload = {
                 k: v for k, v in base_payload.items() if k != "response_format"
             }
-            raw_resp = await self._post_completion(fallback_payload)
+            try:
+                raw_resp = await self._post_completion(fallback_payload)
+            except Exception as fb_exc:
+                _record_llm_error_metric(fb_exc, (time.perf_counter() - started) * 1000.0)
+                raise
+        except Exception as exc:
+            _record_llm_error_metric(exc, (time.perf_counter() - started) * 1000.0)
+            raise
 
         raw_text = self._extract_choice_text(raw_resp)
-        parsed = parse_and_validate_json(raw_text, schema=schema)
+        try:
+            parsed = parse_and_validate_json(raw_text, schema=schema)
+        except Exception:
+            get_metrics_registry().inc_counter("llm.errors.parse", 1)
+            get_metrics_registry().observe_latency(
+                "llm.latency_ms", (time.perf_counter() - started) * 1000.0
+            )
+            raise
         elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+        get_metrics_registry().observe_latency("llm.latency_ms", elapsed_ms)
 
         usage = raw_resp.get("usage") if isinstance(raw_resp.get("usage"), dict) else {}
         total_reported = (

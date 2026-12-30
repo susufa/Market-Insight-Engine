@@ -1,15 +1,29 @@
 services:
   mie:
     build: .
-    image: market-insight-engine:0.7.7
+    image: market-insight-engine:0.12.7
     container_name: mie-app
     restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     # Override MIE_HOST_PORT (e.g. MIE_HOST_PORT=18080) if host port 8000 is occupied,
     # and include http://127.0.0.1:18080 in MIE_CORS_ORIGINS if accessed externally.
+    # SECURITY:
+    # Default bind is loopback-only (`127.0.0.1`). Inside containers MIE_HOST listens
+    # on 0.0.0.0 so port-forwarding works, and MIE_ENFORCE_API_TOKEN=true stays enabled
+    # by default. Provide a strong random MIE_API_TOKEN before starting:
+    #   MIE_API_TOKEN="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
     ports:
-      - "${MIE_HOST_PORT:-8000}:8000"
+      - "127.0.0.1:${MIE_HOST_PORT:-8000}:8000"
     volumes:
       - "./data:/app/data"
+      - "./logs:/app/logs"
+      - "mie-cache:/app/.cache"
     env_file:
       - path: .env
         required: false
@@ -23,6 +37,7 @@ services:
       MIE_ALLOWED_HOSTS: '${MIE_ALLOWED_HOSTS:-["127.0.0.1","localhost"]}'
       MIE_CORS_ORIGINS: '${MIE_CORS_ORIGINS:-["http://127.0.0.1:8000","http://localhost:8000"]}'
       MIE_TRUSTED_PROXIES: '${MIE_TRUSTED_PROXIES:-[]}'
+      MIE_ENFORCE_API_TOKEN: "${MIE_ENFORCE_API_TOKEN:-true}"
       MIE_API_TOKEN: "${MIE_API_TOKEN:-}"
     healthcheck:
       test:
@@ -36,3 +51,6 @@ services:
       timeout: 5s
       retries: 3
       start_period: 15s
+
+volumes:
+  mie-cache:

@@ -14,6 +14,7 @@ the sibling wire) and deliberately avoids EastMoney `push2` endpoints.
 from __future__ import annotations
 
 import asyncio
+import re
 from datetime import datetime
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -30,6 +31,23 @@ from news.providers.base import (
 _CLS_TELEGRAPH_URL = "https://www.cls.cn/nodeapi/telegraphList"
 _SINA_WIRE_URL = "https://zhibo.sina.com.cn/api/zhibo/feed"
 _SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
+_BRACKET_HEADLINE_RE = re.compile(r"^【([^】]{2,80})】\s*(.*)$", re.DOTALL)
+
+
+def _extract_wire_headline(raw_title: str, body: str) -> str:
+    """Extract a concise headline from wire text instead of duplicating a 120-char prefix."""
+    clean_title = str(raw_title or "").strip()
+    if clean_title and not (len(clean_title) >= 40 and body.startswith(clean_title)):
+        return clean_title
+    clean_body = str(body or "").strip()
+    if not clean_body:
+        return clean_title
+    m = _BRACKET_HEADLINE_RE.match(clean_body)
+    if m:
+        return m.group(1).strip()
+    if clean_title:
+        return clean_title
+    return clean_body[:60].rstrip() + ("…" if len(clean_body) > 60 else "")
 
 
 def _extract_cls_symbols(item: dict[str, Any]) -> list[str]:
@@ -100,10 +118,7 @@ class ChineseFinanceWireProvider(BaseNewsProvider):
             brief = clean_html_snippet(
                 str(item.get("brief") or item.get("content") or "")
             )
-            raw_title = str(item.get("title") or "").strip()
-            if not raw_title and brief:
-                # Extract bracketed headline e.g. 【贵州茅台：...】 when title omitted
-                raw_title = brief[:120]
+            raw_title = _extract_wire_headline(str(item.get("title") or ""), brief)
             if not raw_title:
                 continue
             item_id = str(item.get("id") or "").strip()
@@ -166,7 +181,7 @@ class ChineseFinanceWireProvider(BaseNewsProvider):
             summary = clean_html_snippet(str(item.get("rich_text") or ""))
             if not summary:
                 continue
-            title = str(item.get("title") or "").strip() or summary[:120]
+            title = _extract_wire_headline(str(item.get("title") or ""), summary)
             item_id = str(item.get("id") or "").strip()
             raw_url = str(item.get("docurl") or "").strip()
             if not raw_url and item_id:

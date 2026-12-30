@@ -237,12 +237,15 @@ def is_blocked_search_engine(value: str) -> bool:
     if not cleaned:
         return False
 
-    # 1. Exact/substring match on normalized identifier
+    # 1. Exact or delimiter-bounded token match on normalized identifier
     normalized_id = re.sub(r"[^a-z0-9._-]", "", cleaned)
     if normalized_id in _BLOCKED_SEARCH_TOKENS:
         return True
+    parts = [p for p in re.split(r"[^a-z0-9.]+", cleaned) if p]
     for token in _BLOCKED_SEARCH_TOKENS:
-        if token in normalized_id:
+        if token in parts:
+            return True
+        if "." not in token and len(token) >= 5 and token in normalized_id:
             return True
 
     # 2. Domain/path check if formatted like a URL or host
@@ -250,12 +253,18 @@ def is_blocked_search_engine(value: str) -> bool:
     try:
         parsed = urlsplit(candidate_url)
         host = (parsed.hostname or "").lower()
-        host_and_path = f"{host}{parsed.path}".lower()
+        path_lower = parsed.path.lower()
         for domain in _BLOCKED_SEARCH_DOMAINS:
-            if host == domain or host.endswith(f".{domain}") or domain in host_and_path:
+            if "/" in domain:
+                dom_host, dom_path = domain.split("/", 1)
+                if (host == dom_host or host.endswith(f".{dom_host}")) and path_lower.startswith(
+                    f"/{dom_path}"
+                ):
+                    return True
+            elif host == domain or host.endswith(f".{domain}"):
                 return True
-    except Exception:
-        pass
+    except ValueError:
+        return False
     return False
 
 
@@ -361,7 +370,7 @@ _EXPLICIT_ENTITY_ALIASES: dict[str, str] = {
     "丰田": "7203.JP",
     "SONY": "6758.JP",
     "索尼": "6758.JP",
-    "MEDIANTEK": "2454.TW",
+    "MEDIATEK": "2454.TW",
     "联发科": "2454.TW",
     "鸿海": "2317.TW",
     "HON HAI": "2317.TW",

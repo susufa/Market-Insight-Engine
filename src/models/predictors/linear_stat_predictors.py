@@ -7,7 +7,6 @@ Regularized linear and classical statistical time-series benchmarks (`ridge`,
 
 from __future__ import annotations
 
-import json
 import math
 from pathlib import Path
 from typing import Any
@@ -16,9 +15,8 @@ import numpy as np
 from scipy.optimize import minimize_scalar
 from sklearn.linear_model import ElasticNet, Ridge
 
-from core.security import resolve_safe_path
 from core.version import APP_VERSION
-from models.artifact_security import atomic_write_text, safe_read_bytes
+from models.artifact_security import load_json_payload, save_json_payload
 from models.feature_pipeline import CausalScalerState
 from models.predictors.base import QuantPredictorAdapter, extract_vol_vector
 
@@ -85,7 +83,6 @@ class RidgeLinearQuantPredictor(QuantPredictorAdapter):
 
     def _save_model_payload(self, directory: Path) -> str:
         fname = f"{self.model_name}_{self.model_version}.json"
-        target = Path(resolve_safe_path(directory, fname, allow_symlinks=False))
         payload = {
             "serialization_format": self.serialization_format,
             "model_family": self.model_family,
@@ -94,12 +91,10 @@ class RidgeLinearQuantPredictor(QuantPredictorAdapter):
             "intercept": self._intercept,
             "scaler": self._scaler.to_dict(),
         }
-        atomic_write_text(target, json.dumps(payload, indent=2), allowed_root=directory)
-        return fname
+        return save_json_payload(directory, fname, payload, indent=2)
 
     def _load_model_payload(self, directory: Path, primary_filename: str) -> None:
-        target = Path(resolve_safe_path(directory, primary_filename, allow_symlinks=False))
-        data = json.loads(safe_read_bytes(target, allowed_root=directory).decode("utf-8"))
+        data = load_json_payload(directory, primary_filename)
         self._alpha = float(data.get("alpha", self._alpha))
         self._coef = np.asarray(data["coef"], dtype=float)
         self._intercept = float(data["intercept"])
@@ -170,7 +165,6 @@ class ElasticNetVolScaledPredictor(QuantPredictorAdapter):
 
     def _save_model_payload(self, directory: Path) -> str:
         fname = f"{self.model_name}_{self.model_version}.json"
-        target = Path(resolve_safe_path(directory, fname, allow_symlinks=False))
         payload = {
             "serialization_format": self.serialization_format,
             "model_family": self.model_family,
@@ -180,12 +174,10 @@ class ElasticNetVolScaledPredictor(QuantPredictorAdapter):
             "intercept": self._intercept,
             "scaler": self._scaler.to_dict(),
         }
-        atomic_write_text(target, json.dumps(payload, indent=2), allowed_root=directory)
-        return fname
+        return save_json_payload(directory, fname, payload, indent=2)
 
     def _load_model_payload(self, directory: Path, primary_filename: str) -> None:
-        target = Path(resolve_safe_path(directory, primary_filename, allow_symlinks=False))
-        data = json.loads(safe_read_bytes(target, allowed_root=directory).decode("utf-8"))
+        data = load_json_payload(directory, primary_filename)
         self._alpha = float(data.get("alpha", self._alpha))
         self._l1_ratio = float(data.get("l1_ratio", self._l1_ratio))
         self._coef = np.asarray(data["coef"], dtype=float)
@@ -284,7 +276,6 @@ class ETSArimaStatPredictor(QuantPredictorAdapter):
 
     def _save_model_payload(self, directory: Path) -> str:
         fname = f"{self.model_name}_{self.model_version}.json"
-        target = Path(resolve_safe_path(directory, fname, allow_symlinks=False))
         payload = {
             "serialization_format": self.serialization_format,
             "model_family": self.model_family,
@@ -295,12 +286,10 @@ class ETSArimaStatPredictor(QuantPredictorAdapter):
             "lag_indices": self._lag_indices,
             "ets_blend": self._ets_blend,
         }
-        atomic_write_text(target, json.dumps(payload, indent=2), allowed_root=directory)
-        return fname
+        return save_json_payload(directory, fname, payload, indent=2)
 
     def _load_model_payload(self, directory: Path, primary_filename: str) -> None:
-        target = Path(resolve_safe_path(directory, primary_filename, allow_symlinks=False))
-        data = json.loads(safe_read_bytes(target, allowed_root=directory).decode("utf-8"))
+        data = load_json_payload(directory, primary_filename)
         self._alpha_ets = float(data.get("alpha_ets", 0.25))
         self._ets_level = float(data.get("ets_level", 0.0))
         self._ar_weights = [float(x) for x in data.get("ar_weights", [])]

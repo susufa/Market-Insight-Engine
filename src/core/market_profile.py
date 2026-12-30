@@ -40,6 +40,8 @@ class MarketProfile:
     trading_sessions: str
     price_limit_rule: str
     live_supported: bool = False
+    close_hour: int = 15
+    close_minute: int = 0
 
     def zoneinfo(self) -> ZoneInfo:
         return ZoneInfo(self.timezone)
@@ -75,6 +77,8 @@ MARKET_PROFILES: dict[ListingRegion, MarketProfile] = {
         trading_sessions="09:30-12:00, 13:00-16:00",
         price_limit_rule="无涨跌停限制（设冷静期机制 VCM）",
         live_supported=True,
+        close_hour=16,
+        close_minute=0,
     ),
     "US": MarketProfile(
         region="US",
@@ -90,6 +94,8 @@ MARKET_PROFILES: dict[ListingRegion, MarketProfile] = {
         trading_sessions="09:30-16:00 ET (EDT/EST auto)",
         price_limit_rule="无涨跌停限制（设三级大盘熔断与 LULD 波动带）",
         live_supported=True,
+        close_hour=16,
+        close_minute=0,
     ),
     "TW": MarketProfile(
         region="TW",
@@ -105,6 +111,8 @@ MARKET_PROFILES: dict[ListingRegion, MarketProfile] = {
         trading_sessions="09:00-13:30",
         price_limit_rule="±10% 涨跌停限制",
         live_supported=True,
+        close_hour=13,
+        close_minute=30,
     ),
     "JP": MarketProfile(
         region="JP",
@@ -120,6 +128,8 @@ MARKET_PROFILES: dict[ListingRegion, MarketProfile] = {
         trading_sessions="09:00-11:30, 12:30-15:30",
         price_limit_rule="按股价档位分级设限（Price Limits by Tick Band）",
         live_supported=True,
+        close_hour=15,
+        close_minute=30,
     ),
     "KR": MarketProfile(
         region="KR",
@@ -135,6 +145,8 @@ MARKET_PROFILES: dict[ListingRegion, MarketProfile] = {
         trading_sessions="09:00-15:30",
         price_limit_rule="±30% 涨跌停限制",
         live_supported=True,
+        close_hour=15,
+        close_minute=30,
     ),
 }
 
@@ -235,6 +247,92 @@ MAJOR_INDEX_MIN_PLAUSIBLE_PRICE: dict[str, float] = {
     "KS11.KR": 500.0,
     "KQ11.KR": 200.0,
 }
+
+
+# Canonical market-provider compatibility matrix shared across routing & acquisition
+KNOWN_PROVIDER_IDS: tuple[str, ...] = (
+    "baostock",
+    "akshare",
+    "yahoo",
+    "stooq",
+    "tushare",
+    "custom",
+)
+SUPPORTED_ROUTING_MARKETS: tuple[str, ...] = ("CN", "US", "HK", "TW", "JP", "KR")
+DEFAULT_MARKET_ROUTING: dict[str, tuple[str, ...]] = {
+    "CN": ("baostock", "akshare", "tushare", "yahoo", "custom"),
+    "US": ("yahoo", "akshare", "stooq", "custom"),
+    "HK": ("yahoo", "akshare", "custom"),
+    "TW": ("yahoo", "stooq", "custom"),
+    "JP": ("yahoo", "stooq", "custom"),
+    "KR": ("yahoo", "stooq", "custom"),
+}
+
+
+def is_provider_compatible_with_market(
+    region: str,
+    provider_id: str,
+    *,
+    is_index: bool = False,
+) -> bool:
+    """Return True if `provider_id` is compatible with listing `region` (and index flag)."""
+    mkt = str(region or "").strip().upper()
+    pid = str(provider_id or "").strip().lower()
+    if mkt in ("TW", "JP", "KR") and pid in ("baostock", "akshare"):
+        return False
+    if mkt == "US" and is_index and pid in ("baostock", "akshare"):
+        return False
+    return not (mkt != "CN" and pid == "baostock")
+
+
+def filter_compatible_providers(
+    region: str,
+    provider_ids: Sequence[str],
+    *,
+    is_index: bool = False,
+) -> list[str]:
+    """Deduplicate and filter `provider_ids` by market compatibility."""
+    seen: set[str] = set()
+    out: list[str] = []
+    for raw in provider_ids:
+        pid = str(raw or "").strip().lower()
+        if not pid or pid in seen:
+            continue
+        if is_provider_compatible_with_market(region, pid, is_index=is_index):
+            seen.add(pid)
+            out.append(pid)
+    return out
+
+
+def resolve_market_provider_order(
+    region: str,
+    configured_route: Sequence[str] | None = None,
+    base_priority: Sequence[str] | None = None,
+    *,
+    is_index: bool = False,
+) -> list[str]:
+    """Build ordered, compatible provider failover list for a region/asset class."""
+    mkt = str(region or "CN").strip().upper()
+    default_tuple = DEFAULT_MARKET_ROUTING.get(mkt, DEFAULT_MARKET_ROUTING["US"])
+    if mkt in ("TW", "JP", "KR"):
+        fallback = [*default_tuple, "mock"]
+        seed = filter_compatible_providers(mkt, configured_route or (), is_index=is_index)
+        seed = seed or list(fallback)
+        return seed + [p for p in fallback if p not in seed]
+    if mkt == "US" and is_index:
+        us_idx_default = ["yahoo", "stooq", "custom"]
+        seed = filter_compatible_providers(mkt, configured_route or (), is_index=True)
+        seed = seed or list(us_idx_default)
+        extras = filter_compatible_providers(
+            mkt, [*us_idx_default, *(base_priority or ())], is_index=True
+        )
+        return seed + [p for p in extras if p not in seed]
+    seed = filter_compatible_providers(mkt, configured_route or (), is_index=is_index)
+    seed = seed or list(default_tuple)
+    extras = filter_compatible_providers(
+        mkt, [*default_tuple, *(base_priority or ())], is_index=is_index
+    )
+    return seed + [p for p in extras if p not in seed]
 
 
 def get_market_profile(region: str) -> MarketProfile:
@@ -385,6 +483,24 @@ def to_exchange_trade_date(ts: datetime | str, region: str) -> str:
     else:
         raise TypeError(f"Unsupported timestamp type for trade-date conversion: {type(ts)!r}")
     return dt.astimezone(profile.zoneinfo()).strftime("%Y-%m-%d")
+
+
+DEFAULT_REGION_BENCHMARK_MAP: dict[str, str] = {
+    "CN": "000001.SH",
+    "CN_A": "000001.SH",
+    "HK": "HSI.HK",
+    "CN_HK": "HSI.HK",
+    "US": "SPX.US",
+    "TW": "TWII.TW",
+    "JP": "N225.JP",
+    "KR": "KS11.KR",
+}
+
+
+def get_default_benchmark_symbol(region: str | None) -> str:
+    """Return canonical default benchmark index symbol for a market region."""
+    key = str(region or "CN").strip().upper()
+    return DEFAULT_REGION_BENCHMARK_MAP.get(key, "000001.SH")
 
 
 def check_index_price_plausibility(symbol: str, prices: Sequence[float]) -> bool:

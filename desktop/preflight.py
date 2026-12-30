@@ -16,6 +16,7 @@ import ctypes
 import os
 import shutil
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -31,12 +32,34 @@ _MB_ICONERROR = 0x00000010
 _MB_ICONWARNING = 0x00000030
 
 
+def _preflight_locale() -> str:
+    raw = os.getenv("MIE_LOCALE", "").strip().lower()
+    if raw.startswith("en"):
+        return "en-US"
+    if "tw" in raw or "hk" in raw or "hant" in raw:
+        return "zh-TW"
+    return "zh-CN"
+
+
+def _pf_text(zh_cn: str, zh_tw: str, en_us: str) -> str:
+    loc = _preflight_locale()
+    if loc == "en-US":
+        return en_us
+    if loc == "zh-TW":
+        return zh_tw
+    return zh_cn
+
+
 class PreflightCheckError(RuntimeError):
     """Raised when a mandatory runtime prerequisite prevents safe desktop launch."""
 
-    def __init__(self, message: str, *, title: str = "Market Insight Engine 启动检查失败") -> None:
+    def __init__(self, message: str, *, title: str | None = None) -> None:
         super().__init__(message)
-        self.title = title
+        self.title = title or _pf_text(
+            "Market Insight Engine 启动检查失败",
+            "Market Insight Engine 啟動檢查失敗",
+            "Market Insight Engine Preflight Failed",
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,8 +118,14 @@ def check_directory_writable(directory: Path) -> None:
         probe.unlink(missing_ok=True)
     except Exception as exc:
         raise PreflightCheckError(
-            f"目录无写入权限，无法继续启动：\n{directory}\n\n"
-            f"请检查文件夹只读属性或安全软件拦截（详情：{exc}）。"
+            _pf_text(
+                f"目录无写入权限，无法继续启动：\n{directory}\n\n"
+                f"请检查文件夹只读属性或安全软件拦截（详情：{exc}）。",
+                f"目錄無寫入權限，無法繼續啟動：\n{directory}\n\n"
+                f"請檢查資料夾唯讀屬性或安全軟體攔截（詳情：{exc}）。",
+                f"Directory is not writable:\n{directory}\n\n"
+                f"Please check read-only attributes or security software ({exc}).",
+            )
         ) from exc
 
 
@@ -112,13 +141,29 @@ def check_disk_space(
     free_mb = round(usage.free / (1024.0 * 1024.0), 1)
     if free_mb < min_block_mb:
         raise PreflightCheckError(
-            f"磁盘可用空间严重不足（当前仅剩 {free_mb:.1f} MB，最低要求 {min_block_mb:.0f} MB）：\n"
-            f"{probe_target}\n\n请清理磁盘空间后再启动 Market Insight Engine。"
+            _pf_text(
+                "磁盘可用空间严重不足"
+                f"（当前仅剩 {free_mb:.1f} MB，最低要求 {min_block_mb:.0f} MB）：\n"
+                f"{probe_target}\n\n请清理磁盘空间后再启动 Market Insight Engine。",
+                "磁碟可用空間嚴重不足"
+                f"（目前僅剩 {free_mb:.1f} MB，最低需求 {min_block_mb:.0f} MB）：\n"
+                f"{probe_target}\n\n請清理磁碟空間後再啟動 Market Insight Engine。",
+                f"Insufficient free disk space ({free_mb:.1f} MB free, "
+                f"minimum {min_block_mb:.0f} MB):\n"
+                f"{probe_target}\n\n"
+                "Please free up disk space before launching Market Insight Engine.",
+            )
         )
     if free_mb < warn_mb:
         return (
             free_mb,
-            f"磁盘剩余空间较低（{free_mb:.1f} MB < {warn_mb:.0f} MB），建议适时预留充足存储空间。",
+            _pf_text(
+                f"磁盘剩余空间较低（{free_mb:.1f} MB < {warn_mb:.0f} MB），"
+                "建议适时预留充足存储空间。",
+                f"磁碟剩餘空間較低（{free_mb:.1f} MB < {warn_mb:.0f} MB），"
+                "建議適時預留充足儲存空間。",
+                f"Low free disk space ({free_mb:.1f} MB < {warn_mb:.0f} MB).",
+            ),
         )
     return free_mb, None
 
@@ -154,6 +199,7 @@ def run_preflight(
     notify_gui: bool = True,
     warn_disk_mb: float = 500.0,
     block_disk_mb: float = 50.0,
+    on_stage: Callable[[str], None] | None = None,
 ) -> PreflightReport:
     """
     Execute all desktop preflight checks, write `logs/launcher_boot.log`,
@@ -165,6 +211,8 @@ def run_preflight(
     warnings: list[str] = []
 
     try:
+        if on_stage is not None:
+            on_stage("preflight")
         # 1. Directory write permissions (`data/` first, then `logs/`)
         check_directory_writable(data_dir)
         check_directory_writable(logs_dir)
@@ -182,11 +230,25 @@ def run_preflight(
         wv2_ver = check_webview2_runtime()
         if require_webview2 and not wv2_ver:
             raise PreflightCheckError(
-                "未检测到 Microsoft Edge WebView2 Runtime，桌面窗口无法启动。\n\n"
-                "请访问微软官方页面下载安装 Evergreen Bootstrapper（免费轻量组件）：\n"
-                "https://developer.microsoft.com/microsoft-edge/webview2/\n\n"
-                "安装完成后重新双击 MIE_Launcher.exe 即可。",
-                title="缺少 WebView2 运行时组件",
+                _pf_text(
+                    "未检测到 Microsoft Edge WebView2 Runtime，桌面窗口无法启动。\n\n"
+                    "请访问微软官方页面下载安装 Evergreen Bootstrapper（免费轻量组件）：\n"
+                    "https://developer.microsoft.com/microsoft-edge/webview2/\n\n"
+                    "安装完成后重新双击 MIE_Launcher.exe 即可。",
+                    "未偵測到 Microsoft Edge WebView2 Runtime，桌面視窗無法啟動。\n\n"
+                    "請前往微軟官方頁面下載安裝 Evergreen Bootstrapper：\n"
+                    "https://developer.microsoft.com/microsoft-edge/webview2/\n\n"
+                    "安裝完成後重新開啟 MIE_Launcher.exe 即可。",
+                    "Microsoft Edge WebView2 Runtime was not detected.\n\n"
+                    "Download and install the Evergreen Bootstrapper from:\n"
+                    "https://developer.microsoft.com/microsoft-edge/webview2/\n\n"
+                    "Then relaunch MIE_Launcher.exe.",
+                ),
+                title=_pf_text(
+                    "缺少 WebView2 运行时组件",
+                    "缺少 WebView2 執行階段元件",
+                    "Missing WebView2 Runtime",
+                ),
             )
 
         # 4. Primary monitor physical resolution & DPI scaling

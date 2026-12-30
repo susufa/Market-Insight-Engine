@@ -22,13 +22,14 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 
 from acquisition.base import BaseProvider, RawProviderResponse, VolumeUnit
-from acquisition.providers.akshare_provider import AsyncRateLimiter
+from acquisition.providers.health import get_provider_rate_limiter
 from config import get_settings
 from core.entities import Market, Timeframe
 from core.exceptions import (
     DataSourceRateLimitError,
     DataSourceUnavailableError,
 )
+from core.executors import run_in_io_executor
 from core.market_profile import (
     get_market_profile,
     infer_exchange_code,
@@ -161,7 +162,8 @@ class YahooFinanceProvider(BaseProvider):
         request_timeout: float = 20.0,
         proxy_url: str | None = None,
     ) -> None:
-        self._rate_limiter = AsyncRateLimiter(
+        self._rate_limiter = get_provider_rate_limiter(
+            "yahoo",
             requests_per_second=requests_per_second,
             min_interval_seconds=min_request_interval_seconds,
         )
@@ -205,8 +207,8 @@ class YahooFinanceProvider(BaseProvider):
             cfg = get_settings()
             if cfg.proxy_url and cfg.proxy_url.strip():
                 return cfg.proxy_url.strip()
-        except Exception:
-            pass
+        except (OSError, ValueError, RuntimeError) as exc:
+            logger.debug("Yahoo proxy settings lookup failed: %s", exc)
         for env_key in ("MIE_PROXY_URL", "HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"):
             val = os.getenv(env_key, "").strip()
             if val:
@@ -244,10 +246,9 @@ class YahooFinanceProvider(BaseProvider):
                 return hist is not None and not hist.empty
 
         try:
-            loop = asyncio.get_running_loop()
             return bool(
                 await asyncio.wait_for(
-                    loop.run_in_executor(None, _probe),
+                    run_in_io_executor(_probe),
                     timeout=self._timeout,
                 )
             )
@@ -355,9 +356,8 @@ class YahooFinanceProvider(BaseProvider):
         for attempt in range(1, self._max_retries + 1):
             await self._rate_limiter.acquire()
             try:
-                loop = asyncio.get_running_loop()
                 raw_df = await asyncio.wait_for(
-                    loop.run_in_executor(None, _fetch_sync),
+                    run_in_io_executor(_fetch_sync),
                     timeout=self._timeout,
                 )
                 break
@@ -402,6 +402,7 @@ class YahooFinanceProvider(BaseProvider):
         )
         last_trade_date = str(norm_df["date"].iloc[-1]) if not norm_df.empty else None
         err_msg = ""
+        empty_window = bool(norm_df.empty and last_err is None)
         if norm_df.empty:
             err_msg = (
                 f"Yahoo Finance returned 0 bars for {canonical} ({yf_ticker}) "
@@ -429,6 +430,7 @@ class YahooFinanceProvider(BaseProvider):
             error_message=err_msg,
             metadata={
                 "row_count": len(norm_df),
+                "empty_window": empty_window,
                 "yahoo_ticker": yf_ticker,
                 "region": region,
                 "currency": profile.currency,
@@ -652,14 +654,13 @@ class YahooFinanceProvider(BaseProvider):
                             )
                             if mapped is not None:
                                 items.append(mapped)
-                    except Exception:
-                        pass
+                    except (KeyError, TypeError, ValueError, OSError, RuntimeError) as exc:
+                        logger.debug("Yahoo fallback symbol probe skipped for %s: %s", cand_yf, exc)
                 return items
 
         await self._rate_limiter.acquire()
-        loop = asyncio.get_running_loop()
         raw_items = await asyncio.wait_for(
-            loop.run_in_executor(None, _search_sync),
+            run_in_io_executor(_search_sync),
             timeout=self._timeout,
         )
         deduped: dict[str, dict[str, Any]] = {}
@@ -722,8 +723,7 @@ class YahooFinanceProvider(BaseProvider):
                 return rates
 
         await self._rate_limiter.acquire()
-        loop = asyncio.get_running_loop()
         return await asyncio.wait_for(
-            loop.run_in_executor(None, _fetch_fx_sync),
+            run_in_io_executor(_fetch_fx_sync),
             timeout=self._timeout,
         )

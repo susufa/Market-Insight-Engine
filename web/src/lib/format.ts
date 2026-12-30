@@ -1,4 +1,6 @@
 /** Small, allocation-free formatting helpers shared by every panel. */
+import type { Locale } from '../i18n/types';
+import { getCurrencySymbol } from './portfolioUtils';
 
 export const isNum = (v: unknown): v is number =>
   typeof v === 'number' && Number.isFinite(v);
@@ -27,16 +29,45 @@ export function fmtPct(value: number | null | undefined, digits = 2): string {
   return sign + value.toFixed(digits) + '%';
 }
 
-export function fmtCompact(value: number | null | undefined, unit = ''): string {
+export function fmtCompact(
+  value: number | null | undefined,
+  unit = '',
+  locale: Locale = 'zh-CN',
+): string {
   if (!isNum(value)) return '—';
   const abs = Math.abs(value);
-  if (abs >= 1e8) return (value / 1e8).toFixed(2) + '亿' + unit;
-  if (abs >= 1e4) return (value / 1e4).toFixed(2) + '万' + unit;
-  return value.toLocaleString('zh-CN') + unit;
+  if (locale === 'en-US') {
+    if (abs >= 1e9) return (value / 1e9).toFixed(2) + 'B' + unit;
+    if (abs >= 1e6) return (value / 1e6).toFixed(2) + 'M' + unit;
+    if (abs >= 1e3) return (value / 1e3).toFixed(2) + 'K' + unit;
+    return value.toLocaleString('en-US') + unit;
+  }
+  const yi = locale === 'zh-TW' ? '億' : '亿';
+  const wan = locale === 'zh-TW' ? '萬' : '万';
+  if (abs >= 1e8) return (value / 1e8).toFixed(2) + yi + unit;
+  if (abs >= 1e4) return (value / 1e4).toFixed(2) + wan + unit;
+  return value.toLocaleString(locale) + unit;
 }
 
-export const fmtVolume = (v: number | null | undefined) => fmtCompact(v, '股');
-export const fmtAmount = (v: number | null | undefined) => fmtCompact(v, '元');
+export const fmtVolume = (v: number | null | undefined, locale: Locale = 'zh-CN') =>
+  locale === 'en-US' ? fmtCompact(v, '', 'en-US') : fmtCompact(v, '股', locale);
+
+export const fmtAmount = (
+  v: number | null | undefined,
+  locale: Locale = 'zh-CN',
+  currency = 'CNY',
+): string => {
+  if (!isNum(v)) return '—';
+  const cur = (currency || 'CNY').trim().toUpperCase();
+  const sym = getCurrencySymbol(cur);
+  if (locale === 'en-US') {
+    return `${sym}${fmtCompact(v, '', 'en-US')}`;
+  }
+  if (cur === 'CNY') {
+    return fmtCompact(v, '元', locale);
+  }
+  return `${sym}${fmtCompact(v, '', locale)}`;
+};
 
 export function fmtDate(ts: string | null | undefined): string {
   if (!ts) return '—';

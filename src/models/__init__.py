@@ -12,12 +12,14 @@ from models.entities import (
     PredictionResult,
     PredictionTaskType,
 )
-from models.features import FEATURE_NAMES, FeaturePipeline
+from models.feature_pipeline import FEATURE_NAMES, FEATURE_SCHEMA_VERSION, QuantFeaturePipeline
 from models.ml.lgbm_predictor import LightGBMPredictor
 from models.registry import ModelRegistry
 from models.validation.evaluator import WalkForwardEvaluator
 from models.validation.leakage_guard import DataLeakageGuard
 from models.validation.splitter import TimeSeriesSplitter
+
+FeaturePipeline = QuantFeaturePipeline
 
 __all__ = [
     "PredictionHorizon",
@@ -25,7 +27,9 @@ __all__ = [
     "PredictionResult",
     "ModelEvaluationSummary",
     "FEATURE_NAMES",
+    "FEATURE_SCHEMA_VERSION",
     "FeaturePipeline",
+    "QuantFeaturePipeline",
     "NaiveBaselinePredictor",
     "MovingAverageLinearPredictor",
     "LightGBMPredictor",

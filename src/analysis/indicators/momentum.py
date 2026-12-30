@@ -100,36 +100,38 @@ def compute_rsi(close: pl.Series, period: int = 14) -> pl.Series:
     if n <= period:
         return pl.Series(f"rsi_{period}", [None] * n, dtype=pl.Float64)
 
-    alpha = 1.0 / period
-    df = (
-        close.to_frame("close")
-        .with_columns(diff=pl.col("close").diff())
-        .with_columns(
-            up=pl.when(pl.col("diff") > 0).then(pl.col("diff")).otherwise(0.0),
-            down=pl.when(pl.col("diff") < 0).then(-pl.col("diff")).otherwise(0.0),
-        )
-        .with_columns(
-            avg_up=pl.col("up").ewm_mean(alpha=alpha, adjust=False),
-            avg_down=pl.col("down").ewm_mean(alpha=alpha, adjust=False),
-        )
-    )
+    # Standard Wilder smoothing initialized with SMA of the first `period` deltas
+    # (unified with `analysis.backtest._rsi_vectorized`).
+    close_arr = close.to_numpy().astype(np.float64)
+    out = np.full(n, np.nan, dtype=np.float64)
+    deltas = np.diff(close_arr)
+    gains = np.where(np.isfinite(deltas) & (deltas > 0.0), deltas, 0.0)
+    losses = np.where(np.isfinite(deltas) & (deltas < 0.0), -deltas, 0.0)
+    finite_deltas = np.isfinite(deltas)
 
-    rs = pl.col("avg_up") / pl.col("avg_down")
+    avg_gain = float(np.mean(gains[:period]))
+    avg_loss = float(np.mean(losses[:period]))
+    if np.all(finite_deltas[:period]):
+        if avg_loss == 0.0:
+            out[period] = 100.0 if avg_gain > 0.0 else 50.0
+        else:
+            out[period] = 100.0 - (100.0 / (1.0 + (avg_gain / avg_loss)))
 
-    rsi_expr = (
-        pl.when(pl.col("avg_down") == 0.0)
-        .then(pl.when(pl.col("avg_up") == 0.0).then(50.0).otherwise(100.0))
-        .when(pl.col("avg_up") == 0.0)
-        .then(0.0)
-        .otherwise(100.0 - (100.0 / (1.0 + rs)))
-    )
+    alpha = 1.0 / float(period)
+    for idx in range(period, deltas.size):
+        if not finite_deltas[idx]:
+            continue
+        avg_gain = (1.0 - alpha) * avg_gain + alpha * gains[idx]
+        avg_loss = (1.0 - alpha) * avg_loss + alpha * losses[idx]
+        if avg_loss == 0.0:
+            out[idx + 1] = 100.0 if avg_gain > 0.0 else 50.0
+        else:
+            out[idx + 1] = 100.0 - (100.0 / (1.0 + (avg_gain / avg_loss)))
 
-    # Invalidate values before warm-up period
-    result = df.select(
-        pl.when(pl.int_range(0, n) < period).then(None).otherwise(rsi_expr).alias(f"rsi_{period}")
-    ).get_column(f"rsi_{period}")
-
-    return result
+    values: list[float | None] = [
+        None if (i < period or not np.isfinite(out[i])) else float(out[i]) for i in range(n)
+    ]
+    return pl.Series(f"rsi_{period}", values, dtype=pl.Float64)
 
 
 def compute_kdj(

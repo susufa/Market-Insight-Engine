@@ -9,8 +9,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import re
-import threading
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -21,13 +19,32 @@ import pandas as pd
 
 from acquisition.base import BaseProvider, RawProviderResponse, VolumeUnit
 from acquisition.catalog_seed import clean_security_display_name
-from config import get_settings
+from acquisition.providers.akshare_helpers import (
+    _EM_PUSH2_CHANNEL_KEY,
+    _filter_df_by_date_range,
+    _is_eastmoney_func,
+    _is_em_disconnect_or_rate_limit,
+    _resolve_em_cooldown_seconds,
+    get_provider_cooldown_remaining,
+    is_eastmoney_in_cooldown,
+    normalize_symbol_parts,
+    reset_eastmoney_cooldown,
+    reset_provider_rate_limiters_and_breakers,
+    trigger_eastmoney_cooldown,
+    trigger_provider_cooldown,
+)
+from acquisition.providers.akshare_intraday import AKShareIntradayMixin
+from acquisition.providers.health import (
+    AsyncRateLimiter,  # noqa: F401 - backward-compatible re-export
+    get_provider_rate_limiter,  # noqa: F401 - backward-compatible re-export
+    )
 from core.entities import AssetType, ListingStatus, Market, Security, Timeframe
 from core.exceptions import (
     DataSourceRateLimitError,
     DataSourceSchemaChangedError,
     DataSourceUnavailableError,
 )
+from core.executors import run_in_io_executor
 from core.market_profile import is_index_symbol, normalize_symbol
 
 logger = logging.getLogger("AKShareProvider")
@@ -41,140 +58,8 @@ _AK_INTRADAY_PERIOD_MAP: dict[Timeframe, str] = {
     Timeframe.H1: "60",
 }
 
-_EM_COOLING_LOCK = threading.Lock()
-_EM_PUSH2_COOLING_UNTIL: float = 0.0
-_EM_PUSH2_LAST_REASON: str = ""
 
-
-def _resolve_em_cooldown_seconds(override: float | None = None) -> float:
-    if override is not None:
-        return max(0.0, float(override))
-    try:
-        return max(0.0, float(get_settings().acq_em_cooldown_seconds))
-    except Exception:
-        return 300.0
-
-
-def trigger_eastmoney_cooldown(seconds: float | None = None, reason: str = "") -> float:
-    """Place process-wide EastMoney `push2` endpoints into temporary circuit-breaker cooldown."""
-    global _EM_PUSH2_COOLING_UNTIL, _EM_PUSH2_LAST_REASON
-    dur = _resolve_em_cooldown_seconds(seconds)
-    until = time.monotonic() + dur
-    with _EM_COOLING_LOCK:
-        _EM_PUSH2_COOLING_UNTIL = max(_EM_PUSH2_COOLING_UNTIL, until)
-        if reason:
-            _EM_PUSH2_LAST_REASON = reason[:240]
-        return max(0.0, _EM_PUSH2_COOLING_UNTIL - time.monotonic())
-
-
-def is_eastmoney_in_cooldown() -> tuple[bool, float, str]:
-    """Return `(active, remaining_seconds, last_reason)` for EastMoney `push2` cooldown."""
-    now = time.monotonic()
-    with _EM_COOLING_LOCK:
-        rem = _EM_PUSH2_COOLING_UNTIL - now
-        if rem > 0:
-            return True, rem, _EM_PUSH2_LAST_REASON
-        return False, 0.0, ""
-
-
-def reset_eastmoney_cooldown() -> None:
-    """Clear EastMoney `push2` circuit-breaker cooldown (primarily for deterministic tests)."""
-    global _EM_PUSH2_COOLING_UNTIL, _EM_PUSH2_LAST_REASON
-    with _EM_COOLING_LOCK:
-        _EM_PUSH2_COOLING_UNTIL = 0.0
-        _EM_PUSH2_LAST_REASON = ""
-
-
-def _is_eastmoney_func(func: Callable[..., Any]) -> bool:
-    name = str(getattr(func, "__name__", "")).lower()
-    return (
-        name.endswith("_em")
-        or "_em_" in name
-        or any(
-            tok in name
-            for tok in ("index_zh_a_hist", "index_zh_hist", "stock_zh_a_hist", "stock_hk_hist")
-        )
-    )
-
-
-def _is_em_disconnect_or_rate_limit(exc: Exception) -> bool:
-    if isinstance(exc, DataSourceRateLimitError):
-        return True
-    msg = f"{type(exc).__name__} {exc}".lower()
-    return any(
-        tok in msg
-        for tok in (
-            "remotedisconnected",
-            "connection aborted",
-            "connectionreseterror",
-            "remote end closed",
-            "incompleteread",
-            "429",
-            "too many requests",
-            "临时限流",
-            "断开了连接",
-            "push2",
-        )
-    )
-
-
-def _filter_df_by_date_range(df: Any, start: datetime, end: datetime) -> pd.DataFrame:
-    """Slice raw DataFrame rows cleanly to `[start.date(), end.date()]` when date col exists."""
-    if df is None or getattr(df, "empty", True):
-        return pd.DataFrame()
-    out = df.copy()
-    date_col = next((c for c in ("date", "日期", "trade_date", "ts") if c in out.columns), None)
-    if date_col is None:
-        return out
-    parsed = pd.to_datetime(out[date_col], errors="coerce")
-    mask = parsed.notna() & (parsed.dt.date >= start.date()) & (parsed.dt.date <= end.date())
-    return out.loc[mask].reset_index(drop=True)
-
-
-def normalize_symbol_parts(symbol: str) -> tuple[str, str]:
-    """Split canonical symbol into (code, market_or_exchange)."""
-    clean = symbol.upper().strip()
-    if "." in clean:
-        parts = clean.split(".", 1)
-        return parts[0], parts[1]
-
-    if re.match(r"^6\d{5}$", clean):
-        return clean, "SH"
-    if re.match(r"^(00|30)\d{4}$", clean):
-        return clean, "SZ"
-    if re.match(r"^(4|8|92)\d{4,5}$", clean):
-        return clean, "BJ"
-    if re.match(r"^\d{5}$", clean):
-        return clean, "HK"
-    return clean, ""
-
-
-class AsyncRateLimiter:
-    """Token-bucket / minimum-interval rate limiter."""
-
-    def __init__(
-        self,
-        requests_per_second: float = 3.0,
-        min_interval_seconds: float | None = None,
-    ) -> None:
-        base_interval = 1.0 / max(requests_per_second, 0.1)
-        if min_interval_seconds is not None and min_interval_seconds > 0:
-            self.min_interval = max(base_interval, float(min_interval_seconds))
-        else:
-            self.min_interval = base_interval
-        self._last_call = 0.0
-        self._lock = asyncio.Lock()
-
-    async def acquire(self) -> None:
-        async with self._lock:
-            now = time.monotonic()
-            elapsed = now - self._last_call
-            if elapsed < self.min_interval:
-                await asyncio.sleep(self.min_interval - elapsed)
-            self._last_call = time.monotonic()
-
-
-class AKShareProvider(BaseProvider):
+class AKShareProvider(AKShareIntradayMixin, BaseProvider):
     """
     AKShare market data provider.
     Focuses exclusively on fetching raw responses from external endpoints.
@@ -188,14 +73,14 @@ class AKShareProvider(BaseProvider):
         request_timeout: float = 15.0,
         cooling_seconds: float = 60.0,
     ) -> None:
-        self._rate_limiter = AsyncRateLimiter(
+        self._rate_limiter = get_provider_rate_limiter(
+            "akshare",
             requests_per_second=requests_per_second,
             min_interval_seconds=min_request_interval_seconds,
         )
         self._max_retries = max_retries
         self._timeout = request_timeout
         self._cooling_seconds = cooling_seconds
-        self._cooling_until: float = 0.0
 
     @property
     def supports_market_snapshot(self) -> bool:
@@ -250,9 +135,8 @@ class AKShareProvider(BaseProvider):
                     f"EastMoney push2 circuit-breaker active ({em_rem:.0f}s left): {em_reason}",
                 )
         else:
-            now = time.monotonic()
-            if now < self._cooling_until:
-                wait_rem = self._cooling_until - now
+            wait_rem = get_provider_cooldown_remaining(self.provider_id)
+            if wait_rem > 0.0:
                 raise DataSourceRateLimitError(
                     self.provider_id,
                     retry_after=wait_rem,
@@ -263,9 +147,8 @@ class AKShareProvider(BaseProvider):
         for attempt in range(1, self._max_retries + 1):
             await self._rate_limiter.acquire()
             try:
-                loop = asyncio.get_running_loop()
                 return await asyncio.wait_for(
-                    loop.run_in_executor(None, lambda: func(*args, **kwargs)),
+                    run_in_io_executor(func, *args, **kwargs),
                     timeout=effective_timeout,
                 )
             except TimeoutError as te:
@@ -293,9 +176,9 @@ class AKShareProvider(BaseProvider):
                         f"cooldown {cooldown_left:.0f}s engaged",
                     ) from e
                 if "429" in err_msg or "Too Many Requests" in err_msg:
-                    self._cooling_until = time.monotonic() + self._cooling_seconds
+                    rem = trigger_provider_cooldown(self.provider_id, self._cooling_seconds)
                     raise DataSourceRateLimitError(
-                        self.provider_id, retry_after=self._cooling_seconds
+                        self.provider_id, retry_after=rem or self._cooling_seconds
                     ) from e
                 if "临时限流" in err_msg or "断开了连接" in err_msg:
                     raise DataSourceUnavailableError(self.provider_id, err_msg) from e
@@ -467,7 +350,10 @@ class AKShareProvider(BaseProvider):
         Declares exact raw VolumeUnit for BarNormalizer processing.
         """
         if timeframe != Timeframe.D1:
-            return await self._fetch_intraday_raw_bars(symbol, timeframe, start, end)
+            res: RawProviderResponse = await self._fetch_intraday_raw_bars(
+                symbol, timeframe, start, end
+            )
+            return res
 
         import akshare as ak
 
@@ -704,187 +590,6 @@ class AKShareProvider(BaseProvider):
             metadata={"row_count": len(df)},
         )
 
-    @staticmethod
-    def _normalize_ak_intraday_df(
-        df: pd.DataFrame,
-        start: datetime,
-        end: datetime,
-    ) -> pd.DataFrame:
-        """Convert AKShare Sina/EM minute DataFrame (`Asia/Shanghai`) into normalized UTC schema."""
-        if df is None or getattr(df, "empty", True):
-            return pd.DataFrame()
-        col_map = {
-            "day": "ts",
-            "时间": "ts",
-            "datetime": "ts",
-            "date": "ts",
-            "开盘": "open",
-            "收盘": "close",
-            "最高": "high",
-            "最低": "low",
-            "成交量": "volume",
-            "成交额": "amount",
-        }
-        work = df.rename(columns={k: v for k, v in col_map.items() if k in df.columns}).copy()
-        if "ts" not in work.columns or "close" not in work.columns:
-            return pd.DataFrame()
-
-        parsed = pd.to_datetime(work["ts"], errors="coerce")
-        valid_mask = parsed.notna()
-        if not bool(valid_mask.any()):
-            return pd.DataFrame()
-        work = work.loc[valid_mask].copy()
-        parsed = parsed.loc[valid_mask]
-        if parsed.dt.tz is None:
-            parsed = parsed.dt.tz_localize(
-                _SHANGHAI_TZ, ambiguous="infer", nonexistent="shift_forward"
-            )
-        parsed_utc = parsed.dt.tz_convert(UTC)
-
-        start_utc = start if start.tzinfo else start.replace(tzinfo=UTC)
-        end_utc = end if end.tzinfo else end.replace(tzinfo=UTC)
-        if end_utc.hour == 0 and end_utc.minute == 0 and end_utc.second == 0:
-            end_utc = end_utc.replace(hour=23, minute=59, second=59)
-
-        range_mask = (parsed_utc >= start_utc) & (parsed_utc <= end_utc)
-        if not bool(range_mask.any()):
-            return pd.DataFrame()
-        work = work.loc[range_mask].copy()
-        parsed_utc = parsed_utc.loc[range_mask]
-
-        out = pd.DataFrame()
-        out["ts"] = parsed_utc.dt.strftime("%Y-%m-%d %H:%M:%S+00:00")
-        for col in ("open", "high", "low", "close", "volume"):
-            out[col] = pd.to_numeric(work[col], errors="coerce") if col in work.columns else 0.0
-        if "amount" in work.columns:
-            out["amount"] = pd.to_numeric(work["amount"], errors="coerce").fillna(0.0)
-        else:
-            out["amount"] = (out["close"].fillna(0.0) * out["volume"].fillna(0.0)).round(4)
-        out = (
-            out.dropna(subset=["open", "high", "low", "close"])
-            .drop_duplicates(subset=["ts"], keep="last")
-            .sort_values("ts")
-            .reset_index(drop=True)
-        )
-        return out
-
-    async def _fetch_intraday_raw_bars(
-        self,
-        symbol: str,
-        timeframe: Timeframe,
-        start: datetime,
-        end: datetime,
-    ) -> RawProviderResponse:
-        """Fetch CN A-share / index intraday minute bars via Sina first, EastMoney fallback."""
-        period = _AK_INTRADAY_PERIOD_MAP.get(timeframe)
-        if not period:
-            raise ValueError(f"Timeframe '{timeframe}' is not supported by AKShareProvider")
-
-        import akshare as ak
-
-        code, exchange = normalize_symbol_parts(symbol)
-        if exchange not in {"SH", "SZ", "BJ"}:
-            raise DataSourceUnavailableError(
-                self.provider_id,
-                f"AKShare intraday only supports CN symbols, got {symbol}",
-            )
-
-        sina_prefix = "bj" if exchange == "BJ" else ("sh" if exchange == "SH" else "sz")
-        sina_symbol = f"{sina_prefix}{code}"
-        t0 = time.perf_counter()
-        req_ts = datetime.now(UTC)
-        is_idx = is_index_symbol(symbol)
-        sub_errors: list[str] = []
-        raw_df = pd.DataFrame()
-        source_interface = ""
-        volume_unit = VolumeUnit.SHARE
-
-        # 1. Primary CN minute route: Sina stock_zh_a_hist_min_sina (avoids push2 throttling)
-        sina_func = getattr(
-            ak, "stock_zh_a_hist_min_sina", getattr(ak, "stock_zh_a_minute", None)
-        )
-        if callable(sina_func):
-            sina_name = str(getattr(sina_func, "__name__", "stock_zh_a_hist_min_sina"))
-            try:
-                sina_df = await self._execute_with_retry_timeout(
-                    min(self._timeout, 12.0),
-                    sina_func,
-                    symbol=sina_symbol,
-                    period=period,
-                    adjust="",
-                )
-                norm_sina = self._normalize_ak_intraday_df(sina_df, start, end)
-                if not norm_sina.empty:
-                    raw_df = norm_sina
-                    source_interface = f"ak.{sina_name}"
-                else:
-                    sub_errors.append(f"{sina_name}: empty rows")
-            except Exception as exc:
-                sub_errors.append(f"{sina_name}: {exc}")
-                logger.debug("Sina minute fallback failed for %s (%s): %s", symbol, period, exc)
-
-        # 2. Secondary CN route: EastMoney min endpoint (auto-skipped during cooldown)
-        if raw_df.empty:
-            em_func = (
-                getattr(ak, "index_zh_hist_min_em", getattr(ak, "index_zh_a_hist_min_em", None))
-                if is_idx
-                else getattr(ak, "stock_zh_a_hist_min_em", None)
-            )
-            if callable(em_func):
-                em_name = str(getattr(em_func, "__name__", "hist_min_em"))
-                try:
-                    start_sh = (
-                        start if start.tzinfo else start.replace(tzinfo=UTC)
-                    ).astimezone(_SHANGHAI_TZ)
-                    end_sh = (
-                        end if end.tzinfo else end.replace(tzinfo=UTC)
-                    ).astimezone(_SHANGHAI_TZ)
-                    kwargs: dict[str, Any] = {
-                        "symbol": code,
-                        "period": period,
-                        "start_date": start_sh.strftime("%Y-%m-%d %H:%M:%S"),
-                        "end_date": end_sh.strftime("%Y-%m-%d %H:%M:%S"),
-                    }
-                    if not is_idx:
-                        kwargs["adjust"] = ""
-                    em_df = await self._execute_with_retry_timeout(
-                        min(self._timeout, 12.0),
-                        em_func,
-                        **kwargs,
-                    )
-                    norm_em = self._normalize_ak_intraday_df(em_df, start, end)
-                    if not norm_em.empty:
-                        raw_df = norm_em
-                        source_interface = f"ak.{em_name}"
-                        volume_unit = VolumeUnit.LOT
-                    else:
-                        sub_errors.append(f"{em_name}: empty rows")
-                except Exception as exc:
-                    sub_errors.append(f"{em_name}: {exc}")
-
-        resp_ts = datetime.now(UTC)
-        latency_ms = round((time.perf_counter() - t0) * 1000, 2)
-        raw_payload = raw_df.to_json(orient="split", date_format="iso") if not raw_df.empty else ""
-        err_msg = ""
-        if raw_df.empty:
-            err_msg = f"No intraday {period}m bars returned for {symbol}: {'; '.join(sub_errors)}"
-
-        return RawProviderResponse(
-            symbol=symbol.upper().strip(),
-            timeframe=timeframe,
-            raw_df=raw_df,
-            raw_payload_text=raw_payload,
-            source_id=self.provider_id,
-            source_interface=source_interface or "akshare:intraday",
-            volume_unit=volume_unit,
-            request_ts=req_ts,
-            response_ts=resp_ts,
-            latency_ms=latency_ms,
-            success=not raw_df.empty,
-            error_message=err_msg,
-            metadata={"row_count": len(raw_df)},
-        )
-
     async def fetch_market_daily_snapshot(
         self,
         market: Market,
@@ -1002,3 +707,19 @@ class AKShareProvider(BaseProvider):
                 )
             )
         return responses
+
+__all__ = [
+    "AKShareProvider",
+    "_EM_PUSH2_CHANNEL_KEY",
+    "_filter_df_by_date_range",
+    "_is_eastmoney_func",
+    "_is_em_disconnect_or_rate_limit",
+    "_resolve_em_cooldown_seconds",
+    "get_provider_cooldown_remaining",
+    "is_eastmoney_in_cooldown",
+    "normalize_symbol_parts",
+    "reset_eastmoney_cooldown",
+    "reset_provider_rate_limiters_and_breakers",
+    "trigger_eastmoney_cooldown",
+    "trigger_provider_cooldown",
+]

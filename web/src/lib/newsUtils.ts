@@ -230,3 +230,170 @@ export function formatVolumeRatioLabel(ratio: number | null | undefined): string
   if (typeof ratio !== 'number' || !Number.isFinite(ratio)) return '—';
   return `${ratio.toFixed(2)}x`;
 }
+
+export type NewsDateGroupKey = 'today' | 'yesterday' | 'earlier';
+
+export interface NewsDateBucket<T extends { published_at: string }> {
+  group: NewsDateGroupKey;
+  items: T[];
+}
+
+export function resolveNewsDateGroup(
+  isoTs: string,
+  nowMs: number = Date.now(),
+): NewsDateGroupKey {
+  const parsed = Date.parse(isoTs);
+  if (!Number.isFinite(parsed)) return 'earlier';
+  const nowDate = new Date(nowMs);
+  const startToday = new Date(
+    nowDate.getFullYear(),
+    nowDate.getMonth(),
+    nowDate.getDate(),
+  ).getTime();
+  const startYesterday = startToday - 86_400_000;
+  if (parsed >= startToday) return 'today';
+  if (parsed >= startYesterday) return 'yesterday';
+  return 'earlier';
+}
+
+export function groupNewsByDate<T extends { published_at: string }>(
+  items: readonly T[],
+  nowMs: number = Date.now(),
+): NewsDateBucket<T>[] {
+  const buckets: Record<NewsDateGroupKey, T[]> = {
+    today: [],
+    yesterday: [],
+    earlier: [],
+  };
+  for (const item of items) {
+    buckets[resolveNewsDateGroup(item.published_at, nowMs)].push(item);
+  }
+  const ordered: NewsDateBucket<T>[] = [];
+  for (const key of ['today', 'yesterday', 'earlier'] as const) {
+    if (buckets[key].length > 0) {
+      ordered.push({ group: key, items: buckets[key] });
+    }
+  }
+  return ordered;
+}
+
+export function formatNewsRelativeTime(
+  isoTs: string,
+  locale: string,
+  nowMs: number = Date.now(),
+): string {
+  const parsed = Date.parse(isoTs);
+  if (!Number.isFinite(parsed)) return fmtDate(isoTs);
+  const diffMin = Math.floor((nowMs - parsed) / 60_000);
+  if (diffMin >= 0 && diffMin < 2) {
+    return locale === 'en-US' ? 'Just now' : locale === 'zh-TW' ? '剛剛' : '刚刚';
+  }
+  if (diffMin >= 2 && diffMin < 60) {
+    return locale === 'en-US'
+      ? `${diffMin}m ago`
+      : locale === 'zh-TW'
+        ? `${diffMin} 分鐘前`
+        : `${diffMin} 分钟前`;
+  }
+  const diffHours = Math.floor(diffMin / 60);
+  if (diffHours >= 1 && diffHours < 24 && resolveNewsDateGroup(isoTs, nowMs) === 'today') {
+    return locale === 'en-US'
+      ? `${diffHours}h ago`
+      : locale === 'zh-TW'
+        ? `${diffHours} 小時前`
+        : `${diffHours} 小时前`;
+  }
+  return fmtIntradayTimestamp(isoTs, 'Asia/Shanghai', true);
+}
+
+export const NEWS_READ_IDS_KEY = 'mie.news.readIds';
+export const NEWS_ONBOARDING_DISMISSED_KEY = 'mie.news.onboardingDismissed';
+const MAX_READ_IDS = 300;
+const BRACKET_HEADLINE_RE = /^【([^】]{2,80})】\s*/;
+
+export interface NewsDisplayParts {
+  /** Concise title for left wire list rows. */
+  listTitle: string;
+  /** Title shown in the right detail pane, or `null` when redundant with `detailBody`. */
+  detailTitle: string | null;
+  /** Full body text shown in the right detail pane (empty when article only has a title). */
+  detailBody: string;
+}
+
+/**
+ * Deduplicate wire-style news entries where `title` is identical to or a truncated
+ * prefix of `summary`, and extract concise `【headline】` titles for list rows.
+ */
+export function formatNewsDisplayParts(
+  title: string | null | undefined,
+  summary: string | null | undefined,
+): NewsDisplayParts {
+  const cleanTitle = String(title ?? '').trim();
+  const cleanSummary = String(summary ?? '').trim();
+  const bracketMatch = BRACKET_HEADLINE_RE.exec(cleanTitle);
+  const listTitle = bracketMatch ? bracketMatch[1].trim() : cleanTitle;
+
+  if (!cleanSummary) {
+    return { listTitle, detailTitle: cleanTitle || null, detailBody: '' };
+  }
+
+  const strippedTitle = cleanTitle.replace(/[….]+$/, '').trim();
+  const isRedundant =
+    cleanTitle === cleanSummary ||
+    (cleanTitle.length >= 16 && cleanSummary.startsWith(cleanTitle)) ||
+    (strippedTitle.length >= 16 && cleanSummary.startsWith(strippedTitle));
+
+  if (isRedundant) {
+    return { listTitle, detailTitle: null, detailBody: cleanSummary };
+  }
+  return { listTitle, detailTitle: cleanTitle || null, detailBody: cleanSummary };
+}
+
+export function readNewsOnboardingDismissed(): boolean {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return false;
+    return window.localStorage.getItem(NEWS_ONBOARDING_DISMISSED_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+export function writeNewsOnboardingDismissed(dismissed: boolean): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    if (dismissed) {
+      window.localStorage.setItem(NEWS_ONBOARDING_DISMISSED_KEY, 'true');
+    } else {
+      window.localStorage.removeItem(NEWS_ONBOARDING_DISMISSED_KEY);
+    }
+  } catch {
+    /* ignore restricted storage */
+  }
+}
+
+export function readStoredNewsReadIds(): string[] {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return [];
+    const raw = window.localStorage.getItem(NEWS_READ_IDS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((v) => typeof v === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+export function markNewsIdAsRead(prev: readonly string[], newsId: string): string[] {
+  if (!newsId) return [...prev];
+  const filtered = prev.filter((id) => id !== newsId);
+  const next = [...filtered, newsId];
+  const bounded = next.length > MAX_READ_IDS ? next.slice(next.length - MAX_READ_IDS) : next;
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(NEWS_READ_IDS_KEY, JSON.stringify(bounded));
+    }
+  } catch {
+    /* ignore restricted storage */
+  }
+  return bounded;
+}

@@ -26,24 +26,32 @@ CompressionCodec = Literal["zstd", "snappy", "lz4", "uncompressed"]
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 
-def detect_storage_io_profile(path: Path) -> Literal["hdd", "ssd"]:
-    """
-    Detect rotational vs SSD backing media cleanly without blocking I/O.
-
-    Prioritizes HDD safety: any unrecognized, virtual, or non-provably-SSD
-    volume falls back conservatively to `"hdd"`.
-    """
+@lru_cache(maxsize=8)
+def _detect_storage_io_profile_cached(cache_key: str) -> Literal["hdd", "ssd"]:
+    """Cached low-level rotational vs SSD detection keyed by drive/resolved path."""
     try:
-        resolved = path.expanduser().resolve()
         if os.name == "nt":
-            drive = resolved.drive.rstrip("\\/")
+            drive = cache_key.rstrip("\\/")
             if not drive:
                 return "hdd"
-            # Query Windows storage seek penalty descriptor safely
             windll = getattr(ctypes, "windll", None)
             if windll is None:
                 return "hdd"
             kernel32 = windll.kernel32
+            from ctypes import wintypes
+
+            kernel32.CreateFileW.argtypes = [
+                wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+            ]
+            kernel32.CreateFileW.restype = wintypes.HANDLE
+            kernel32.DeviceIoControl.argtypes = [
+                wintypes.HANDLE, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD,
+                wintypes.LPVOID, wintypes.DWORD, ctypes.POINTER(ctypes.c_uint32), wintypes.LPVOID,
+            ]
+            kernel32.DeviceIoControl.restype = wintypes.BOOL
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle.restype = wintypes.BOOL
             handle = kernel32.CreateFileW(
                 f"\\\\.\\{drive}",
                 0,
@@ -100,6 +108,25 @@ def detect_storage_io_profile(path: Path) -> Literal["hdd", "ssd"]:
     except Exception:
         return "hdd"
     return "hdd"
+
+
+def detect_storage_io_profile(path: Path) -> Literal["hdd", "ssd"]:
+    """
+    Detect rotational vs SSD backing media cleanly without repeated syscalls.
+
+    Prioritizes HDD safety: any unrecognized, virtual, or non-provably-SSD
+    volume falls back conservatively to `"hdd"`.
+    """
+    try:
+        resolved = path.expanduser().resolve()
+        if os.name == "nt":
+            drive = resolved.drive.rstrip("\\/").upper()
+            if not drive:
+                return "hdd"
+            return _detect_storage_io_profile_cached(drive)
+        return _detect_storage_io_profile_cached(str(resolved))
+    except Exception:
+        return "hdd"
 
 
 class StorageSettings(BaseModel):
@@ -161,6 +188,18 @@ _ENV_ALIASES: dict[str, CanonicalEnv] = {
     "production": "production",
 }
 
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def is_non_loopback_bind(host: object) -> bool:
+    """Return True when `host` binds outside strict loopback (`127.0.0.1`/`localhost`/`::1`)."""
+    if not isinstance(host, str):
+        return False
+    normalized = host.strip().lower().strip("[]")
+    if not normalized:
+        return False
+    return normalized not in _LOOPBACK_HOSTS
+
 
 def canonicalize_env_name(value: object) -> CanonicalEnv:
     """Map environment aliases cleanly; unrecognized or empty values become 'unknown'."""
@@ -221,10 +260,12 @@ class Settings(BaseSettings):
     trusted_proxies: list[str] = Field(default_factory=list)
 
     # ------------------------------------------------------------------ #
-    # Authentication (Local Bearer Token)
+    # Authentication (Local Bearer Token / Tiered Enforcement)
     # ------------------------------------------------------------------ #
     api_token: SecretStr | None = None
+    enforce_api_token: bool = False
     auth_require_for_reads: bool = False
+    read_only_mode: bool = False
 
     # ------------------------------------------------------------------ #
     # API Rate Limiting
@@ -251,6 +292,14 @@ class Settings(BaseSettings):
     data_root: Path = Path("./data")
     cache_root: Path = Path("./.cache")
     meta_db_path: Path | None = None
+
+    @field_validator("meta_db_path", mode="before")
+    @classmethod
+    def normalize_empty_optional_path(cls, v: object) -> object:
+        """Convert blank `.env` values like `MIE_META_DB_PATH=` to `None` instead of `Path('.')`."""
+        if isinstance(v, str) and not v.strip():
+            return None
+        return v
 
     @field_validator("data_root", "cache_root", mode="before")
     @classmethod
@@ -322,6 +371,8 @@ class Settings(BaseSettings):
     # ------------------------------------------------------------------ #
     storage_io_profile: IOProfile = "auto"
     storage_disk_quota_gb: float = Field(default=20.0, gt=0.0, le=10000.0)
+    storage_disk_quota_hard_pct: float = Field(default=95.0, ge=50.0, le=100.0)
+    storage_raw_archive_queue_max_size: int = Field(default=256, ge=8, le=4096)
     storage_hot_retention_days: int = Field(default=30, ge=1, le=3650)
     storage_intraday_retention_days: int = Field(default=30, ge=1, le=365)
     storage_intraday_1m_retention_days: int = Field(default=5, ge=1, le=30)
@@ -410,6 +461,7 @@ class Settings(BaseSettings):
     max_cpu_percent: float = Field(default=75.0, ge=10.0, le=100.0)
     enable_gpu: bool = False
     news_retention_days: int = Field(default=90, ge=1, le=3650)
+    scheduler_enabled: bool = True
 
     # ------------------------------------------------------------------ #
     # Helpers
@@ -444,7 +496,10 @@ class Settings(BaseSettings):
 
     @property
     def effective_auth_require_for_reads(self) -> bool:
-        return False
+        return bool(
+            self.auth_require_for_reads
+            and (is_non_loopback_bind(self.host) or self.enforce_api_token)
+        )
 
 
 @lru_cache(maxsize=1)

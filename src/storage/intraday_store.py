@@ -275,10 +275,12 @@ class IntradayHotStore:
         *,
         protected_paths: set[Path] | None = None,
         dry_run: bool = False,
+        entries: list[tuple[Path, str, str, float, int]] | None = None,
     ) -> tuple[int, int]:
         """Evict least-recently-used intraday files beyond `max_symbols` or `max_total_mb`."""
         protected = protected_paths or set()
-        entries = self._collect_hot_files_unlocked()
+        if entries is None:
+            entries = self._collect_hot_files_unlocked()
         if not entries:
             return 0, 0
 
@@ -351,7 +353,10 @@ class IntradayHotStore:
         reclaimed_bytes = 0
 
         with self._lock:
-            for fpath, tf_val, sym_name, _mt, fsize in self._collect_hot_files_unlocked():
+            scanned_entries = self._collect_hot_files_unlocked()
+            surviving_entries: list[tuple[Path, str, str, float, int]] = []
+            for entry in scanned_entries:
+                fpath, tf_val, sym_name, mt, fsize = entry
                 # Support legacy `day=YYYY-MM-DD.parquet` partitions too
                 legacy_m = re.fullmatch(r"day=(\d{4}-\d{2}-\d{2})\.parquet", fpath.name)
                 if legacy_m:
@@ -363,20 +368,71 @@ class IntradayHotStore:
                                 self._cleanup_empty_dirs(fpath.parent, self.intraday_dir)
                         deleted_files += 1
                         reclaimed_bytes += fsize
+                    else:
+                        surviving_entries.append(entry)
                     continue
 
                 try:
                     tf = Timeframe(tf_val)
                     clean_sym = validate_symbol(sym_name)
                 except Exception:
+                    surviving_entries.append(entry)
                     continue
 
                 win_days = self._window_days_for(tf)
                 cal_cutoff = anchor - timedelta(days=max(win_days * 2 + 10, win_days + 7))
                 cal_cutoff_dt = datetime.combine(cal_cutoff, datetime.min.time(), tzinfo=UTC)
                 try:
+                    # Fast metadata/bound check avoids rewriting partitions already within window
+                    bounds = (
+                        pl.scan_parquet(fpath)
+                        .select(
+                            [
+                                pl.col("ts").min().alias("min_ts"),
+                                pl.col("ts").max().alias("max_ts"),
+                                pl.len().alias("n"),
+                            ]
+                        )
+                        .collect()
+                    )
+                    n_rows = int(bounds["n"][0]) if not bounds.is_empty() else 0
+                    min_ts_val = bounds["min_ts"][0] if n_rows > 0 else None
+                    max_ts_val = bounds["max_ts"][0] if n_rows > 0 else None
+                except Exception:
+                    surviving_entries.append(entry)
+                    continue
+
+                if n_rows == 0:
+                    if not dry_run:
+                        with contextlib.suppress(OSError):
+                            fpath.unlink()
+                            self._cleanup_empty_dirs(fpath.parent, self.intraday_dir)
+                    deleted_files += 1
+                    reclaimed_bytes += fsize
+                    continue
+
+                if isinstance(min_ts_val, datetime) and isinstance(max_ts_val, datetime):
+                    min_utc = (
+                        min_ts_val.replace(tzinfo=UTC)
+                        if min_ts_val.tzinfo is None
+                        else min_ts_val.astimezone(UTC)
+                    )
+                    max_utc = (
+                        max_ts_val.replace(tzinfo=UTC)
+                        if max_ts_val.tzinfo is None
+                        else max_ts_val.astimezone(UTC)
+                    )
+                    if (
+                        min_utc >= cal_cutoff_dt
+                        and (max_utc.date() - min_utc.date()).days < win_days
+                    ):
+                        surviving_entries.append(entry)
+                        continue
+
+                try:
                     df = self._coerce_schema(pl.read_parquet(fpath))
                 except Exception:
+                    surviving_entries.append(entry)
                     continue
                 if df.is_empty():
                     if not dry_run:
@@ -402,9 +458,17 @@ class IntradayHotStore:
                         self._atomic_write_df(fpath, kept)
                         new_size = fpath.stat().st_size if fpath.is_file() else 0
                         reclaimed_bytes += max(0, fsize - new_size)
+                        surviving_entries.append((fpath, tf_val, sym_name, mt, new_size))
+                    else:
+                        surviving_entries.append(entry)
+                else:
+                    surviving_entries.append(entry)
 
             if enforce_lru:
-                lru_del, lru_bytes = self._enforce_quotas_unlocked(dry_run=dry_run)
+                lru_del, lru_bytes = self._enforce_quotas_unlocked(
+                    dry_run=dry_run,
+                    entries=surviving_entries,
+                )
                 deleted_files += lru_del
                 reclaimed_bytes += lru_bytes
 

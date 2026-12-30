@@ -9,7 +9,6 @@ whenever optional external packages (`xgboost` or `catboost`) are unavailable.
 from __future__ import annotations
 
 import importlib
-import json
 from pathlib import Path
 from typing import Any
 
@@ -21,8 +20,10 @@ from core.security import resolve_safe_path
 from core.version import APP_VERSION
 from models.artifact_security import (
     atomic_write_bytes,
-    atomic_write_text,
-    safe_read_bytes,
+    load_json_payload,
+    load_text_payload,
+    save_json_payload,
+    save_text_payload,
     validate_lgbm_params,
 )
 from models.predictors.base import QuantPredictorAdapter
@@ -151,14 +152,10 @@ class LightGBMQuantPredictor(QuantPredictorAdapter):
         if self._booster is None:
             raise RuntimeError("Cannot save unfitted LightGBM model.")
         fname = f"{self.model_name}_{self.model_version}.txt"
-        target = Path(resolve_safe_path(directory, fname, allow_symlinks=False))
-        atomic_write_text(target, self._booster.model_to_string(), allowed_root=directory)
-        return fname
+        return save_text_payload(directory, fname, self._booster.model_to_string())
 
     def _load_model_payload(self, directory: Path, primary_filename: str) -> None:
-        target = Path(resolve_safe_path(directory, primary_filename, allow_symlinks=False))
-        raw = safe_read_bytes(target, allowed_root=directory)
-        self._booster = lgb.Booster(model_str=raw.decode("utf-8"))
+        self._booster = lgb.Booster(model_str=load_text_payload(directory, primary_filename))
 
 
 class HistGradientBoostingQuantPredictor(QuantPredictorAdapter):
@@ -211,14 +208,10 @@ class HistGradientBoostingQuantPredictor(QuantPredictorAdapter):
         if self._tree_payload is None:
             raise RuntimeError("Cannot save unfitted HistGradientBoosting model.")
         fname = f"{self.model_name}_{self.model_version}.json"
-        target = Path(resolve_safe_path(directory, fname, allow_symlinks=False))
-        atomic_write_text(target, json.dumps(self._tree_payload), allowed_root=directory)
-        return fname
+        return save_json_payload(directory, fname, self._tree_payload, indent=0)
 
     def _load_model_payload(self, directory: Path, primary_filename: str) -> None:
-        target = Path(resolve_safe_path(directory, primary_filename, allow_symlinks=False))
-        raw = safe_read_bytes(target, allowed_root=directory)
-        self._tree_payload = json.loads(raw.decode("utf-8"))
+        self._tree_payload = load_json_payload(directory, primary_filename)
 
 
 class XGBoostQuantPredictor(QuantPredictorAdapter):

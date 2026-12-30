@@ -27,7 +27,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Any, Protocol, TypeVar
+from typing import Any, Literal, Protocol, TypeVar, cast
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
@@ -56,6 +56,16 @@ class PredictionTaskStatus(StrEnum):
     FAILED = "failed"
     TIMEOUT = "timeout"
     CANCEL_REQUESTED = "cancel_requested"
+    INTERRUPTED = "interrupted"
+
+
+def _normalize_prediction_status(raw: Any) -> str:
+    text = str(raw or "").strip().lower()
+    if text == "interrupted":
+        return PredictionTaskStatus.INTERRUPTED.value
+    if text in {s.value for s in PredictionTaskStatus}:
+        return text
+    return text
 
 
 class PredictionTaskInfo(BaseModel):
@@ -105,20 +115,27 @@ class PredictionExecutionManager:
         self,
         *,
         max_concurrency: int = 2,
+        training_concurrency: int = 1,
         timeout_seconds: float = 60.0,
         sqlite_store: PredictionTaskStore | None = None,
     ) -> None:
         self._max_concurrency = max(1, int(max_concurrency))
+        self._training_concurrency = max(1, int(training_concurrency))
         self._timeout_seconds = max(0.05, float(timeout_seconds))
         self._executor = ThreadPoolExecutor(
             max_workers=self._max_concurrency,
             thread_name_prefix="mie_prediction",
+        )
+        self._training_executor = ThreadPoolExecutor(
+            max_workers=self._training_concurrency,
+            thread_name_prefix="mie_pred_train",
         )
         self._loop_inflight: weakref.WeakKeyDictionary[
             asyncio.AbstractEventLoop, dict[str, asyncio.Future[Any]]
         ] = weakref.WeakKeyDictionary()
         self._worker_lock = threading.Lock()
         self._busy_workers: int = 0
+        self._busy_training_workers: int = 0
         self._active_cancel_events: set[threading.Event] = set()
         self._tasks_lock = threading.RLock()
         self._tasks: dict[str, PredictionTaskInfo] = {}
@@ -168,6 +185,11 @@ class PredictionExecutionManager:
         with self._worker_lock:
             return self._busy_workers
 
+    @property
+    def active_training_worker_count(self) -> int:
+        with self._worker_lock:
+            return self._busy_training_workers
+
     def _get_loop_inflight(
         self, loop: asyncio.AbstractEventLoop
     ) -> dict[str, asyncio.Future[Any]]:
@@ -177,17 +199,31 @@ class PredictionExecutionManager:
             self._loop_inflight[loop] = inflight
         return inflight
 
-    def _try_reserve_worker_slot(self, cancel_event: threading.Event) -> bool:
+    def _try_reserve_worker_slot(
+        self, cancel_event: threading.Event, *, pool: Literal["inference", "training"] = "inference"
+    ) -> bool:
         with self._worker_lock:
-            if self._shutdown or self._busy_workers >= self._max_concurrency:
+            if self._shutdown:
                 return False
-            self._busy_workers += 1
+            if pool == "training":
+                if self._busy_training_workers >= self._training_concurrency:
+                    return False
+                self._busy_training_workers += 1
+            else:
+                if self._busy_workers >= self._max_concurrency:
+                    return False
+                self._busy_workers += 1
             self._active_cancel_events.add(cancel_event)
             return True
 
-    def _release_worker_slot(self, cancel_event: threading.Event) -> None:
+    def _release_worker_slot(
+        self, cancel_event: threading.Event, *, pool: Literal["inference", "training"] = "inference"
+    ) -> None:
         with self._worker_lock:
-            self._busy_workers = max(0, self._busy_workers - 1)
+            if pool == "training":
+                self._busy_training_workers = max(0, self._busy_training_workers - 1)
+            else:
+                self._busy_workers = max(0, self._busy_workers - 1)
             self._active_cancel_events.discard(cancel_event)
 
     async def run_offloaded(
@@ -199,6 +235,7 @@ class PredictionExecutionManager:
         acquire_wait_seconds: float = 0.25,
         cancel_event: threading.Event | None = None,
         stage_callback: Callable[[str], None] | None = None,
+        pool: Literal["inference", "training"] = "inference",
     ) -> T:
         """
         Execute CPU-bound callable `fn` inside bounded worker pool without blocking asyncio loop.
@@ -213,7 +250,7 @@ class PredictionExecutionManager:
 
         if dedupe_key is not None and dedupe_key in inflight:
             existing_fut = inflight[dedupe_key]
-            return await asyncio.shield(existing_fut)
+            return cast(T, await asyncio.shield(existing_fut))
 
         def _consume_future(done_fut: asyncio.Future[Any]) -> None:
             if not done_fut.cancelled():
@@ -231,7 +268,7 @@ class PredictionExecutionManager:
         while True:
             if active_cancel_event.is_set():
                 raise PredictionCancelledError("Prediction task cancelled before acquiring pool.")
-            if self._try_reserve_worker_slot(active_cancel_event):
+            if self._try_reserve_worker_slot(active_cancel_event, pool=pool):
                 reserved = True
                 break
             if loop.time() >= deadline:
@@ -259,10 +296,13 @@ class PredictionExecutionManager:
                     call_kwargs["stage_callback"] = stage_callback
                 return fn(**call_kwargs)
             finally:
-                self._release_worker_slot(active_cancel_event)
+                self._release_worker_slot(active_cancel_event, pool=pool)
 
+        target_executor = (
+            self._training_executor if pool == "training" else self._executor
+        )
         try:
-            work = loop.run_in_executor(self._executor, _worker_wrapper)
+            work = loop.run_in_executor(target_executor, _worker_wrapper)
             work.add_done_callback(_consume_future)
             try:
                 result = await asyncio.wait_for(asyncio.shield(work), timeout=eff_timeout)
@@ -415,6 +455,7 @@ class PredictionExecutionManager:
                     timeout_seconds=timeout_seconds,
                     cancel_event=cancel_ev,
                     stage_callback=_stage_cb,
+                    pool="training",
                 )
                 with self._tasks_lock:
                     cur = self._tasks[task_id]
@@ -497,7 +538,9 @@ class PredictionExecutionManager:
         row = await self._task_store.get_prediction_task(task_id)
         if row is None:
             return None
-        return PredictionTaskInfo.model_validate(row)
+        normalized = dict(row)
+        normalized["status"] = _normalize_prediction_status(normalized.get("status"))
+        return PredictionTaskInfo.model_validate(normalized)
 
     async def list_tasks_persisted(self, *, limit: int = 20) -> list[PredictionTaskInfo]:
         """Merge live in-memory tasks with durable SQLite history ordered newest first."""
@@ -508,15 +551,90 @@ class PredictionExecutionManager:
         if self._task_store is not None:
             rows = await self._task_store.list_prediction_tasks(limit=safe_limit)
             for row in rows:
-                info = PredictionTaskInfo.model_validate(row)
-                merged.setdefault(info.task_id, info)
+                try:
+                    normalized = dict(row)
+                    normalized["status"] = _normalize_prediction_status(normalized.get("status"))
+                    info = PredictionTaskInfo.model_validate(normalized)
+                    merged.setdefault(info.task_id, info)
+                except Exception as exc:
+                    logger.warning(
+                        "Skipping malformed persisted prediction task %r: %s",
+                        row.get("task_id") if isinstance(row, dict) else None,
+                        exc,
+                    )
         items = sorted(merged.values(), key=lambda t: t.created_at, reverse=True)
         return items[:safe_limit]
 
+    async def list_active_tasks_persisted(self, *, limit: int = 100) -> list[PredictionTaskInfo]:
+        """Return all active prediction tasks merging live memory and SQLite."""
+        active_statuses = frozenset({"pending", "running", "cancel_requested"})
+        merged: dict[str, PredictionTaskInfo] = {}
+        if self._task_store is not None:
+            list_active_fn = getattr(self._task_store, "list_active_prediction_tasks", None)
+            rows = (
+                await list_active_fn(limit=max(1, min(500, limit)))
+                if callable(list_active_fn)
+                else await self._task_store.list_prediction_tasks(limit=100)
+            )
+            for row in rows:
+                try:
+                    normalized = dict(row)
+                    normalized["status"] = _normalize_prediction_status(normalized.get("status"))
+                    info = PredictionTaskInfo.model_validate(normalized)
+                    st = str(
+                        info.status.value if hasattr(info.status, "value") else info.status
+                    ).lower()
+                    if st in active_statuses or bool(info.worker_active):
+                        merged[info.task_id] = info
+                except Exception as exc:
+                    logger.warning(
+                        "Skipping malformed active prediction task %r: %s",
+                        row.get("task_id") if isinstance(row, dict) else None,
+                        exc,
+                    )
+        with self._tasks_lock:
+            for tid, item in self._tasks.items():
+                st = str(
+                    item.status.value if hasattr(item.status, "value") else item.status
+                ).lower()
+                is_active = st in active_statuses or bool(item.worker_active)
+                if is_active:
+                    merged[tid] = item.model_copy()
+                else:
+                    merged.pop(tid, None)
+        return sorted(merged.values(), key=lambda t: t.created_at, reverse=True)
+
+    async def count_active_tasks_persisted(self) -> int:
+        """Count all active prediction tasks independent of list pagination."""
+        active_items = await self.list_active_tasks_persisted(limit=500)
+        return len(active_items)
+
+    async def shutdown_async(self, *, timeout_seconds: float = 5.0) -> None:
+        """Cancel active jobs, await bounded persistence flush, then shut down worker pools."""
+        with self._worker_lock:
+            self._shutdown = True
+            for ev in list(self._active_cancel_events):
+                ev.set()
+        pending = [t for t in list(self._background_tasks) if not t.done()]
+        if pending:
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*pending, return_exceptions=True),
+                    timeout=max(0.1, float(timeout_seconds)),
+                )
+            except TimeoutError:
+                logger.warning(
+                    "PredictionExecutionManager shutdown timed out waiting for %d task(s)",
+                    len([t for t in pending if not t.done()]),
+                )
+        self._executor.shutdown(wait=False, cancel_futures=True)
+        self._training_executor.shutdown(wait=False, cancel_futures=True)
+
     def shutdown(self, *, wait: bool = False) -> None:
-        """Signal cooperative cancellation to active jobs and shut down thread pool cleanly."""
+        """Signal cooperative cancellation to active jobs and shut down worker pools cleanly."""
         with self._worker_lock:
             self._shutdown = True
             for ev in list(self._active_cancel_events):
                 ev.set()
         self._executor.shutdown(wait=wait, cancel_futures=True)
+        self._training_executor.shutdown(wait=wait, cancel_futures=True)

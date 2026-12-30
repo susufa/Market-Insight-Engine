@@ -15,14 +15,16 @@ Endpoints:
 
 from __future__ import annotations
 
+import asyncio
+import logging
 from datetime import datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from api.auth import require_auth, require_read_auth_if_configured
-from api.rate_limit import rate_limit_read, rate_limit_write
+from api.auth import require_auth  # noqa: F401
+from api.rate_limit import rate_limit_heavy, rate_limit_read, rate_limit_write
 from api.v1.market import get_storage
 from config import get_settings
 from llm.entities import LLMGatewayPublicView
@@ -34,17 +36,35 @@ from news.analyzer import (
     NewsBriefResult,
 )
 from news.entities import NewsCategory, NewsSyncResult
+from news.event_study import (
+    EventStudyResponse,
+    EventStudySamplesResponse,
+    MatrixMode,
+    WindowKey,
+    get_event_study_samples,
+    run_event_study,
+)
+from news.macro_calendar import (
+    DEFAULT_CALENDAR_TZ,
+    query_macro_calendar,
+    refresh_macro_calendar,
+)
 from news.secret_store import (
     NewsProviderPublicView,
     resolve_news_retention_days,
     update_news_retention_days,
 )
+from news.semantic_search import SearchMode, get_news_semantic_index_manager
 from news.service import NewsService
+
+logger = logging.getLogger(__name__)
+_REBUILD_TASKS: set[asyncio.Task[Any]] = set()
+_REBUILD_LOCK = asyncio.Lock()
 
 router = APIRouter(
     prefix="/news",
     tags=["Authoritative News"],
-    dependencies=[Depends(require_read_auth_if_configured)],
+    dependencies=[Depends(require_auth)],
 )
 
 
@@ -156,7 +176,7 @@ async def get_news_service() -> NewsService:
     response_model=NewsProvidersResponse,
     dependencies=[Depends(rate_limit_read)],
 )
-async def list_news_providers(
+def list_news_providers(
     service: NewsService = Depends(get_news_service),
 ) -> NewsProvidersResponse:
     """List authoritative news sources with masked credential indicators (`***4f8a`)."""
@@ -168,7 +188,7 @@ async def list_news_providers(
     response_model=NewsProviderPublicView,
     dependencies=[Depends(rate_limit_write), Depends(require_auth)],
 )
-async def configure_news_provider(
+def configure_news_provider(
     provider_id: str,
     body: NewsProviderUpdateRequest,
     service: NewsService = Depends(get_news_service),
@@ -204,6 +224,24 @@ async def sync_authoritative_news(
     )
 
 
+def _validate_optional_iso8601(value: str | None, field_name: str) -> str | None:
+    """Validate optional ISO-8601 date/datetime query parameter, raising HTTP 422 if invalid."""
+    if value is None:
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    norm = f"{text[:-1]}+00:00" if text.endswith(("Z", "z")) else text
+    try:
+        datetime.fromisoformat(norm)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Invalid ISO-8601 date/datetime for '{field_name}': {value!r}",
+        ) from exc
+    return text
+
+
 @router.get(
     "/items",
     dependencies=[Depends(rate_limit_read)],
@@ -222,6 +260,8 @@ async def list_news_items(
     service: NewsService = Depends(get_news_service),
 ) -> dict[str, Any]:
     """Query locally indexed authoritative news with symbol/symbols/topic/date/tier filtering."""
+    valid_since = _validate_optional_iso8601(since, "since")
+    valid_until = _validate_optional_iso8601(until, "until")
     parsed_symbols: list[str] | None = None
     if symbols is not None:
         parsed_symbols = [part.strip().upper() for part in symbols.split(",") if part.strip()]
@@ -229,8 +269,8 @@ async def list_news_items(
         symbol=symbol,
         symbols=parsed_symbols,
         category=category,
-        since=since,
-        until=until,
+        since=valid_since,
+        until=valid_until,
         q=q,
         source_tier=source_tier,
         provider_id=provider_id,
@@ -294,7 +334,7 @@ def _build_news_config_response(service: NewsService) -> NewsConfigResponse:
     response_model=NewsConfigResponse,
     dependencies=[Depends(rate_limit_read)],
 )
-async def get_news_config(
+def get_news_config(
     service: NewsService = Depends(get_news_service),
 ) -> NewsConfigResponse:
     """Return unified masked news sources + cloud LLM gateway + onboarding readiness."""
@@ -306,7 +346,7 @@ async def get_news_config(
     response_model=NewsConfigResponse,
     dependencies=[Depends(rate_limit_write), Depends(require_auth)],
 )
-async def put_news_config(
+def put_news_config(
     body: NewsConfigUpdateRequest,
     service: NewsService = Depends(get_news_service),
 ) -> NewsConfigResponse:
@@ -379,6 +419,225 @@ async def create_news_brief(
         force=req.force,
         language=req.language,
     )
+
+
+@router.get(
+    "/search",
+    dependencies=[Depends(rate_limit_read), Depends(require_auth)],
+)
+async def search_news_hybrid(
+    q: str = Query(default="", max_length=200),
+    mode: SearchMode = Query(default="hybrid"),
+    symbol: str | None = Query(default=None, max_length=32),
+    category: str | None = Query(default=None, max_length=32),
+    event_type: str | None = Query(default=None, max_length=64),
+    sentiment: str | None = Query(default=None, max_length=32),
+    start_date: str | None = Query(default=None, max_length=64),
+    end_date: str | None = Query(default=None, max_length=64),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    service: NewsService = Depends(get_news_service),
+) -> dict[str, Any]:
+    """Search news via exact FTS5, offline semantic vector, or RRF hybrid ranking."""
+    since_iso = _validate_optional_iso8601(start_date, "start_date")
+    until_iso = _validate_optional_iso8601(end_date, "end_date")
+    return await service.search_hybrid(
+        q=q,
+        mode=mode,
+        symbol=symbol,
+        category=category,
+        event_type=event_type,
+        sentiment=sentiment,
+        since=since_iso,
+        until=until_iso,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.post(
+    "/semantic-index/rebuild",
+    dependencies=[Depends(rate_limit_write), Depends(require_auth)],
+)
+async def rebuild_news_semantic_index(
+    wait: bool = Query(
+        default=False,
+        description="Await completion if true; async background if false",
+    ),
+    service: NewsService = Depends(get_news_service),
+) -> dict[str, Any]:
+    """Trigger incremental/full offline semantic index rebuild without blocking loop."""
+    if wait:
+        return await service.rebuild_semantic_index(force=True)
+
+    storage = await get_storage()
+    mgr = get_news_semantic_index_manager(storage.sqlite.db_path)
+
+    if _REBUILD_LOCK.locked():
+        return {"status": "already_running", **mgr.current_status()}
+
+    async def _bg() -> None:
+        async with _REBUILD_LOCK:
+            try:
+                await mgr.ensure_index(storage.sqlite, force=True)
+            except Exception as exc:
+                logger.warning("Background news semantic index rebuild failed: %s", exc)
+
+    task = asyncio.create_task(_bg())
+    _REBUILD_TASKS.add(task)
+    task.add_done_callback(_REBUILD_TASKS.discard)
+    status = mgr.current_status()
+    return {"status": "scheduled", **status}
+
+
+@router.get(
+    "/event-study",
+    response_model=EventStudyResponse,
+    dependencies=[Depends(rate_limit_heavy), Depends(require_auth)],
+)
+async def get_news_event_study(
+    start_date: str | None = Query(default=None, max_length=64),
+    end_date: str | None = Query(default=None, max_length=64),
+    symbol: str | None = Query(default=None, max_length=32),
+    event_type: str | None = Query(default=None, max_length=64),
+    sentiment: str | None = Query(default=None, max_length=32),
+    benchmark: str | None = Query(default=None, max_length=24),
+    matrix_mode: MatrixMode = Query(default="sector_mcap"),
+    matrix_window: WindowKey = Query(default="t_plus_1"),
+) -> EventStudyResponse:
+    """Compute `T-1..T+5` CAR event study statistics and 2D sector/mcap heatmap."""
+    storage = await get_storage()
+    valid_start = _validate_optional_iso8601(start_date, "start_date")
+    valid_end = _validate_optional_iso8601(end_date, "end_date")
+    return await run_event_study(
+        storage,
+        symbol=symbol,
+        sentiment=sentiment,
+        start_date=valid_start,
+        end_date=valid_end,
+        event_type=event_type,
+        benchmark=benchmark,
+        matrix_mode=matrix_mode,
+        matrix_window=matrix_window,
+    )
+
+
+@router.get(
+    "/event-study/samples",
+    response_model=EventStudySamplesResponse,
+    dependencies=[Depends(rate_limit_read), Depends(require_auth)],
+)
+async def list_news_event_study_samples(
+    event_type: str | None = Query(default=None, max_length=64),
+    sector: str | None = Query(default=None, max_length=64),
+    mcap_bucket: str | None = Query(default=None, max_length=32),
+    sentiment: str | None = Query(default=None, max_length=32),
+    window: WindowKey = Query(default="t_plus_1"),
+    start_date: str | None = Query(default=None, max_length=64),
+    end_date: str | None = Query(default=None, max_length=64),
+    symbol: str | None = Query(default=None, max_length=32),
+    benchmark: str | None = Query(default=None, max_length=24),
+    limit: int = Query(default=50, ge=1, le=200),
+) -> EventStudySamplesResponse:
+    """Return drilldown event samples & `T-3..T+5` OHLCV price reaction curves."""
+    storage = await get_storage()
+    valid_start = _validate_optional_iso8601(start_date, "start_date")
+    valid_end = _validate_optional_iso8601(end_date, "end_date")
+    return await get_event_study_samples(
+        storage,
+        event_type=event_type,
+        sector=sector,
+        mcap_bucket=mcap_bucket,
+        sentiment=sentiment,
+        window=window,
+        start_date=valid_start,
+        end_date=valid_end,
+        symbol=symbol,
+        benchmark=benchmark,
+        limit=limit,
+    )
+
+
+class MacroCalendarEventItem(BaseModel):
+    event_key: str
+    category: str
+    title: str
+    country_or_market: str = "US"
+    symbol: str | None = None
+    event_date: str
+    event_time_utc: str
+    timezone: str = DEFAULT_CALENDAR_TZ
+    local_date: str
+    local_time: str
+    local_datetime: str
+    importance: str = "medium"
+    actual: str | None = None
+    forecast: str | None = None
+    previous: str | None = None
+    source: str = "seed"
+    notes: str = ""
+
+
+class MacroCalendarResponse(BaseModel):
+    timezone: str
+    total: int
+    items: list[MacroCalendarEventItem] = Field(default_factory=list)
+
+
+class MacroCalendarRefreshResponse(BaseModel):
+    status: str
+    upserted_count: int
+
+
+@router.get(
+    "/calendar",
+    response_model=MacroCalendarResponse,
+    dependencies=[Depends(rate_limit_read)],
+)
+async def list_macro_calendar(
+    start_date: str | None = Query(default=None, max_length=32),
+    end_date: str | None = Query(default=None, max_length=32),
+    symbol: str | None = Query(default=None, max_length=32),
+    symbols: str | None = Query(default=None, max_length=512),
+    category: str | None = Query(default=None, max_length=32),
+    importance: str | None = Query(default=None, max_length=16),
+    watchlist_only: bool = Query(default=False),
+    tz: str = Query(default=DEFAULT_CALENDAR_TZ, max_length=64),
+    limit: int = Query(default=200, ge=1, le=500),
+) -> MacroCalendarResponse:
+    """Return macro economic & earnings calendar localized accurately from UTC."""
+    storage = await get_storage()
+    sym_list = [s.strip() for s in symbols.split(",") if s.strip()] if symbols else None
+    items = await query_macro_calendar(
+        storage.sqlite,
+        start_date=start_date,
+        end_date=end_date,
+        symbol=symbol,
+        symbols=sym_list,
+        category=category,
+        importance=importance,
+        watchlist_only=watchlist_only,
+        tz=tz,
+        limit=limit,
+    )
+    resolved_tz = str(items[0]["timezone"]) if items else (tz.strip() or DEFAULT_CALENDAR_TZ)
+    return MacroCalendarResponse(
+        timezone=resolved_tz,
+        total=len(items),
+        items=[MacroCalendarEventItem.model_validate(it) for it in items],
+    )
+
+
+@router.post(
+    "/calendar/refresh",
+    response_model=MacroCalendarRefreshResponse,
+    dependencies=[Depends(rate_limit_write), Depends(require_auth)],
+)
+async def post_refresh_macro_calendar() -> MacroCalendarRefreshResponse:
+    """Idempotently refresh baseline macro & earnings calendar events."""
+    storage = await get_storage()
+    res = await refresh_macro_calendar(storage.sqlite)
+    return MacroCalendarRefreshResponse.model_validate(res)
 
 
 @router.get(

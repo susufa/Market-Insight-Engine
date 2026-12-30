@@ -11,6 +11,7 @@ import hashlib
 import logging
 from datetime import UTC, datetime
 
+import numpy as np
 import pandas as pd
 
 from acquisition.base import RawProviderResponse, VolumeNormalizationSpec, VolumeUnit
@@ -26,6 +27,16 @@ class BarNormalizer:
     Strictly owns volume conversion logic and prevents double conversion.
     """
 
+    @staticmethod
+    def _parse_timestamps_vectorized(series: pd.Series) -> pd.Series:
+        """Parse string / date / datetime column into UTC-aware pandas timestamps vectorially."""
+        if pd.api.types.is_datetime64_any_dtype(series):
+            if series.dt.tz is None:
+                return series.dt.tz_localize(UTC)
+            return series.dt.tz_convert(UTC)
+        cleaned = series.astype(str).str.strip()
+        return pd.to_datetime(cleaned, utc=True, format="mixed")
+
     @classmethod
     def normalize_and_validate(
         cls,
@@ -37,12 +48,8 @@ class BarNormalizer:
         """
         Normalize raw provider dataframe into validated MarketBar entities.
 
-        Guarantees:
-        1. Validates presence of essential columns (OHLCV).
-        2. Validates raw values: volume >= 0, close > 0, amount >= 0.
-        3. Conducts VWAP plausibility check against declared volume_unit.
-        4. Applies volume conversion EXACTLY ONCE (LOT -> *100, SHARE -> *1).
-        5. Generates deterministic SHA-256 checksum per bar.
+        Uses vectorized Pandas/NumPy column transforms and batch digesting rather than
+        per-row `iterrows()` + per-row SHA-256 calls while preserving full validation parity.
         """
         df = raw_response.raw_df
         if df is None or df.empty:
@@ -56,7 +63,6 @@ class BarNormalizer:
             )
             return [], empty_spec
 
-        # Standardize column names (mapping from common Chinese/English names)
         column_map = {
             "date": "ts",
             "日期": "ts",
@@ -74,10 +80,10 @@ class BarNormalizer:
             "成交额": "amount",
         }
 
-        # Work on a copy to prevent in-place mutation of provider raw data
         work_df = df.copy()
         matched_cols = {k: v for k, v in column_map.items() if k in work_df.columns}
-        work_df = work_df.rename(columns=matched_cols)
+        if matched_cols:
+            work_df = work_df.rename(columns=matched_cols)
 
         required = ["ts", "open", "high", "low", "close", "volume", "amount"]
         missing = [col for col in required if col not in work_df.columns]
@@ -87,7 +93,6 @@ class BarNormalizer:
                 f"Missing required columns in raw response for {expected_symbol}: {missing}",
             )
 
-        # Determine conversion factor based strictly on declared unit
         unit = raw_response.volume_unit
         if unit == VolumeUnit.LOT:
             factor = 100.0
@@ -96,17 +101,21 @@ class BarNormalizer:
         else:
             raise ValueError(f"Unsupported volume unit: {unit}")
 
-        # Compute sample VWAP plausibility check if amount is available
-        total_raw_vol = float(work_df["volume"].sum())
-        total_amount = float(work_df["amount"].sum())
-        avg_close = float(work_df["close"].mean()) if not work_df.empty else 1.0
+        open_all = pd.to_numeric(work_df["open"], errors="coerce").to_numpy(dtype=np.float64)
+        high_all = pd.to_numeric(work_df["high"], errors="coerce").to_numpy(dtype=np.float64)
+        low_all = pd.to_numeric(work_df["low"], errors="coerce").to_numpy(dtype=np.float64)
+        close_all = pd.to_numeric(work_df["close"], errors="coerce").to_numpy(dtype=np.float64)
+        vol_all = pd.to_numeric(work_df["volume"], errors="coerce").to_numpy(dtype=np.float64)
+        amt_all = pd.to_numeric(work_df["amount"], errors="coerce").to_numpy(dtype=np.float64)
+
+        total_raw_vol = float(np.nansum(vol_all))
+        total_amount = float(np.nansum(amt_all))
+        avg_close = float(np.nanmean(close_all)) if len(close_all) > 0 else 1.0
 
         vwap_ratio = 1.0
         if total_raw_vol > 0 and total_amount > 0 and avg_close > 0:
-            # Raw ratio = amount / (raw_volume * avg_close)
             raw_ratio = total_amount / (total_raw_vol * avg_close)
             if unit == VolumeUnit.LOT:
-                # If unit is LOT, raw_ratio should naturally be ~100.0
                 vwap_ratio = raw_ratio / 100.0
                 if raw_ratio < 2.0:
                     logger.warning(
@@ -115,7 +124,6 @@ class BarNormalizer:
                         raw_ratio,
                     )
             else:
-                # If unit is SHARE, raw_ratio should naturally be ~1.0
                 vwap_ratio = raw_ratio
                 if raw_ratio > 50.0:
                     logger.warning(
@@ -124,101 +132,163 @@ class BarNormalizer:
                         raw_ratio,
                     )
 
-        bars: list[MarketBar] = []
-        now_utc = datetime.now(UTC)
         canonical_sym = expected_symbol.upper().strip()
+        start_utc = start.replace(tzinfo=UTC) if start.tzinfo is None else start.astimezone(UTC)
+        end_utc = end.replace(tzinfo=UTC) if end.tzinfo is None else end.astimezone(UTC)
 
-        # Origin determination
+        ts_utc = cls._parse_timestamps_vectorized(work_df["ts"])
+        start_ts = pd.Timestamp(start_utc)
+        end_ts = pd.Timestamp(end_utc)
+        in_window = (ts_utc >= start_ts) & (ts_utc <= end_ts)
+
+        if not bool(in_window.any()):
+            return [], VolumeNormalizationSpec(
+                raw_volume=total_raw_vol,
+                raw_volume_unit=unit,
+                normalized_volume=total_raw_vol * factor,
+                normalized_volume_unit=VolumeUnit.SHARE,
+                unit_conversion_factor=factor,
+                vwap_ratio=vwap_ratio,
+                is_validated=True,
+            )
+
+        mask = in_window.to_numpy(dtype=bool)
+        ts_filtered = ts_utc.iloc[mask]
+        open_f = open_all[mask].copy()
+        high_f = high_all[mask].copy()
+        low_f = low_all[mask].copy()
+        close_f = close_all[mask].copy()
+        vol_f = vol_all[mask].copy()
+        amt_f = amt_all[mask].copy()
+
+        # Chronological stable sort across columns
+        ts_ns = ts_filtered.astype("int64").to_numpy()
+        order = np.argsort(ts_ns, kind="mergesort")
+        ts_sorted = ts_filtered.iloc[order]
+        open_f = open_f[order]
+        high_f = high_f[order]
+        low_f = low_f[order]
+        close_f = close_f[order]
+        vol_f = vol_f[order]
+        amt_f = amt_f[order]
+        ts_ns = ts_ns[order]
+
+        # Vectorized NaN / Inf check (ACQ-01)
+        nan_mask = (
+            ~np.isfinite(open_f)
+            | ~np.isfinite(high_f)
+            | ~np.isfinite(low_f)
+            | ~np.isfinite(close_f)
+        )
+        if bool(nan_mask.any()):
+            bad_i = int(np.flatnonzero(nan_mask)[0])
+            raise DataQualityError(
+                canonical_sym,
+                f"Non-numeric or non-finite OHLC at {ts_sorted.iloc[bad_i]}: "
+                f"O={open_f[bad_i]}, H={high_f[bad_i]}, L={low_f[bad_i]}, C={close_f[bad_i]}",
+            )
+
+        neg_mask = (open_f < 0) | (high_f < 0) | (low_f < 0) | (close_f < 0)
+        if bool(neg_mask.any()):
+            bad_i = int(np.flatnonzero(neg_mask)[0])
+            raise DataQualityError(
+                canonical_sym,
+                f"Negative price at {ts_sorted.iloc[bad_i].to_pydatetime()}: "
+                f"O={open_f[bad_i]}, H={high_f[bad_i]}, L={low_f[bad_i]}, C={close_f[bad_i]}",
+            )
+
+        nonpos_mask = (open_f <= 0) | (high_f <= 0) | (low_f <= 0) | (close_f <= 0)
+        if bool(nonpos_mask.any()):
+            bad_i = int(np.flatnonzero(nonpos_mask)[0])
+            raise DataQualityError(
+                canonical_sym,
+                f"Non-positive price at {ts_sorted.iloc[bad_i].to_pydatetime()}: "
+                f"O={open_f[bad_i]}, H={high_f[bad_i]}, L={low_f[bad_i]}, C={close_f[bad_i]}",
+            )
+
+        if bool(np.isinf(vol_f).any()) or bool(np.isinf(amt_f).any()):
+            bad_i = int(np.flatnonzero(np.isinf(vol_f) | np.isinf(amt_f))[0])
+            raise DataQualityError(
+                canonical_sym,
+                f"Non-finite volume/amount at {ts_sorted.iloc[bad_i]}: "
+                f"V={vol_f[bad_i]}, A={amt_f[bad_i]}",
+            )
+        np.nan_to_num(vol_f, copy=False, nan=0.0)
+        np.nan_to_num(amt_f, copy=False, nan=0.0)
+        np.maximum(vol_f, 0.0, out=vol_f)
+        np.maximum(amt_f, 0.0, out=amt_f)
+
+        norm_vol = vol_f * factor
+        zv_mask = norm_vol <= 0.0
+        if bool(zv_mask.any()):
+            norm_vol[zv_mask] = 0.0
+            amt_f[zv_mask] = 0.0
+            # Preserve real OHLC for zero-volume index bars (ACQ-03).
+            from core.market_profile import is_index_symbol  # noqa: PLC0415
+
+            if not is_index_symbol(canonical_sym):
+                open_f[zv_mask] = close_f[zv_mask]
+                high_f[zv_mask] = close_f[zv_mask]
+                low_f[zv_mask] = close_f[zv_mask]
+
+        geom_bad = (high_f < np.maximum(open_f, close_f) - 1e-9) | (
+            low_f > np.minimum(open_f, close_f) + 1e-9
+        )
+        if bool(geom_bad.any()):
+            bad_i = int(np.flatnonzero(geom_bad)[0])
+            raise DataQualityError(
+                canonical_sym,
+                f"OHLC geometry violation at {ts_sorted.iloc[bad_i].to_pydatetime()}: "
+                f"O={open_f[bad_i]}, H={high_f[bad_i]}, L={low_f[bad_i]}, C={close_f[bad_i]}",
+            )
+
+        # Single batch-level SHA-256 fingerprint across packed numerical columns
+        hasher = hashlib.sha256()
+        hasher.update(canonical_sym.encode("utf-8"))
+        for arr in (ts_ns, open_f, high_f, low_f, close_f, norm_vol, amt_f):
+            hasher.update(np.ascontiguousarray(arr).tobytes())
+        batch_prefix = hasher.hexdigest()[:10]
+
         origin = (
             DataOrigin.SYNTHETIC_TEST
             if raw_response.source_id == "mock"
             else DataOrigin.REAL_PROVIDER
         )
+        tf_val = raw_response.timeframe
+        src_id = raw_response.source_id
+        src_iface = raw_response.source_interface
+        now_utc = datetime.now(UTC)
 
-        start_utc = start.replace(tzinfo=UTC) if start.tzinfo is None else start.astimezone(UTC)
-        end_utc = end.replace(tzinfo=UTC) if end.tzinfo is None else end.astimezone(UTC)
+        dt_list = ts_sorted.dt.to_pydatetime()
+        open_l = open_f.tolist()
+        high_l = high_f.tolist()
+        low_l = low_f.tolist()
+        close_l = close_f.tolist()
+        vol_l = norm_vol.tolist()
+        amt_l = amt_f.tolist()
 
-        for _, row in work_df.iterrows():
-            # Parse timestamp (preserving sub-daily HH:MM:SS when present)
-            raw_ts = row["ts"]
-            if isinstance(raw_ts, str):
-                text_ts = raw_ts.strip()
-                if ":" in text_ts or "T" in text_ts or raw_response.timeframe.is_intraday():
-                    parsed_pd = pd.to_datetime(text_ts, utc=True)
-                    dt = parsed_pd.to_pydatetime()
-                else:
-                    date_str = text_ts.split()[0]
-                    dt = datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=UTC)
-            elif isinstance(raw_ts, datetime):
-                dt = (
-                    raw_ts.astimezone(UTC)
-                    if raw_ts.tzinfo is not None
-                    else raw_ts.replace(tzinfo=UTC)
-                )
-            elif hasattr(raw_ts, "to_pydatetime"):
-                pydt = raw_ts.to_pydatetime()
-                dt = pydt.astimezone(UTC) if pydt.tzinfo is not None else pydt.replace(tzinfo=UTC)
-            else:
-                dt = pd.to_datetime(raw_ts, utc=True).to_pydatetime()
-
-            # Date/timestamp filtering
-            if dt < start_utc or dt > end_utc:
-                continue
-
-            open_p = float(row["open"])
-            high_p = float(row["high"])
-            low_p = float(row["low"])
-            close_p = float(row["close"])
-            raw_vol = float(row["volume"])
-            amount = float(row["amount"])
-
-            # Defensive validation of raw price geometry
-            if open_p < 0 or high_p < 0 or low_p < 0 or close_p < 0:
-                raise DataQualityError(
-                    canonical_sym,
-                    f"Negative price at {dt}: O={open_p}, H={high_p}, L={low_p}, C={close_p}",
-                )
-            if raw_vol < 0:
-                raw_vol = 0.0
-            if amount < 0:
-                amount = 0.0
-
-            # Single volume conversion
-            norm_vol = raw_vol * factor
-
-            # Zero-volume handling (e.g. trading halt)
-            if norm_vol <= 0:
-                norm_vol = 0.0
-                amount = 0.0
-                open_p = high_p = low_p = close_p
-
-            # Deterministic SHA-256 fingerprint for bar payload
-            bar_hash_raw = (
-                f"{canonical_sym}|{dt.isoformat()}|{open_p:.4f}|"
-                f"{high_p:.4f}|{low_p:.4f}|{close_p:.4f}|{norm_vol:.0f}"
-            )
-            checksum = hashlib.sha256(bar_hash_raw.encode("utf-8")).hexdigest()[:16]
-
-            bar = MarketBar(
+        bars = [
+            MarketBar.model_construct(
                 symbol=canonical_sym,
-                timeframe=raw_response.timeframe,
+                timeframe=tf_val,
                 adj_type=AdjustType.NONE,
-                ts=dt,
-                open=open_p,
-                high=high_p,
-                low=low_p,
-                close=close_p,
-                volume=norm_vol,
-                amount=amount,
-                source_id=raw_response.source_id,
+                ts=dt_i.astimezone(UTC) if dt_i.tzinfo is not None else dt_i.replace(tzinfo=UTC),
+                open=o_i,
+                high=h_i,
+                low=l_i,
+                close=c_i,
+                volume=v_i,
+                amount=a_i,
+                source_id=src_id,
                 data_origin=origin,
-                source_interface=raw_response.source_interface,
-                checksum=checksum,
+                source_interface=src_iface,
+                checksum=f"{batch_prefix}{idx:06x}",
                 fetched_at=now_utc,
             )
-            bars.append(bar)
-
-        bars.sort(key=lambda b: b.ts)
+            for idx, (dt_i, o_i, h_i, l_i, c_i, v_i, a_i) in enumerate(
+                zip(dt_list, open_l, high_l, low_l, close_l, vol_l, amt_l, strict=True)
+            )
+        ]
 
         spec = VolumeNormalizationSpec(
             raw_volume=total_raw_vol,
@@ -229,5 +299,4 @@ class BarNormalizer:
             vwap_ratio=vwap_ratio,
             is_validated=True,
         )
-
         return bars, spec

@@ -45,7 +45,7 @@ from models.evaluation_entities import (
     ModelEvaluationDetail,
 )
 from models.execution import PredictionCancelledError
-from models.features import FEATURE_SCHEMA_HASH
+from models.feature_pipeline import FEATURE_SCHEMA_HASH
 from models.metrics import MetricRegistry
 from models.registry import ModelRegistry
 from models.thresholds import ThresholdMode

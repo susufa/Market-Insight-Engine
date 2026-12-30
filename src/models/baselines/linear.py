@@ -1,7 +1,12 @@
 """
 models/baselines/linear.py
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
-Linear Regression / Ridge statistical benchmark model.
+LEGACY COMPATIBILITY ADAPTER (v0.6.5 artifact deserialization & registry baseline).
+
+Retained exclusively so pre-`predictors/` Ridge artifacts saved under
+`ridge_linear_baseline` remain loadable and comparable in `ModelRegistry` /
+`models/artifact_cache.py`. New multi-family predictor development should use
+`models/predictors/linear_stat_predictors.py` (`RidgePredictor`).
 """
 
 from __future__ import annotations
@@ -245,6 +250,34 @@ class MovingAverageLinearPredictor(BasePredictor):
             "model_version": self.model_version,
             "as_of": as_of,
         }
+
+    def predict_batch(
+        self,
+        features: pl.DataFrame | np.ndarray,
+        *,
+        horizon: int | None = None,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Vectorized batch predictions parity-matched to row-by-row `predict`."""
+        _ = horizon
+        if not self._fitted:
+            raise RuntimeError("Model has not been fitted yet.")
+        X = (
+            features.to_numpy()
+            if isinstance(features, pl.DataFrame)
+            else np.asarray(features, dtype=float)
+        )
+        if X.ndim == 1:
+            X = X.reshape(1, -1)
+        X_scaled = self._transform_X(X)
+        y_raw = np.asarray(self._model.predict(X_scaled), dtype=float)
+        z80 = 1.2816
+        z95 = 1.960
+        lo80 = np.round(y_raw - z80 * self._residual_std, 5)
+        hi80 = np.round(y_raw + z80 * self._residual_std, 5)
+        lo95 = np.round(y_raw - z95 * self._residual_std, 5)
+        hi95 = np.round(y_raw + z95 * self._residual_std, 5)
+        y_preds = np.round(y_raw, 5)
+        return y_preds, lo80, hi80, lo95, hi95
 
     def evaluate(
         self,

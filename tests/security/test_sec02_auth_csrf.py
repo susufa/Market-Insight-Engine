@@ -20,8 +20,13 @@ import pytest
 from fastapi.testclient import TestClient
 
 from api.app import create_app
-from api.auth import reset_ephemeral_tokens_cache, resolve_active_api_token
-from config.settings import get_settings
+from api.auth import (
+    is_api_token_required,
+    is_bearer_token_valid,
+    reset_ephemeral_tokens_cache,
+    resolve_active_api_token,
+)
+from config.settings import get_settings, is_non_loopback_bind
 
 
 @pytest.fixture(autouse=True)
@@ -33,6 +38,8 @@ def _clean_auth_settings(
     monkeypatch.setenv("MIE_ENV", "development")
     monkeypatch.setenv("MIE_RATE_LIMIT_AUTH_FAIL_MAX", "50")
     monkeypatch.delenv("MIE_API_TOKEN", raising=False)
+    monkeypatch.delenv("MIE_ENFORCE_API_TOKEN", raising=False)
+    monkeypatch.delenv("MIE_HOST", raising=False)
     monkeypatch.delenv("MIE_AUTH_REQUIRE_FOR_READS", raising=False)
     reset_ephemeral_tokens_cache()
     get_settings.cache_clear()
@@ -179,3 +186,93 @@ def test_ephemeral_token_reused_across_cache_resets_and_processes(tmp_path: Path
     assert (tmp_path / ".cache" / "runtime" / "api_token").read_text(encoding="utf-8").strip() == (
         tok1
     )
+
+
+def test_tiered_auth_enforced_when_flag_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    """When MIE_ENFORCE_API_TOKEN=true, missing/wrong/query Bearer tokens return 401."""
+    monkeypatch.setenv("MIE_ENFORCE_API_TOKEN", "true")
+    monkeypatch.setenv("MIE_API_TOKEN", "enforced-token-secret-2026")
+    get_settings.cache_clear()
+
+    cfg = get_settings()
+    assert is_api_token_required(cfg) is True
+    assert is_bearer_token_valid("Bearer enforced-token-secret-2026", cfg) is True
+    assert is_bearer_token_valid("Bearer wrong-token", cfg) is False
+    assert is_bearer_token_valid(None, cfg) is False
+
+    app = create_app()
+    client = TestClient(app)
+
+    assert client.get("/api/v1/system/auth-status").json() == {
+        "auth_required": True,
+        "read_auth_required": False,
+        "authenticated": False,
+    }
+    assert client.get(
+        "/api/v1/system/auth-status",
+        headers={"Authorization": "Bearer enforced-token-secret-2026"},
+    ).json() == {
+        "auth_required": True,
+        "read_auth_required": False,
+        "authenticated": True,
+    }
+
+    assert client.get("/api/v1/system/info").status_code == 401
+    assert client.get(
+        "/api/v1/system/info", headers={"Authorization": "Bearer wrong"}
+    ).status_code == 401
+    assert client.get("/api/v1/system/info?token=enforced-token-secret-2026").status_code == 401
+    assert client.post("/api/v1/acquisition/tasks/cleanup-zombies").status_code == 401
+
+    assert (
+        client.get(
+            "/api/v1/system/info",
+            headers={"Authorization": "Bearer enforced-token-secret-2026"},
+        ).status_code
+        == 200
+    )
+    assert (
+        client.post(
+            "/api/v1/acquisition/tasks/cleanup-zombies",
+            headers={"Authorization": "Bearer enforced-token-secret-2026"},
+        ).status_code
+        == 200
+    )
+
+
+def test_tiered_auth_non_loopback_bind_and_fail_closed_without_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Non-loopback host enables token gating automatically and fails closed if token unset."""
+    assert is_non_loopback_bind("127.0.0.1") is False
+    assert is_non_loopback_bind("localhost") is False
+    assert is_non_loopback_bind("::1") is False
+    assert is_non_loopback_bind("[::1]") is False
+    assert is_non_loopback_bind("0.0.0.0") is True
+    assert is_non_loopback_bind("192.168.1.50") is True
+
+    monkeypatch.setenv("MIE_HOST", "0.0.0.0")
+    monkeypatch.setenv("MIE_ALLOWED_HOSTS", '["127.0.0.1","localhost","testserver"]')
+    monkeypatch.delenv("MIE_API_TOKEN", raising=False)
+    get_settings.cache_clear()
+
+    cfg = get_settings()
+    assert is_api_token_required(cfg) is True
+    assert is_bearer_token_valid("Bearer anything", cfg) is False
+
+    app = create_app()
+    client = TestClient(app)
+    assert client.get("/api/v1/system/auth-status").json()["auth_required"] is True
+    assert client.get("/api/v1/system/info").status_code == 401
+
+
+def test_blank_optional_meta_db_path_normalizes_to_none(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Blank MIE_META_DB_PATH='' must normalize to None rather than Path('.')."""
+    monkeypatch.setenv("MIE_DATA_ROOT", str(tmp_path / "data"))
+    monkeypatch.setenv("MIE_META_DB_PATH", "   ")
+    get_settings.cache_clear()
+    cfg = get_settings()
+    assert cfg.meta_db_path is None
+    assert cfg.meta_db == (tmp_path / "data").resolve() / "meta.db"

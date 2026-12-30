@@ -11,10 +11,9 @@ are NEVER emitted in API GET responses, SSE streams, or exception messages.
 
 from __future__ import annotations
 
-import contextlib
 import json
+import logging
 import os
-import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -23,13 +22,19 @@ from pydantic import BaseModel, ConfigDict, Field
 from config.settings import Settings, get_settings
 from core.exceptions import InvalidRequestError
 from core.log_stream import register_sensitive_secret, unregister_sensitive_secret
-from core.security import restrict_local_owner_acl
+from core.secret_vault import atomic_write_json_file, get_secret_vault, is_vault_ref
 from news.entities import NewsCategory, SourceTier
 from news.governance import (
     AUTHORITATIVE_PROVIDER_IDS,
     AUTHORITATIVE_PROVIDER_SPECS,
     assert_authoritative_provider,
 )
+
+logger = logging.getLogger("news.secret_store")
+
+
+def _vault_key_for_news_provider(provider_id: str) -> str:
+    return f"news.{provider_id}.api_key"
 
 
 def mask_secret(secret: str | None) -> str | None:
@@ -98,7 +103,10 @@ def _default_provider_enabled(provider_id: str) -> bool:
 
 
 def load_news_providers_store(settings: Settings | None = None) -> NewsProvidersStore:
-    """Load persisted local news provider settings (never touches env secrets)."""
+    """
+    Load persisted local news provider settings, transparently decrypting `$vault_ref`
+    entries and auto-migrating legacy plaintext keys into `SecretVault`.
+    """
     path = get_news_providers_config_path(settings)
     if not path.is_file():
         return NewsProvidersStore()
@@ -107,49 +115,72 @@ def load_news_providers_store(settings: Settings | None = None) -> NewsProviders
         if not raw.strip():
             return NewsProvidersStore()
         parsed = json.loads(raw)
+        if not isinstance(parsed, dict):
+            return NewsProvidersStore()
+
+        vault = get_secret_vault(settings)
+        raw_providers = parsed.get("providers")
+        resolved_keys: dict[str, str | None] = {}
+        migrated_any = False
+        if isinstance(raw_providers, dict):
+            sanitized_providers: dict[str, dict[str, object]] = {}
+            for pid, entry_raw in raw_providers.items():
+                if not isinstance(entry_raw, dict):
+                    continue
+                entry_copy = dict(entry_raw)
+                raw_k = entry_copy.get("api_key")
+                plain_k, migrated = vault.load_and_migrate_secret(
+                    _vault_key_for_news_provider(str(pid)), raw_k
+                )
+                if migrated:
+                    migrated_any = True
+                resolved_keys[str(pid)] = plain_k
+                if is_vault_ref(raw_k) or isinstance(raw_k, dict):
+                    entry_copy["api_key"] = None
+                sanitized_providers[str(pid)] = entry_copy
+            parsed["providers"] = sanitized_providers
+
         store = NewsProvidersStore.model_validate(parsed)
         # Filter out any non-authoritative keys defensively
-        clean_providers = {
-            pid: entry
-            for pid, entry in store.providers.items()
-            if pid in AUTHORITATIVE_PROVIDER_IDS
-        }
-        for entry in clean_providers.values():
-            if entry.api_key and entry.api_key.strip():
-                register_sensitive_secret(entry.api_key.strip())
-        return NewsProvidersStore(
+        clean_providers: dict[str, NewsProviderStoredEntry] = {}
+        for pid, entry in store.providers.items():
+            if pid not in AUTHORITATIVE_PROVIDER_IDS:
+                continue
+            plain_key = resolved_keys.get(pid, entry.api_key)
+            if plain_key and plain_key.strip():
+                register_sensitive_secret(plain_key.strip())
+            clean_providers[pid] = entry.model_copy(update={"api_key": plain_key})
+
+        loaded = NewsProvidersStore(
             providers=clean_providers,
             retention_days=store.retention_days,
             updated_at=store.updated_at,
         )
-    except Exception:
+        if migrated_any:
+            _persist_store(loaded, settings=settings)
+        return loaded
+    except Exception as exc:
+        logger.warning("Failed to load news providers config (%s); using defaults.", exc)
         return NewsProvidersStore()
 
 
 def _persist_store(store: NewsProvidersStore, settings: Settings | None = None) -> None:
     target = get_news_providers_config_path(settings)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    restrict_local_owner_acl(target.parent, recursive=False)
-
-    fd, raw_tmp = tempfile.mkstemp(
+    vault = get_secret_vault(settings)
+    disk_data = store.model_dump(mode="json")
+    providers_map = disk_data.get("providers")
+    if isinstance(providers_map, dict):
+        for pid, entry_dict in providers_map.items():
+            if isinstance(entry_dict, dict):
+                raw_val = store.providers[pid].api_key if pid in store.providers else None
+                entry_dict["api_key"] = vault.store_secret_or_ref(
+                    _vault_key_for_news_provider(pid), raw_val
+                )
+    atomic_write_json_file(
+        target,
+        json.dumps(disk_data, indent=2, ensure_ascii=False),
         prefix=".news_providers_",
-        suffix=".tmp",
-        dir=str(target.parent),
     )
-    os.close(fd)
-    tmp_path = Path(raw_tmp)
-    try:
-        payload = store.model_dump_json(indent=2)
-        with open(tmp_path, "w", encoding="utf-8") as fh:
-            fh.write(payload)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_path, target)
-        restrict_local_owner_acl(target, recursive=False)
-    finally:
-        if tmp_path.exists():
-            with contextlib.suppress(OSError):
-                tmp_path.unlink()
 
 
 def resolve_provider_api_key(

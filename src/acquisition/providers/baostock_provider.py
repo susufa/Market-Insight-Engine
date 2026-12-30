@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import threading
 import time
 from datetime import UTC, datetime
 from typing import Any
@@ -19,9 +20,11 @@ import pandas as pd
 
 from acquisition.base import BaseProvider, RawProviderResponse, VolumeUnit
 from acquisition.catalog_seed import clean_security_display_name
-from acquisition.providers.akshare_provider import AsyncRateLimiter, normalize_symbol_parts
+from acquisition.providers.akshare_provider import normalize_symbol_parts
+from acquisition.providers.health import get_provider_rate_limiter
 from core.entities import AssetType, ListingStatus, Market, Security, Timeframe
 from core.exceptions import DataSourceUnavailableError
+from core.executors import run_in_io_executor
 
 logger = logging.getLogger("BaoStockProvider")
 
@@ -48,10 +51,29 @@ def to_baostock_code(symbol: str) -> str:
     return f"sh.{code}"
 
 
+_BS_SESSION_LOCK = threading.Lock()
+_BS_LOGGED_IN: bool = False
+_BS_HEALTHY: bool = False
+
+
+def close_shared_baostock_session() -> None:
+    """Log out and reset any active process-wide BaoStock socket session."""
+    global _BS_LOGGED_IN, _BS_HEALTHY
+    with _BS_SESSION_LOCK:
+        if _BS_LOGGED_IN:
+            with contextlib.suppress(Exception):
+                import baostock as bs  # noqa: PLC0415
+
+                bs.logout()
+        _BS_LOGGED_IN = False
+        _BS_HEALTHY = False
+
+
 class BaoStockProvider(BaseProvider):
     """
     BaoStock daily historical provider.
-    Uses thread-safe async executor with conservative rate-limiting for stable history pulls.
+    Uses thread-safe async executor with conservative rate-limiting and safe persistent
+    login session reuse (invalidated & recreated cleanly on error or timeout).
     """
 
     def __init__(
@@ -61,13 +83,44 @@ class BaoStockProvider(BaseProvider):
         max_retries: int = 3,
         request_timeout: float = 20.0,
     ) -> None:
-        self._rate_limiter = AsyncRateLimiter(
+        self._rate_limiter = get_provider_rate_limiter(
+            "baostock",
             requests_per_second=requests_per_second,
             min_interval_seconds=min_request_interval_seconds,
         )
         self._max_retries = max_retries
         self._timeout = request_timeout
         self._exec_lock = asyncio.Lock()
+
+    def _ensure_session_unlocked(self, bs: Any) -> None:
+        global _BS_LOGGED_IN, _BS_HEALTHY
+        with _BS_SESSION_LOCK:
+            if _BS_LOGGED_IN and _BS_HEALTHY:
+                return
+            if _BS_LOGGED_IN:
+                with contextlib.suppress(Exception):
+                    bs.logout()
+                _BS_LOGGED_IN = False
+            login_res = bs.login()
+            if getattr(login_res, "error_code", "1") != "0":
+                _BS_LOGGED_IN = False
+                _BS_HEALTHY = False
+                raise DataSourceUnavailableError(
+                    self.provider_id,
+                    f"BaoStock login failed: {getattr(login_res, 'error_msg', 'unknown error')}",
+                )
+            _BS_LOGGED_IN = True
+            _BS_HEALTHY = True
+
+    @staticmethod
+    def _invalidate_session(bs: Any | None = None) -> None:
+        global _BS_LOGGED_IN, _BS_HEALTHY
+        with _BS_SESSION_LOCK:
+            _BS_HEALTHY = False
+            if _BS_LOGGED_IN and bs is not None:
+                with contextlib.suppress(Exception):
+                    bs.logout()
+            _BS_LOGGED_IN = False
 
     @property
     def provider_id(self) -> str:
@@ -107,21 +160,21 @@ class BaoStockProvider(BaseProvider):
             return False
 
         def _probe() -> bool:
-            login_res = bs.login()
             try:
-                return getattr(login_res, "error_code", "1") == "0"
-            finally:
-                with contextlib.suppress(Exception):
-                    bs.logout()
+                self._ensure_session_unlocked(bs)
+                return True
+            except Exception:
+                self._invalidate_session(bs)
+                return False
 
         try:
-            loop = asyncio.get_running_loop()
             async with self._exec_lock:
                 return await asyncio.wait_for(
-                    loop.run_in_executor(None, _probe),
+                    run_in_io_executor(_probe),
                     timeout=self._timeout,
                 )
         except Exception as exc:
+            self._invalidate_session(bs)
             logger.warning("BaoStock health check failed: %s", exc)
             return False
 
@@ -132,41 +185,40 @@ class BaoStockProvider(BaseProvider):
         bs = self._import_bs()
 
         def _query() -> list[dict[str, str]]:
-            login_res = bs.login()
-            if getattr(login_res, "error_code", "1") != "0":
+            self._ensure_session_unlocked(bs)
+            rs = bs.query_stock_basic()
+            if getattr(rs, "error_code", "1") != "0":
+                self._invalidate_session(bs)
                 raise DataSourceUnavailableError(
                     self.provider_id,
-                    f"BaoStock login failed: {getattr(login_res, 'error_msg', 'unknown error')}",
+                    f"BaoStock query_stock_basic failed: {getattr(rs, 'error_msg', 'unknown')}",
                 )
-            try:
-                rs = bs.query_stock_basic()
-                rows: list[dict[str, str]] = []
-                if getattr(rs, "error_code", "1") == "0":
-                    while rs.next():
-                        row = rs.get_row_data()
-                        if len(row) >= 6:
-                            rows.append(
-                                {
-                                    "code": str(row[0]),
-                                    "code_name": str(row[1]),
-                                    "ipoDate": str(row[2]),
-                                    "outDate": str(row[3]),
-                                    "type": str(row[4]),
-                                    "status": str(row[5]),
-                                }
-                            )
-                return rows
-            finally:
-                with contextlib.suppress(Exception):
-                    bs.logout()
+            rows: list[dict[str, str]] = []
+            while rs.next():
+                row = rs.get_row_data()
+                if len(row) >= 6:
+                    rows.append(
+                        {
+                            "code": str(row[0]),
+                            "code_name": str(row[1]),
+                            "ipoDate": str(row[2]),
+                            "outDate": str(row[3]),
+                            "type": str(row[4]),
+                            "status": str(row[5]),
+                        }
+                    )
+            return rows
 
         await self._rate_limiter.acquire()
-        loop = asyncio.get_running_loop()
         async with self._exec_lock:
-            rows = await asyncio.wait_for(
-                loop.run_in_executor(None, _query),
-                timeout=max(self._timeout, 45.0),
-            )
+            try:
+                rows = await asyncio.wait_for(
+                    run_in_io_executor(_query),
+                    timeout=max(self._timeout, 45.0),
+                )
+            except TimeoutError:
+                self._invalidate_session(bs)
+                raise
 
         out: list[Security] = []
         for item in rows:
@@ -232,81 +284,82 @@ class BaoStockProvider(BaseProvider):
         cn_tz = ZoneInfo("Asia/Shanghai")
 
         def _query_bars() -> pd.DataFrame:
-            login_res = bs.login()
-            if getattr(login_res, "error_code", "1") != "0":
+            self._ensure_session_unlocked(bs)
+            fields = (
+                "date,time,open,high,low,close,volume,amount"
+                if is_intra
+                else "date,open,high,low,close,volume,amount"
+            )
+            rs = bs.query_history_k_data_plus(
+                bs_code,
+                fields,
+                start_date=start_str,
+                end_date=end_str,
+                frequency=freq,
+                adjustflag="3",
+            )
+            if getattr(rs, "error_code", "1") != "0":
+                err_msg = getattr(rs, "error_msg", "unknown")
+                self._invalidate_session(bs)
                 raise DataSourceUnavailableError(
                     self.provider_id,
-                    f"BaoStock login failed: {getattr(login_res, 'error_msg', 'unknown error')}",
+                    f"BaoStock query failed for {symbol}: {err_msg}",
                 )
-            try:
-                fields = (
-                    "date,time,open,high,low,close,volume,amount"
-                    if is_intra
-                    else "date,open,high,low,close,volume,amount"
-                )
-                rs = bs.query_history_k_data_plus(
-                    bs_code,
-                    fields,
-                    start_date=start_str,
-                    end_date=end_str,
-                    frequency=freq,
-                    adjustflag="3",
-                )
-                if getattr(rs, "error_code", "1") != "0":
-                    err_msg = getattr(rs, "error_msg", "unknown")
-                    raise DataSourceUnavailableError(
-                        self.provider_id,
-                        f"BaoStock query failed for {symbol}: {err_msg}",
-                    )
-                records: list[list[Any]] = []
-                while rs.next():
-                    records.append(rs.get_row_data())
-                if not records:
-                    return pd.DataFrame()
-                df = pd.DataFrame(records, columns=rs.fields)
-                if is_intra and "time" in df.columns:
-                    # BaoStock minute `time` format: YYYYMMDDHHMMSSfff in Asia/Shanghai
-                    utc_stamps: list[str] = []
-                    for row_d, row_t in zip(df["date"].tolist(), df["time"].tolist(), strict=False):
-                        t_digits = "".join(ch for ch in str(row_t) if ch.isdigit())
-                        if len(t_digits) >= 14:
-                            local_dt = datetime.strptime(t_digits[:14], "%Y%m%d%H%M%S").replace(
-                                tzinfo=cn_tz
-                            )
-                        elif len(t_digits) >= 12:
-                            local_dt = datetime.strptime(t_digits[:12], "%Y%m%d%H%M").replace(
-                                tzinfo=cn_tz
-                            )
-                        else:
-                            local_dt = datetime.strptime(str(row_d)[:10], "%Y-%m-%d").replace(
-                                tzinfo=cn_tz
-                            )
-                        utc_stamps.append(
-                            local_dt.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S+00:00")
+            records: list[list[Any]] = []
+            while rs.next():
+                records.append(rs.get_row_data())
+            if not records:
+                return pd.DataFrame()
+            df = pd.DataFrame(records, columns=rs.fields)
+            if is_intra and "time" in df.columns:
+                # BaoStock minute `time` format: YYYYMMDDHHMMSSfff in Asia/Shanghai
+                utc_stamps: list[str] = []
+                for row_d, row_t in zip(df["date"].tolist(), df["time"].tolist(), strict=False):
+                    t_digits = "".join(ch for ch in str(row_t) if ch.isdigit())
+                    if len(t_digits) >= 14:
+                        local_dt = datetime.strptime(t_digits[:14], "%Y%m%d%H%M%S").replace(
+                            tzinfo=cn_tz
                         )
-                    df["date"] = utc_stamps
-                for col in ("open", "high", "low", "close", "volume", "amount"):
-                    if col in df.columns:
-                        df[col] = pd.to_numeric(df[col], errors="coerce")
-                return df.dropna(subset=["close", "volume"])
-            finally:
-                with contextlib.suppress(Exception):
-                    bs.logout()
+                    elif len(t_digits) >= 12:
+                        local_dt = datetime.strptime(t_digits[:12], "%Y%m%d%H%M").replace(
+                            tzinfo=cn_tz
+                        )
+                    else:
+                        local_dt = datetime.strptime(str(row_d)[:10], "%Y-%m-%d").replace(
+                            tzinfo=cn_tz
+                        )
+                    utc_stamps.append(
+                        local_dt.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S+00:00")
+                    )
+                df["date"] = utc_stamps
+            for col in ("open", "high", "low", "close", "volume", "amount"):
+                if col in df.columns:
+                    df[col] = pd.to_numeric(df[col], errors="coerce")
+            return df.dropna(subset=["close", "volume"])
 
         last_err: Exception | None = None
         df = pd.DataFrame()
         for attempt in range(1, self._max_retries + 1):
             await self._rate_limiter.acquire()
             try:
-                loop = asyncio.get_running_loop()
                 async with self._exec_lock:
                     df = await asyncio.wait_for(
-                        loop.run_in_executor(None, _query_bars),
+                        run_in_io_executor(_query_bars),
                         timeout=self._timeout,
                     )
                 break
+            except TimeoutError as te:
+                last_err = te
+                self._invalidate_session(bs)
+                if attempt >= self._max_retries:
+                    raise DataSourceUnavailableError(
+                        self.provider_id,
+                        f"BaoStock fetch timed out for {symbol}: {last_err}",
+                    ) from te
+                await asyncio.sleep(0.5 * (2 ** (attempt - 1)))
             except Exception as exc:
                 last_err = exc
+                self._invalidate_session(bs)
                 if attempt >= self._max_retries:
                     raise DataSourceUnavailableError(
                         self.provider_id,

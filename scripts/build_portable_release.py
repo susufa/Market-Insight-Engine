@@ -1,13 +1,13 @@
 """
 scripts/build_portable_release.py
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-One-command Windows portable release builder for Market Insight Engine (`0.7.7`).
+One-command Windows portable release builder for Market Insight Engine (`0.12.7`).
 
 Produces `dist_release/Market_Insight_Engine/` with:
 - Thin PyInstaller stub `MIE_Launcher.exe` (icon converted verbatim from favicon SVG)
 - External plaintext `src/`, `desktop/`, `config/` (incl. `custom_theme.css`), `web/dist/`, `docs/`
 - Reserved empty `data/models/custom/example_momentum_plugin.py.template` & `logs/`
-- Portable `runtime/python-embed/` (configured `python311._pth` for `..\\..` & `..\\..\\src`)
+- Portable `runtime/python-embed/` (configured `python<XY>._pth` for `..\\..` & `..\\..\\src`)
 - `UPGRADE.md`, `README.md`, `README_CN.md`, and `docs/CUSTOM_MODEL_PLUGIN_SDK_CN.md`
 - `Market_Insight_Engine_v<version>_win64_portable.zip` + `.sha256`
 
@@ -63,6 +63,61 @@ PYTHON_EMBED_URL = (
     f"https://www.python.org/ftp/python/{PYTHON_EMBED_VERSION}/"
     f"python-{PYTHON_EMBED_VERSION}-embed-amd64.zip"
 )
+# Official SHA-256 checksums for pinned Windows embeddable Python ZIP releases.
+PYTHON_EMBED_SHA256: dict[str, str] = {
+    "3.11.9": "009d6bf7e3b2ddca3d784fa09f90fe54336d5b60f0e0f305c37f400bf83cfd3b",
+}
+
+
+def python_embed_tag(version: str = PYTHON_EMBED_VERSION) -> str:
+    """Return compact major/minor tag (e.g. `3.11.9` -> `311`) for `.zip` / `._pth` names."""
+    parts = version.strip().split(".")
+    if len(parts) < 2 or not parts[0].isdigit() or not parts[1].isdigit():
+        raise ValueError(f"Invalid PYTHON_EMBED_VERSION: {version!r}")
+    return f"{parts[0]}{parts[1]}"
+
+
+def _infer_embed_version(zip_path: Path, default: str = PYTHON_EMBED_VERSION) -> str:
+    match = re.match(r"^python-(\d+\.\d+\.\d+)-embed-", zip_path.name, flags=re.IGNORECASE)
+    return match.group(1) if match else default
+
+
+def compute_file_sha256(path: Path) -> str:
+    """Compute lowercase hexadecimal SHA-256 digest of a file using 1 MiB chunks."""
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def verify_embed_zip_sha256(
+    zip_path: Path,
+    version: str = PYTHON_EMBED_VERSION,
+    *,
+    require_pinned: bool = True,
+) -> str:
+    """Verify embeddable Python archive SHA-256 against the pinned trusted manifest."""
+    expected = PYTHON_EMBED_SHA256.get(version)
+    actual = compute_file_sha256(zip_path)
+    if expected is None:
+        if require_pinned:
+            raise RuntimeError(
+                f"No pinned SHA-256 digest registered for Python embeddable {version}; "
+                "refusing unverified archive."
+            )
+        print(f"[WARN] No pinned SHA-256 for Python {version}; actual={actual}")
+        return actual
+    if actual.lower() != expected.lower():
+        raise RuntimeError(
+            f"SHA-256 verification failed for {zip_path.name}: "
+            f"expected {expected.lower()}, got {actual.lower()}."
+        )
+    return actual
+
 
 _FORBIDDEN_DIR_NAMES = frozenset(
     {
@@ -75,10 +130,34 @@ _FORBIDDEN_DIR_NAMES = frozenset(
         ".pytest_cache",
         ".mypy_cache",
         ".ruff_cache",
+        ".git",
+        ".github",
+        ".runtime",
     }
 )
 _FORBIDDEN_FILE_SUFFIXES = frozenset(
-    {".pyc", ".pyo", ".db", ".db-wal", ".db-shm", ".log", ".parquet"}
+    {
+        ".pyc",
+        ".pyo",
+        ".db",
+        ".db-wal",
+        ".db-shm",
+        ".db-journal",
+        ".sqlite",
+        ".sqlite3",
+        ".log",
+        ".parquet",
+        ".key",
+        ".pem",
+        ".p12",
+        ".pfx",
+        ".bak",
+        ".tmp",
+    }
+)
+_FORBIDDEN_EXACT_NAMES_LOWER = frozenset({".env", ".vault_master.key"})
+_FORBIDDEN_DATA_SUBDIRS_LOWER = frozenset(
+    {"data/config/", "data/raw/", "data/parquet/", "data/quarantine/", "data/evaluations/"}
 )
 _DEV_ONLY_SITE_PACKAGES_PREFIXES = (
     "pytest",
@@ -280,6 +359,18 @@ def convert_svg_to_ico(
     return ico_path
 
 
+def _is_forbidden_artifact_name(name: str) -> bool:
+    """Case-insensitive check for secrets, databases, backups, and temp artifacts."""
+    lower = name.lower()
+    if lower in _FORBIDDEN_EXACT_NAMES_LOWER:
+        return True
+    if lower.startswith(".env.") and lower != ".env.example":
+        return True
+    if lower.endswith(".egg-info") or ".bak." in lower:
+        return True
+    return any(lower.endswith(sfx) for sfx in _FORBIDDEN_FILE_SUFFIXES)
+
+
 def validate_portable_purity(staging_dir: Path) -> list[str]:
     """Verify portable release directory contains zero dev caches, venvs, tests, or DB files."""
     violations: list[str] = []
@@ -289,13 +380,14 @@ def validate_portable_purity(staging_dir: Path) -> list[str]:
     site_pkg_root = staging_dir / "runtime" / "python-embed" / "Lib" / "site-packages"
     for item in staging_dir.rglob("*"):
         rel = item.relative_to(staging_dir)
-        parts = set(rel.parts)
+        parts_lower = {p.lower() for p in rel.parts}
+        name_lower = rel.name.lower()
         rel_posix = rel.as_posix().lower()
-        if parts & _FORBIDDEN_DIR_NAMES or rel.name.endswith(".egg-info"):
+        if parts_lower & _FORBIDDEN_DIR_NAMES or name_lower.endswith(".egg-info"):
             violations.append(f"Forbidden directory/file path: {rel}")
             continue
-        if rel_posix.startswith("data/config/"):
-            violations.append(f"Forbidden local config/secret artifact: {rel}")
+        if any(rel_posix.startswith(pfx) for pfx in _FORBIDDEN_DATA_SUBDIRS_LOWER):
+            violations.append(f"Forbidden local config/data artifact: {rel}")
             continue
         if item.parent == site_pkg_root and any(
             item.name.lower().startswith(pfx)
@@ -303,28 +395,25 @@ def validate_portable_purity(staging_dir: Path) -> list[str]:
         ):
             violations.append(f"Forbidden heavy ML/CUDA package inside site-packages: {rel}")
             continue
-        if item.is_file() and item.suffix.lower() in _FORBIDDEN_FILE_SUFFIXES:
+        if item.is_file() and _is_forbidden_artifact_name(item.name):
             violations.append(f"Forbidden artifact file: {rel}")
             continue
         models_dir = staging_dir / "data" / "models"
         if item.is_file() and models_dir in item.parents:
-            allowed_rel = Path("data/models/custom/example_momentum_plugin.py.template")
-            if rel != allowed_rel:
+            allowed_posix = "data/models/custom/example_momentum_plugin.py.template"
+            if rel_posix != allowed_posix:
                 violations.append(f"Forbidden preloaded model/data file inside data/models: {rel}")
     return violations
 
 
 def _ignore_dev_files(src_dir: str, names: list[str]) -> set[str]:
     ignored: set[str] = set()
-    rel_src = Path(src_dir).name
+    rel_src = Path(src_dir).name.lower()
     for name in names:
-        if (
-            name in _FORBIDDEN_DIR_NAMES
-            or name.endswith(".egg-info")
-            or any(name.endswith(sfx) for sfx in _FORBIDDEN_FILE_SUFFIXES)
-        ):
+        lower = name.lower()
+        if lower in _FORBIDDEN_DIR_NAMES or _is_forbidden_artifact_name(name):
             ignored.add(name)
-        elif rel_src == "models" and name == "weights":
+        elif rel_src == "models" and lower == "weights":
             # Avoid accidentally shipping large dev weight artifacts inside src/
             ignored.add(name)
     return ignored
@@ -337,9 +426,9 @@ def _copy_clean_tree(src: Path, dst: Path) -> None:
 
 
 def _should_skip_site_pkg(name: str) -> bool:
-    if name in _FORBIDDEN_DIR_NAMES:
-        return True
     lower = name.lower()
+    if lower in _FORBIDDEN_DIR_NAMES:
+        return True
     for prefix in _DEV_ONLY_SITE_PACKAGES_PREFIXES:
         p = prefix.lower()
         if lower == p or lower.startswith(f"{p}-") or lower.startswith(f"{p}."):
@@ -354,9 +443,12 @@ def assemble_embedded_python(
 ) -> Path:
     """
     Extract official Windows embeddable Python ZIP into `runtime/python-embed/`,
-    rewrite `python311._pth` to load external `APP_ROOT` & `APP_ROOT/src`, and
+    rewrite `python<XY>._pth` to load external `APP_ROOT` & `APP_ROOT/src`, and
     populate runtime packages from `.cache/.venv/Lib/site-packages`.
     """
+    embed_version = _infer_embed_version(embed_zip, PYTHON_EMBED_VERSION)
+    py_tag = python_embed_tag(embed_version)
+
     if embed_target.exists():
         shutil.rmtree(embed_target)
     embed_target.mkdir(parents=True, exist_ok=True)
@@ -364,11 +456,16 @@ def assemble_embedded_python(
     with zipfile.ZipFile(embed_zip, "r") as zf:
         zf.extractall(embed_target)
 
-    # Configure python311._pth so embeddable Python resolves external APP_ROOT & APP_ROOT/src
-    pth_files = list(embed_target.glob("python*._pth"))
-    pth_path = pth_files[0] if pth_files else (embed_target / "python311._pth")
+    # Configure python<XY>._pth so embeddable Python resolves external APP_ROOT & APP_ROOT/src
+    pth_files = sorted(embed_target.glob("python*._pth"))
+    pth_path = pth_files[0] if pth_files else (embed_target / f"python{py_tag}._pth")
+    std_zip_name = f"python{py_tag}.zip"
+    if not (embed_target / std_zip_name).is_file():
+        matched_zips = sorted(embed_target.glob("python*.zip"))
+        if matched_zips:
+            std_zip_name = matched_zips[0].name
     pth_path.write_text(
-        "python311.zip\n.\nLib\\site-packages\n..\\..\n..\\..\\src\nimport site\n",
+        f"{std_zip_name}\n.\nLib\\site-packages\n..\\..\n..\\..\\src\nimport site\n",
         encoding="utf-8",
     )
 
@@ -478,14 +575,25 @@ def _resolve_embed_zip(
         resolved = explicit_path.expanduser().resolve()
         if not resolved.is_file():
             raise FileNotFoundError(f"Provided --python-embed-zip not found: {resolved}")
+        inferred = _infer_embed_version(resolved, PYTHON_EMBED_VERSION)
+        if not dry_run:
+            verify_embed_zip_sha256(resolved, inferred, require_pinned=False)
         return resolved
 
     cached = cache_build / f"python-{PYTHON_EMBED_VERSION}-embed-amd64.zip"
     if cached.is_file():
+        if not dry_run:
+            verify_embed_zip_sha256(cached, PYTHON_EMBED_VERSION, require_pinned=True)
         return cached
 
     if skip_download or dry_run:
         return None
+
+    if PYTHON_EMBED_VERSION not in PYTHON_EMBED_SHA256:
+        raise RuntimeError(
+            f"No pinned SHA-256 digest registered for Python {PYTHON_EMBED_VERSION}; "
+            "cannot download unverified embeddable archive."
+        )
 
     cache_build.mkdir(parents=True, exist_ok=True)
     tmp_dl = cached.with_suffix(".zip.part")
@@ -496,8 +604,13 @@ def _resolve_embed_zip(
         )
         with urllib.request.urlopen(req, timeout=45.0) as resp, tmp_dl.open("wb") as fh:
             shutil.copyfileobj(resp, fh)
+        verify_embed_zip_sha256(tmp_dl, PYTHON_EMBED_VERSION, require_pinned=True)
         tmp_dl.replace(cached)
         return cached
+    except RuntimeError:
+        if tmp_dl.exists():
+            tmp_dl.unlink()
+        raise
     except Exception as exc:
         if tmp_dl.exists():
             tmp_dl.unlink()
@@ -568,8 +681,13 @@ def run_build(
         _ensure_build_tools_installed(require_pyinstaller=True, require_pillow=True)
 
     svg_text, svg_src = resolve_favicon_svg_text(repo_root)
-    if dry_run and importlib.util.find_spec("PIL") is None and ico_path.is_file():
-        print(f"[ICON] Existing ICO reused in --dry-run (pillow optional): {ico_path}")
+    if dry_run:
+        # Strict zero-write dry run: parse SVG only; never overwrite icons or create dirs.
+        ET.fromstring(svg_text.strip())
+        print(
+            f"[ICON] Dry-run validated {svg_src.relative_to(repo_root)} "
+            f"(no files written; target={ico_path.name})"
+        )
     else:
         convert_svg_to_ico(svg_text, ico_path)
         if ico_path != cache_build / "mie_icon.ico":
@@ -643,15 +761,17 @@ def run_build(
             UPGRADE_MD_TEMPLATE.format(version=APP_VERSION),
             encoding="utf-8",
         )
-    for doc_name in ("README.md", "README_CN.md", "LICENSE", ".env.example"):
+    for doc_name in ("README.md", "README_CN.md", "CHANGELOG.md", "LICENSE", ".env.example"):
         doc_src = repo_root / doc_name
         if doc_src.is_file():
             shutil.copy2(doc_src, staging_dir / doc_name)
 
-    sdk_doc_src = repo_root / "docs" / "CUSTOM_MODEL_PLUGIN_SDK_CN.md"
-    if sdk_doc_src.is_file():
-        (staging_dir / "docs").mkdir(parents=True, exist_ok=True)
-        shutil.copy2(sdk_doc_src, staging_dir / "docs" / sdk_doc_src.name)
+    for doc_rel in ("docs/CUSTOM_MODEL_PLUGIN_SDK_CN.md", "docs/UX_CHANGES_0.9.x.md"):
+        doc_src = repo_root / doc_rel
+        if doc_src.is_file():
+            dst_doc = staging_dir / doc_rel
+            dst_doc.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(doc_src, dst_doc)
 
     readme_assets_src = repo_root / "docs" / "assets" / "readme"
     if readme_assets_src.is_dir():
@@ -673,9 +793,10 @@ def run_build(
         assemble_embedded_python(embed_zip, embed_dir, repo_root=repo_root)
         print(f"[EMBED] Assembled python-embed runtime from {embed_zip.name}")
     else:
+        py_tag = python_embed_tag(PYTHON_EMBED_VERSION)
         embed_dir.mkdir(parents=True, exist_ok=True)
-        (embed_dir / "python311._pth.template").write_text(
-            "python311.zip\n.\nLib\\site-packages\n..\\..\n..\\..\\src\nimport site\n",
+        (embed_dir / f"python{py_tag}._pth.template").write_text(
+            f"python{py_tag}.zip\n.\nLib\\site-packages\n..\\..\n..\\..\\src\nimport site\n",
             encoding="utf-8",
         )
         (embed_dir / "README_EMBED.txt").write_text(

@@ -1,11 +1,11 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   CheckCircle2,
   Cpu,
   Download,
   Play,
   RefreshCw,
-  ShieldCheck,
   SlidersHorizontal,
   Square,
   TriangleAlert,
@@ -28,7 +28,20 @@ import type {
   PredictionTaskInfo,
   QuoteResponse,
 } from '../types';
-import { clamp, fmtDate, fmtPrice, fmtShare, pctFromRatio, tone } from '../lib/format';
+import { clamp, fmtPrice, fmtShare, pctFromRatio, tone } from '../lib/format';
+import { formatDataOriginLabel } from '../lib/labels';
+import {
+  normalizeDirectionProbabilities,
+  resolveModelFallbackNotice,
+} from '../lib/predictionGuard';
+import {
+  getCurrencySymbol,
+  inferDefaultCurrencyForSymbol,
+  isZeroDecimalCurrency,
+} from '../lib/portfolioUtils';
+import { PredictionSkeleton } from './Skeleton';
+import { Tooltip } from './Tooltip';
+import { PredictionEvalSection } from './PredictionEvalSection';
 
 interface PredictionPanelCardProps {
   activeSymbol: string;
@@ -67,6 +80,29 @@ interface PredictionPanelCardProps {
   onRunArena?: () => void;
   onSelectArenaModel?: (modelId: string, family: string) => void;
   onExportArena?: (format: 'json' | 'markdown') => void;
+}
+
+const ARENA_MODEL_NAMES: Record<string, string> = {
+  lightgbm: 'LightGBM',
+  lightgbm_quant_model: 'LightGBM',
+  xgboost: 'XGBoost',
+  xgboost_quant_model: 'XGBoost',
+  hist_gbm: 'HistGBM',
+  hist_gbm_quant_model: 'HistGBM',
+  catboost: 'CatBoost',
+  catboost_quant_model: 'CatBoost',
+  ridge: 'Ridge',
+  ridge_linear_baseline: 'Ridge',
+  elasticnet_vol: 'ElasticNet-Vol',
+  elasticnet_vol_model: 'ElasticNet-Vol',
+  ets_arima: 'ETS/ARIMA',
+  naive_drift_baseline: 'Naive',
+  ensemble_quant_model: 'Ensemble',
+};
+
+function formatArenaModelLabel(family: string): string {
+  const key = family.trim().toLowerCase();
+  return ARENA_MODEL_NAMES[key] ?? family.toUpperCase();
 }
 
 export const QUICK_HORIZONS = [1, 5, 10, 20] as const;
@@ -129,9 +165,62 @@ export const PredictionPanelCard: React.FC<PredictionPanelCardProps> = ({
   onSelectArenaModel,
   onExportArena,
 }) => {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
+  const displayCurrency = (
+    quote?.currency || inferDefaultCurrencyForSymbol(activeSymbol) || 'CNY'
+  ).toUpperCase();
+  const currencyPrefix = getCurrencySymbol(displayCurrency, displayCurrency === 'JPY');
+  const priceDigits = isZeroDecimalCurrency(displayCurrency) ? 0 : 2;
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [lowerView, setLowerView] = useState<'eval' | 'compare'>('eval');
+  const [lowerView, setLowerView] = useState<'eval' | 'compare'>(() =>
+    (arenaRun && arenaRun.leaderboard.length > 0) ||
+    (evaluationRun && evaluationRun.leaderboard.length > 0)
+      ? 'compare'
+      : 'eval',
+  );
+  const [popPos, setPopPos] = useState<{ top: number; left: number; width: number }>({
+    top: 88,
+    left: 240,
+    width: 312,
+  });
+  const settingsBtnRef = useRef<HTMLButtonElement | null>(null);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
+
+  const updatePopoverPos = useCallback(() => {
+    const btn = settingsBtnRef.current;
+    if (!btn || typeof window === 'undefined') return;
+    const rect = btn.getBoundingClientRect();
+    const popWidth = Math.min(312, Math.max(240, window.innerWidth - 24));
+    const clampedLeft = Math.max(
+      12,
+      Math.min(rect.right - popWidth, window.innerWidth - popWidth - 12),
+    );
+    const clampedTop = Math.max(12, Math.min(rect.bottom + 6, window.innerHeight - 250));
+    setPopPos({ top: clampedTop, left: clampedLeft, width: popWidth });
+  }, []);
+
+  useEffect(() => {
+    if (!settingsOpen) return;
+    updatePopoverPos();
+    const onResize = () => updatePopoverPos();
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setSettingsOpen(false);
+    };
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target as Node | null;
+      if (!target) return;
+      if (settingsBtnRef.current?.contains(target) || popoverRef.current?.contains(target)) return;
+      setSettingsOpen(false);
+    };
+    window.addEventListener('resize', onResize);
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('pointerdown', onPointerDown, true);
+    return () => {
+      window.removeEventListener('resize', onResize);
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('pointerdown', onPointerDown, true);
+    };
+  }, [settingsOpen, updatePopoverPos]);
 
   useEffect(() => {
     if (
@@ -144,24 +233,23 @@ export const PredictionPanelCard: React.FC<PredictionPanelCardProps> = ({
     }
   }, [arenaRun, evaluationRun]);
 
-  const upIsRed = colorScheme === 'CN';
-  const toneCls = (val: number | null | undefined) => {
-    const t = tone(val);
-    if (t === 'flat') return 'flat';
-    return (t === 'up') === upIsRed ? 'up' : 'down';
-  };
+  void colorScheme;
+  const toneCls = (val: number | null | undefined) => tone(val);
 
-  const ringRatio = useMemo(() => {
-    if (prediction?.probabilities?.up != null) {
-      return clamp(prediction.probabilities.up, 0, 1);
-    }
-    return 0;
-  }, [prediction]);
+  const normalizedProbs = useMemo(
+    () => normalizeDirectionProbabilities(prediction?.probabilities),
+    [prediction],
+  );
+  const probUp = normalizedProbs.up;
+  const probDown = normalizedProbs.down;
+  const probFlat = normalizedProbs.flat;
+  const hasValidRingProb = probUp !== null;
+  const ringRatio = hasValidRingProb ? clamp(probUp, 0, 1) : 0;
 
-  const pctInt = Math.round(ringRatio * 100);
+  const pctInt = hasValidRingProb ? Math.round(ringRatio * 100) : null;
   const radius = 34;
   const circumference = 2 * Math.PI * radius;
-  const dashOffset = circumference * (1 - ringRatio);
+  const dashOffset = hasValidRingProb ? circumference * (1 - ringRatio) : circumference;
 
   const lastPrice = quote?.last_price ?? null;
   const targetPrice =
@@ -184,12 +272,22 @@ export const PredictionPanelCard: React.FC<PredictionPanelCardProps> = ({
       ? lastPrice * (1 + (prediction.upper_bound_95 ?? 0))
       : null;
 
-  const probUp = prediction?.probabilities?.up ?? null;
-  const probDown = prediction?.probabilities?.down ?? null;
-  const probFlat =
-    prediction?.probabilities?.flat ??
-    prediction?.probabilities?.neutral ??
-    (probUp != null && probDown != null ? Math.max(0, 1 - probUp - probDown) : null);
+  const fallbackNotice = useMemo(
+    () => resolveModelFallbackNotice(prediction),
+    [prediction],
+  );
+  const originLabel = useMemo(
+    () =>
+      prediction
+        ? prediction.is_synthetic
+          ? t('pred.badgeSynthetic')
+          : formatDataOriginLabel(
+              prediction.data_origin || (prediction.data_source ? 'real_provider' : 'unknown'),
+              locale,
+            )
+        : '',
+    [prediction, locale, t],
+  );
 
   const features = useMemo(
     () =>
@@ -237,6 +335,23 @@ export const PredictionPanelCard: React.FC<PredictionPanelCardProps> = ({
   );
   const showEmptyGuide = !prediction && !walkForward;
   const insufficientBars = totalBars < 95;
+  const predRunDisabled = isRunningPrediction || predCooldownSeconds > 0;
+  const predDisabledReason = isRunningPrediction
+    ? t('disabled.taskRunning')
+    : predCooldownSeconds > 0
+      ? t('disabled.cooldown', { seconds: predCooldownSeconds })
+      : '';
+  const arenaFootDisabled = isRunningArena || isComparingModels || predCooldownSeconds > 0;
+  const arenaEmptyDisabled = arenaFootDisabled || insufficientBars;
+  const arenaDisabledReason = insufficientBars
+    ? t('disabled.insufficientBars')
+    : (isRunningArena || isComparingModels)
+      ? t('disabled.taskRunning')
+      : predCooldownSeconds > 0
+        ? t('disabled.cooldown', { seconds: predCooldownSeconds })
+        : '';
+  const exportDisabled = !hasCompareLeaderboard;
+  const exportDisabledReason = exportDisabled ? t('disabled.noLeaderboard') : '';
 
   return (
     <section className="moss-card moss-pred-panel" aria-label={t('pred.aria')}>
@@ -244,7 +359,7 @@ export const PredictionPanelCard: React.FC<PredictionPanelCardProps> = ({
       <div className="moss-pred-panel__head">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex min-w-0 items-center gap-2">
-            <span className="eyebrow text-[var(--ink)]">{t('pred.headerEyebrow')}</span>
+            <h2 className="moss-pred-title">{t('pred.headerEyebrow')}</h2>
             {prediction?.is_synthetic ? (
               <span className="chip chip--warn">
                 <TriangleAlert size={10} />
@@ -252,10 +367,6 @@ export const PredictionPanelCard: React.FC<PredictionPanelCardProps> = ({
               </span>
             ) : prediction ? (
               <>
-                <span className="chip chip--ok">
-                  <ShieldCheck size={10} />
-                  {t('pred.badgeReal')}
-                </span>
                 {prediction.active_model_id && (
                   <span
                     className="chip chip--quiet num"
@@ -289,8 +400,10 @@ export const PredictionPanelCard: React.FC<PredictionPanelCardProps> = ({
             )}
 
             <button
+              ref={settingsBtnRef}
               type="button"
               className="moss-pill"
+              data-testid="pred-settings-btn"
               onClick={() => setSettingsOpen((v) => !v)}
               aria-expanded={settingsOpen}
               title={t('pred.settingsTitle')}
@@ -299,92 +412,111 @@ export const PredictionPanelCard: React.FC<PredictionPanelCardProps> = ({
               <span>{t('pred.settingsBtn')}</span>
             </button>
 
-            <button
-              type="button"
-              className="btn btn--primary h-[1.68rem] px-3 text-[0.7rem]"
-              disabled={isRunningPrediction || predCooldownSeconds > 0}
-              onClick={onRunOneClickPrediction}
-              title={t('pred.runBtnTitle', { symbol: activeSymbol })}
-            >
-              {isRunningPrediction ? <RefreshCw size={11} className="spin" /> : <Play size={11} />}
-              <span>
-                {isRunningPrediction
-                  ? t('pred.runningBtn')
-                  : predCooldownSeconds > 0
-                    ? t('pred.cooldownBtn', { seconds: predCooldownSeconds })
-                    : t('pred.runBtn')}
-              </span>
-            </button>
+            <Tooltip content={predDisabledReason} disabled={!predRunDisabled} side="bottom" delayMs={60}>
+              <button
+                type="button"
+                className="btn btn--primary h-[1.68rem] px-3 text-[length:var(--text-xs)]"
+                aria-disabled={predRunDisabled}
+                onClick={() => {
+                  if (predRunDisabled) return;
+                  onRunOneClickPrediction();
+                }}
+                aria-label={predRunDisabled ? predDisabledReason : t('pred.runBtnTitle', { symbol: activeSymbol })}
+              >
+                {isRunningPrediction ? <RefreshCw size={11} className="spin" /> : <Play size={11} />}
+                <span>
+                  {isRunningPrediction
+                    ? t('pred.runningBtn')
+                    : predCooldownSeconds > 0
+                      ? t('pred.cooldownBtn', { seconds: predCooldownSeconds })
+                      : t('pred.runBtn')}
+                </span>
+              </button>
+            </Tooltip>
 
-            {settingsOpen && (
-              <div className="pred-popover" role="dialog" aria-label={t('pred.settingsAria')}>
-                <div className="flex items-center justify-between">
-                  <span className="eyebrow">{t('pred.settingsHeader')}</span>
-                  <button
-                    type="button"
-                    className="text-[0.66rem] text-[var(--ink-muted)] hover:text-[var(--ink)]"
-                    onClick={() => setSettingsOpen(false)}
-                  >
-                    {t('pred.settingsClose')}
-                  </button>
-                </div>
-
-                <div className="field">
-                  <span className="eyebrow">{t('pred.modeLabel')}</span>
-                  <div className="grid grid-cols-2 gap-1">
+            {settingsOpen &&
+              typeof document !== 'undefined' &&
+              createPortal(
+                <div
+                  ref={popoverRef}
+                  className="pred-popover pred-popover--portal"
+                  data-testid="pred-settings-popover"
+                  role="dialog"
+                  aria-label={t('pred.settingsAria')}
+                  style={{
+                    top: `${popPos.top}px`,
+                    left: `${popPos.left}px`,
+                    width: `${popPos.width}px`,
+                  }}
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="eyebrow">{t('pred.settingsHeader')}</span>
                     <button
                       type="button"
-                      className="mode-chip h-7 justify-center text-[0.68rem]"
-                      data-active={predRunMode === 'recommended'}
-                      onClick={() => onPredRunModeChange('recommended')}
+                      className="text-[length:var(--text-xs)] text-[var(--ink-muted)] hover:text-[var(--ink)]"
+                      onClick={() => setSettingsOpen(false)}
                     >
-                      {t('pred.modeRecommended')}
-                    </button>
-                    <button
-                      type="button"
-                      className="mode-chip h-7 justify-center text-[0.68rem]"
-                      data-active={predRunMode === 'compare_all'}
-                      onClick={() => onPredRunModeChange('compare_all')}
-                    >
-                      {t('pred.modeCompareAll')}
+                      {t('pred.settingsClose')}
                     </button>
                   </div>
-                </div>
 
-                <div className="field">
-                  <span className="eyebrow">{t('pred.deviceLabel')}</span>
-                  <div className="grid grid-cols-3 gap-1">
-                    {(
-                      [
-                        { id: 'auto', label: t('pred.deviceAuto') },
-                        { id: 'cpu', label: t('pred.deviceCpu') },
-                        { id: 'gpu', label: t('pred.deviceGpu') },
-                      ] as const
-                    ).map((opt) => (
+                  <div className="field">
+                    <span className="eyebrow">{t('pred.modeLabel')}</span>
+                    <div className="grid grid-cols-2 gap-1">
                       <button
                         type="button"
-                        key={opt.id}
-                        className="mode-chip h-7 justify-center text-[0.66rem]"
-                        data-active={predDevicePref === opt.id}
-                        onClick={() => onPredDevicePrefChange(opt.id)}
+                        className="mode-chip h-7 justify-center text-[length:var(--text-xs)]"
+                        data-active={predRunMode === 'recommended'}
+                        onClick={() => onPredRunModeChange('recommended')}
                       >
-                        {opt.label}
+                        {t('pred.modeRecommended')}
                       </button>
-                    ))}
+                      <button
+                        type="button"
+                        className="mode-chip h-7 justify-center text-[length:var(--text-xs)]"
+                        data-active={predRunMode === 'compare_all'}
+                        onClick={() => onPredRunModeChange('compare_all')}
+                      >
+                        {t('pred.modeCompareAll')}
+                      </button>
+                    </div>
                   </div>
-                </div>
 
-                <label className="flex cursor-pointer items-center gap-2 pt-0.5 text-[0.68rem] text-[var(--ink-soft)]">
-                  <input
-                    type="checkbox"
-                    className="checkbox"
-                    checked={predForceRetrain}
-                    onChange={(e) => onPredForceRetrainChange(e.target.checked)}
-                  />
-                  <span>{t('pred.forceRetrain')}</span>
-                </label>
-              </div>
-            )}
+                  <div className="field">
+                    <span className="eyebrow">{t('pred.deviceLabel')}</span>
+                    <div className="grid grid-cols-3 gap-1">
+                      {(
+                        [
+                          { id: 'auto', label: t('pred.deviceAuto') },
+                          { id: 'cpu', label: t('pred.deviceCpu') },
+                          { id: 'gpu', label: t('pred.deviceGpu') },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          type="button"
+                          key={opt.id}
+                          className="mode-chip h-7 justify-center text-[length:var(--text-xs)]"
+                          data-active={predDevicePref === opt.id}
+                          onClick={() => onPredDevicePrefChange(opt.id)}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <label className="flex cursor-pointer items-center gap-2 pt-0.5 text-[length:var(--text-xs)] text-[var(--ink-soft)]">
+                    <input
+                      type="checkbox"
+                      className="checkbox"
+                      checked={predForceRetrain}
+                      onChange={(e) => onPredForceRetrainChange(e.target.checked)}
+                    />
+                    <span>{t('pred.forceRetrain')}</span>
+                  </label>
+                </div>,
+                document.body,
+              )}
           </div>
         </div>
 
@@ -411,17 +543,23 @@ export const PredictionPanelCard: React.FC<PredictionPanelCardProps> = ({
           </div>
 
           <div className="seg seg--compact shrink-0 whitespace-nowrap" role="group" aria-label={t('pred.modelGroup')}>
-            {MODEL_OPTIONS.map((m) => (
-              <button
-                type="button"
-                key={m.id}
-                className="seg__item"
-                data-active={evalModel === m.id}
-                onClick={() => onEvalModelChange(m.id)}
-              >
-                {m.label}
-              </button>
-            ))}
+            {MODEL_OPTIONS.map((m) => {
+              const displayedActive =
+                prediction?.active_model_id && prediction.model_family
+                  ? formatArenaModelLabel(prediction.model_family) === m.label
+                  : evalModel === m.id;
+              return (
+                <button
+                  type="button"
+                  key={m.id}
+                  className="seg__item"
+                  data-active={displayedActive}
+                  onClick={() => onEvalModelChange(m.id)}
+                >
+                  {m.label}
+                </button>
+              );
+            })}
           </div>
         </div>
       </div>
@@ -430,7 +568,24 @@ export const PredictionPanelCard: React.FC<PredictionPanelCardProps> = ({
       <div className="moss-pred-panel__body">
         {isIntradayMode && (
           <div className="note" data-testid="pred-intraday-notice">
-            <span>{t('pred.intradayNotice')}</span>
+            <span>
+              {prediction && prediction.timeframe === '1d'
+                ? t('pred.priceBasisDailyOnIntraday')
+                : t('pred.intradayNotice')}
+            </span>
+          </div>
+        )}
+        {fallbackNotice && (
+          <div className="note note--warn" data-testid="pred-fallback-notice">
+            <TriangleAlert size={12} className="shrink-0" />
+            <span>
+              {fallbackNotice.reason
+                ? t('pred.fallbackNoticeWithReason', {
+                    model: fallbackNotice.effectiveModel,
+                    reason: fallbackNotice.reason,
+                  })
+                : t('pred.fallbackNotice', { model: fallbackNotice.effectiveModel })}
+            </span>
           </div>
         )}
         {isRunningPrediction && (
@@ -453,7 +608,7 @@ export const PredictionPanelCard: React.FC<PredictionPanelCardProps> = ({
             </div>
             <button
               type="button"
-              className="btn btn--ghost h-6 px-2 text-[0.64rem]"
+              className="btn btn--ghost h-6 px-2 text-[length:var(--text-xs)]"
               onClick={onCancelOneClickPrediction}
             >
               <Square size={9} />
@@ -463,7 +618,7 @@ export const PredictionPanelCard: React.FC<PredictionPanelCardProps> = ({
         )}
 
         {predRunError && (
-          <div className="note note--warn justify-between gap-2">
+          <div className="note note--warn selectable justify-between gap-2">
             <div className="flex items-start gap-1.5">
               <TriangleAlert size={12} className="mt-0.5 shrink-0" />
               <div className="flex flex-col gap-0.5">
@@ -475,7 +630,7 @@ export const PredictionPanelCard: React.FC<PredictionPanelCardProps> = ({
             {predRunError.actionKind !== 'none' && predRunError.actionLabel && (
               <button
                 type="button"
-                className="btn btn--primary h-6 shrink-0 px-2 text-[0.64rem]"
+                className="btn btn--primary h-6 shrink-0 px-2 text-[length:var(--text-xs)]"
                 onClick={() => onHandlePredictionErrorAction(predRunError)}
               >
                 {predRunError.actionLabel}
@@ -524,7 +679,10 @@ export const PredictionPanelCard: React.FC<PredictionPanelCardProps> = ({
         )}
 
         {showEmptyGuide ? (
-          <div className="moss-pred-empty">
+          isRunningPrediction ? (
+            <PredictionSkeleton />
+          ) : (
+            <div className="moss-pred-empty">
             <div className="flex items-center gap-2">
               <span className="eyebrow" style={{ color: 'var(--accent)' }}>
                 {insufficientBars ? t('pred.emptyInsufficientTag') : t('pred.emptyReadyTag')}
@@ -535,7 +693,7 @@ export const PredictionPanelCard: React.FC<PredictionPanelCardProps> = ({
                 ? t('pred.emptyInsufficientTitle', { symbol: activeSymbol, count: totalBars })
                 : t('pred.emptyReadyTitle', { symbol: activeSymbol, horizon: evalHorizon })}
             </div>
-            <p className="text-[0.74rem] leading-relaxed text-[var(--ink-muted)]">
+            <p className="text-[length:var(--text-xs)] leading-relaxed text-[var(--ink-muted)]">
               {insufficientBars
                 ? t('pred.emptyInsufficientDesc')
                 : t('pred.emptyReadyDesc', { count: totalBars })}
@@ -549,48 +707,82 @@ export const PredictionPanelCard: React.FC<PredictionPanelCardProps> = ({
                 <Download size={12} />
                 {t('pred.pullHistoryBtn')}
               </button>
-              <button
-                type="button"
-                className={insufficientBars ? 'btn btn--ghost' : 'btn btn--primary'}
-                disabled={isRunningPrediction || predCooldownSeconds > 0}
-                onClick={onRunOneClickPrediction}
-              >
-                <Play size={12} />
-                {isRunningPrediction ? t('pred.computingBtn') : t('pred.runNowBtn')}
-              </button>
+              <Tooltip content={predDisabledReason} disabled={!predRunDisabled} side="top" delayMs={60}>
+                <button
+                  type="button"
+                  className={insufficientBars ? 'btn btn--ghost' : 'btn btn--primary'}
+                  aria-disabled={predRunDisabled}
+                  onClick={() => {
+                    if (predRunDisabled) return;
+                    onRunOneClickPrediction();
+                  }}
+                >
+                  <Play size={12} />
+                  {isRunningPrediction ? t('pred.computingBtn') : t('pred.runNowBtn')}
+                </button>
+              </Tooltip>
             </div>
           </div>
+          )
         ) : (
           <>
             {/* 核心预测读数区 */}
             <div className="moss-pred-hero">
-              <div className="moss-donut" aria-label={t('pred.donutAria', { pct: pctInt })}>
-                <svg viewBox="0 0 84 84" className="h-[82px] w-[82px] -rotate-90">
-                  <circle
-                    cx="42"
-                    cy="42"
-                    r={radius}
-                    fill="none"
-                    stroke="var(--line-strong)"
-                    strokeWidth="6.5"
-                  />
-                  <circle
-                    cx="42"
-                    cy="42"
-                    r={radius}
-                    fill="none"
-                    stroke="var(--accent)"
-                    strokeWidth="6.5"
-                    strokeLinecap="round"
-                    strokeDasharray={circumference}
-                    strokeDashoffset={dashOffset}
-                    style={{ transition: 'stroke-dashoffset 0.5s var(--ease)' }}
-                  />
-                </svg>
-                <span className="moss-donut__label num">{pctInt}%</span>
+              <div
+                className="moss-donut-stack"
+                title={t('pred.donutTooltip', {
+                  horizon: prediction?.horizon ?? evalHorizon,
+                  up: fmtShare(probUp),
+                  flat: fmtShare(probFlat),
+                  down: fmtShare(probDown),
+                })}
+              >
+                <div
+                  className="moss-donut"
+                  role="img"
+                  aria-label={t('pred.donutTooltip', {
+                    horizon: prediction?.horizon ?? evalHorizon,
+                    up: fmtShare(probUp),
+                    flat: fmtShare(probFlat),
+                    down: fmtShare(probDown),
+                  })}
+                >
+                  <svg viewBox="0 0 84 84" className="h-[82px] w-[82px] -rotate-90">
+                    <circle
+                      cx="42"
+                      cy="42"
+                      r={radius}
+                      fill="none"
+                      stroke="var(--line-strong)"
+                      strokeWidth="6.5"
+                    />
+                    <circle
+                      cx="42"
+                      cy="42"
+                      r={radius}
+                      fill="none"
+                      stroke="var(--accent)"
+                      strokeWidth="6.5"
+                      strokeLinecap="round"
+                      strokeDasharray={circumference}
+                      strokeDashoffset={dashOffset}
+                      style={{ transition: 'stroke-dashoffset 0.5s var(--ease)' }}
+                    />
+                  </svg>
+                  <span
+                    className="moss-donut__label num"
+                    data-testid="pred-donut-value"
+                    data-prob-state={hasValidRingProb ? 'valid' : 'unavailable'}
+                  >
+                    {pctInt !== null ? `${pctInt}%` : '—'}
+                  </span>
+                </div>
+                <span className="moss-donut__sublabel" data-testid="pred-donut-sublabel">
+                  {hasValidRingProb ? t('pred.donutSublabel') : t('pred.probUnavailable')}
+                </span>
               </div>
 
-              <div className="flex min-w-0 flex-1 flex-col gap-1">
+              <div className="flex min-w-0 flex-1 flex-col gap-1 selectable">
                 <div className="flex flex-wrap items-baseline gap-2.5">
                   <span
                     className={
@@ -598,22 +790,25 @@ export const PredictionPanelCard: React.FC<PredictionPanelCardProps> = ({
                       (prediction ? toneCls(prediction.point_estimate) : '')
                     }
                   >
-                    {prediction ? pctFromRatio(prediction.point_estimate) : '—'}
+                    {prediction
+                      ? `${tone(prediction.point_estimate) === 'up' ? '▲ ' : tone(prediction.point_estimate) === 'down' ? '▼ ' : ''}${pctFromRatio(prediction.point_estimate)}`
+                      : '—'}
                   </span>
                   {targetPrice !== null && (
-                    <span className="hero-num text-[1.28rem] text-[var(--ink)]">
-                      ¥{fmtPrice(targetPrice)}
+                    <span className="hero-num text-[1.28rem] text-[var(--ink)]" data-testid="pred-target-price">
+                      {currencyPrefix}
+                      {fmtPrice(targetPrice, priceDigits)}
                     </span>
                   )}
                   <span className="eyebrow">{prediction ? `${prediction.horizon}D` : `${evalHorizon}D`}</span>
                 </div>
 
-                <div className="num text-[0.72rem] text-[var(--ink-soft)]">
+                <div className="num text-[length:var(--text-xs)] leading-snug text-[var(--ink-soft)]">
                   {prediction ? (
                     <>
                       {t('pred.interval80')}{' '}
                       {low80Price !== null && high80Price !== null
-                        ? `¥${fmtPrice(low80Price)}–¥${fmtPrice(high80Price)} `
+                        ? `${currencyPrefix}${fmtPrice(low80Price, priceDigits)}–${currencyPrefix}${fmtPrice(high80Price, priceDigits)} `
                         : ''}
                       [{pctFromRatio(prediction.lower_bound)}, {pctFromRatio(prediction.upper_bound)}]
                     </>
@@ -623,12 +818,48 @@ export const PredictionPanelCard: React.FC<PredictionPanelCardProps> = ({
                 </div>
 
                 {prediction && has95 && (
-                  <div className="num text-[0.66rem] text-[var(--ink-muted)]">
+                  <div className="num text-[length:var(--text-xs)] leading-snug text-[var(--ink-soft)]">
                     {t('pred.interval95')}{' '}
                     {low95Price !== null && high95Price !== null
-                      ? `¥${fmtPrice(low95Price)}–¥${fmtPrice(high95Price)} `
+                      ? `${currencyPrefix}${fmtPrice(low95Price, priceDigits)}–${currencyPrefix}${fmtPrice(high95Price, priceDigits)} `
                       : ''}
                     [{pctFromRatio(prediction.lower_bound_95)}, {pctFromRatio(prediction.upper_bound_95)}]
+                  </div>
+                )}
+
+                {!prediction && walkForward && (
+                  <div
+                    className="text-[length:var(--text-xs)] text-[var(--ink-faint)]"
+                    data-testid="pred-eval-only-hint"
+                  >
+                    {t('pred.evalOnlyHint')}
+                  </div>
+                )}
+
+                {prediction && lastPrice !== null && (
+                  <div
+                    className="text-[length:var(--text-xs)] text-[var(--ink-faint)]"
+                    data-testid="pred-price-basis"
+                  >
+                    {t('pred.priceBasisLiveQuote', {
+                      asOf: prediction.as_of ? prediction.as_of.slice(0, 10) : '—',
+                    })}
+                  </div>
+                )}
+                {prediction && (
+                  <div
+                    className="flex flex-wrap items-center gap-1.5 text-[length:var(--text-xs)] text-[var(--ink-faint)] num"
+                    data-testid="pred-provenance-row"
+                  >
+                    <span>
+                      {t('pred.provenanceSummary', {
+                        model: prediction.effective_family
+                          ? formatArenaModelLabel(prediction.effective_family)
+                          : prediction.model_name || '—',
+                        origin: originLabel || '—',
+                        time: prediction.as_of ? prediction.as_of.slice(0, 16) : '—',
+                      })}
+                    </span>
                   </div>
                 )}
               </div>
@@ -653,7 +884,7 @@ export const PredictionPanelCard: React.FC<PredictionPanelCardProps> = ({
                   title={t('pred.probDownTitle')}
                 />
               </div>
-              <div className="flex items-center justify-between text-[0.68rem] num text-[var(--ink-soft)]">
+              <div className="flex items-center justify-between text-[length:var(--text-xs)] num text-[var(--ink-soft)]">
                 <span>{t('pred.probUpLabel', { value: fmtShare(probUp) })}</span>
                 <span>{t('pred.probFlatLabel', { value: fmtShare(probFlat) })}</span>
                 <span>{t('pred.probDownLabel', { value: fmtShare(probDown) })}</span>
@@ -666,13 +897,13 @@ export const PredictionPanelCard: React.FC<PredictionPanelCardProps> = ({
                 className="flex flex-col gap-1 rounded border border-[var(--hairline)] bg-[var(--surface-soft)] px-2 py-1.5"
                 data-testid="ensemble-weights-panel"
               >
-                <div className="flex items-center justify-between gap-1 text-[0.6rem]">
-                  <span className="eyebrow text-[var(--accent)]">
+                <div className="flex items-center justify-between gap-1 text-[0.75rem]">
+                  <span className="eyebrow text-[var(--accent-text)]">
                     {t('pred.ensembleWeightsHeader')}
                   </span>
                   <div className="flex items-center gap-1 num text-[var(--ink-muted)]">
                     {ensembleNaiveFallback && (
-                      <span className="chip chip--warn px-1 py-0 text-[0.54rem]">
+                      <span className="chip chip--warn px-1 py-0 text-[0.75rem]">
                         {t('pred.ensembleNaiveFallback')}
                       </span>
                     )}
@@ -691,334 +922,121 @@ export const PredictionPanelCard: React.FC<PredictionPanelCardProps> = ({
                     <span
                       key={item.model_family}
                       data-testid={`ensemble-weight-chip-${item.model_family}`}
-                      className="chip chip--quiet num px-1.5 py-0 text-[0.58rem]"
+                      className="chip chip--quiet num px-1.5 py-0 text-[0.75rem]"
                     >
                       <span>{item.label}</span>
-                      <span className="font-semibold text-[var(--accent)]">{item.pctText}</span>
+                      <span className="font-semibold text-[var(--accent-text)]">{item.pctText}</span>
                     </span>
                   ))}
                 </div>
               </div>
             )}
 
-            {/* 下半区：评估摘要与特征归因 / 公平对比榜 */}
-            <div className="moss-pred-lower">
-              <div className="flex items-center justify-between gap-2">
-                <span className="eyebrow">
-                  {lowerView === 'compare' && hasCompareLeaderboard
-                    ? t('pred.fairBenchmarkHeader', {
-                        horizon: evaluationRun?.horizon ?? evalHorizon,
-                      })
-                    : t('pred.walkForwardHeader')}
-                </span>
-
-                <div className="flex items-center gap-1.5">
-                  {hasCompareLeaderboard && (
-                    <div className="seg seg--compact">
-                      <button
-                        type="button"
-                        className="seg__item"
-                        data-active={lowerView === 'eval'}
-                        onClick={() => setLowerView('eval')}
-                      >
-                        {t('pred.tabEval')}
-                      </button>
-                      <button
-                        type="button"
-                        className="seg__item"
-                        data-active={lowerView === 'compare'}
-                        data-testid="pred-tab-arena"
-                        onClick={() => setLowerView('compare')}
-                      >
-                        {hasArenaLeaderboard
-                          ? t('pred.arenaTab', { count: arenaRows.length })
-                          : t('pred.tabCompare', { count: evaluationRun?.leaderboard.length ?? 0 })}
-                      </button>
-                    </div>
-                  )}
-
-                  {lowerView === 'eval' && walkForward && (
-                    <span
-                      className={
-                        'chip ' +
-                        ((walkForward.failed_folds ?? 0) > 0
-                          ? 'chip--warn'
-                          : walkForward.outperformed_baseline
-                            ? 'chip--ok'
-                            : 'chip--warn')
-                      }
-                    >
-                      {(walkForward.failed_folds ?? 0) > 0
-                        ? t('pred.failedFolds', { count: walkForward.failed_folds ?? 0 })
-                        : walkForward.outperformed_baseline
-                          ? t('pred.outperformed')
-                          : t('pred.underperformed')}
-                    </span>
-                  )}
-                </div>
-              </div>
-
-              {lowerView === 'compare' && hasArenaLeaderboard && arenaRun ? (
-                <div className="flex flex-col gap-1.5" data-testid="arena-leaderboard-panel">
-                  <div className="flex items-center justify-between text-[0.62rem] num text-[var(--ink-muted)]">
-                    <span>
-                      {t('pred.arenaFairHash', {
-                        count: arenaRun.oos_sample_count,
-                        hash: arenaRun.oos_dates_hash,
-                      })}
-                    </span>
-                    <span className="truncate">{t('pred.arenaSwitchHint')}</span>
-                  </div>
-                  <div className="moss-bar-list max-h-[155px] overflow-auto pr-0.5">
-                    {arenaRows.map((row, idx) => {
-                      const isChampion = idx === 0;
-                      const isActive = activeRegistryId === row.model_id;
-                      const scorePct = Math.max(12, Math.min(100, row.composite_score));
-                      return (
-                        <button
-                          key={row.model_id}
-                          type="button"
-                          data-testid={`arena-row-${row.model_family}`}
-                          data-rank={row.rank}
-                          data-selected={isActive ? 'true' : 'false'}
-                          onClick={() => onSelectArenaModel?.(row.model_id, row.model_family)}
-                          className={
-                            'moss-bar-row moss-bar-row--compact w-full cursor-pointer rounded px-1 py-0.5 text-left transition-colors ' +
-                            (isActive
-                              ? 'border border-[var(--accent)] bg-[var(--surface-soft)]'
-                              : 'border border-transparent hover:bg-[var(--surface-soft)]')
-                          }
-                        >
-                          <div className="flex min-w-0 items-center gap-1.5">
-                            <span
-                              data-testid={`arena-rank-badge-${row.model_family}`}
-                              className={
-                                'moss-pill h-5 px-1.5 text-[0.58rem] ' +
-                                (isChampion ? 'moss-pill--lime' : '')
-                              }
-                            >
-                              #{row.rank}
-                            </span>
-                            <div className="min-w-0">
-                              <div className="flex items-center gap-1 truncate text-[0.7rem] font-medium text-[var(--ink)]">
-                                <span>{row.model_family.toUpperCase()}</span>
-                                {row.statistical_baseline && (
-                                  <span className="chip chip--quiet px-1 py-0 text-[0.54rem]">
-                                    {t('pred.arenaStatTag')}
-                                  </span>
-                                )}
-                                {isActive && (
-                                  <span className="text-[0.56rem] text-[var(--accent)]">
-                                    · {t('pred.arenaActiveChip')}
-                                  </span>
-                                )}
-                              </div>
-                              <div className="num text-[0.58rem] text-[var(--ink-faint)]">
-                                MAE {row.mae.toFixed(4)} · RMSE {row.rmse.toFixed(4)} · F1{' '}
-                                {row.macro_f1.toFixed(2)} · P80 {fmtShare(row.picp_80)} · IS{' '}
-                                {row.interval_score_80.toFixed(4)}
-                              </div>
-                            </div>
-                          </div>
-                          <div className="moss-bar-track">
-                            <div
-                              className={'moss-bar-fill ' + (isChampion ? 'moss-bar-fill--lime' : '')}
-                              style={{ width: `${scorePct}%` }}
-                            />
-                          </div>
-                          <div className="num text-right text-[0.68rem] font-medium text-[var(--ink)]">
-                            {fmtShare(row.dir_acc)}
-                          </div>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-              ) : lowerView === 'compare' && evaluationRun && evaluationRun.leaderboard.length > 0 ? (
-                <div className="flex flex-col gap-1.5">
-                  <div className="flex items-center justify-between text-[0.66rem] num text-[var(--ink-muted)]">
-                    <span>
-                      {evaluationRun.fairness_audit.identical_valid_samples
-                        ? t('pred.fairnessPass', {
-                            count: evaluationRun.fairness_audit.common_valid_sample_count,
-                          })
-                        : t('pred.fairnessDiff')}
-                    </span>
-                    <span>{evaluationRun.evaluation_id}</span>
-                  </div>
-                  <div className="moss-bar-list">
-                    {evaluationRun.leaderboard.map((row, idx) => {
-                      const accPct =
-                        row.directional_accuracy != null
-                          ? Math.round(row.directional_accuracy * 100)
-                          : 50;
-                      return (
-                        <div key={row.model_name} className="moss-bar-row moss-bar-row--compact">
-                          <div className="flex min-w-0 items-center gap-1.5">
-                            <span
-                              className={
-                                'moss-pill h-5 px-1.5 text-[0.6rem] ' +
-                                (idx === 0 ? 'moss-pill--lime' : '')
-                              }
-                            >
-                              #{row.rank}
-                            </span>
-                            <div className="min-w-0">
-                              <div className="truncate text-[0.72rem] font-medium text-[var(--ink)]">
-                                {row.model_name}
-                              </div>
-                              <div className="num text-[0.62rem] text-[var(--ink-faint)]">
-                                MAE {row.mae != null ? row.mae.toFixed(4) : '—'} · PICP80{' '}
-                                {row.picp_80 != null ? fmtShare(row.picp_80) : '—'}
-                              </div>
-                            </div>
-                          </div>
-                          <div className="moss-bar-track">
-                            <div
-                              className={'moss-bar-fill ' + (idx === 0 ? 'moss-bar-fill--lime' : '')}
-                              style={{ width: `${Math.max(12, Math.min(100, accPct))}%` }}
-                            />
-                          </div>
-                          <div className="num text-right text-[0.72rem] font-medium text-[var(--ink)]">
-                            {row.directional_accuracy != null
-                              ? fmtShare(row.directional_accuracy)
-                              : '—'}
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
-              ) : (
-                <>
-                  {walkForward ? (
-                    <div className="moss-kpi-metrics">
-                      <div className="moss-kpi-metric">
-                        <span className="moss-kpi-metric__label">{t('pred.dirAccuracy')}</span>
-                        <span className="moss-kpi-metric__val">
-                          {fmtShare(
-                            dir?.directional_accuracy ??
-                              walkForward.directional_accuracy ??
-                              walkForward.win_rate,
-                          )}
-                        </span>
-                      </div>
-                      <div className="moss-kpi-metric">
-                        <span className="moss-kpi-metric__label">{t('pred.maeRmse')}</span>
-                        <span className="moss-kpi-metric__val">
-                          {(reg?.mae ?? walkForward.mae).toFixed(4)} /{' '}
-                          {(reg?.rmse ?? walkForward.rmse).toFixed(4)}
-                        </span>
-                      </div>
-                      <div className="moss-kpi-metric">
-                        <span className="moss-kpi-metric__label">{t('pred.picp80')}</span>
-                        <span className="moss-kpi-metric__val">
-                          {iv80 ? fmtShare(iv80.picp) : fmtShare(walkForward.picp_80)}
-                        </span>
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="text-[0.68rem] text-[var(--ink-faint)]">
-                      {t('pred.wfPendingHint', {
-                        detail: prediction
-                          ? `${prediction.model_name} · ${fmtDate(prediction.as_of)}`
-                          : t('pred.pendingStatus'),
-                      })}
-                    </div>
-                  )}
-
-                  {features.length > 0 && (
-                    <div className="flex flex-col gap-1 pt-0.5">
-                      {features.map(([name, weight], idx) => (
-                        <div className="moss-bar-row moss-bar-row--compact" key={name}>
-                          <span className="truncate text-[0.68rem] text-[var(--ink-soft)]" title={name}>
-                            {name}
-                          </span>
-                          <div className="moss-bar-track">
-                            <div
-                              className={'moss-bar-fill ' + (idx === 0 ? 'moss-bar-fill--lime' : '')}
-                              style={{ width: `${(weight / maxFeature) * 100}%` }}
-                            />
-                          </div>
-                          <span className="num text-[0.66rem] text-[var(--ink)]">
-                            {(weight * 100).toFixed(1)}%
-                          </span>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </>
-              )}
-            </div>
+            <PredictionEvalSection
+              lowerView={lowerView}
+              onLowerViewChange={setLowerView}
+              hasCompareLeaderboard={hasCompareLeaderboard}
+              hasArenaLeaderboard={hasArenaLeaderboard}
+              arenaRun={arenaRun}
+              arenaRows={arenaRows}
+              activeRegistryId={activeRegistryId}
+              evaluationRun={evaluationRun}
+              evalHorizon={evalHorizon}
+              walkForward={walkForward}
+              prediction={prediction}
+              dir={dir}
+              reg={reg}
+              iv80={iv80}
+              features={features}
+              maxFeature={maxFeature}
+              formatArenaModelLabel={formatArenaModelLabel}
+              arenaDisabledReason={arenaDisabledReason}
+              arenaEmptyDisabled={arenaEmptyDisabled}
+              isRunningArena={isRunningArena}
+              onRunArena={onRunArena}
+              onSelectArenaModel={onSelectArenaModel}
+            />
           </>
         )}
       </div>
 
       {/* 底部轻量操作栏 */}
       <div className="moss-pred-panel__foot">
-        <button
-          type="button"
-          className="moss-pill"
-          data-testid="run-arena-btn"
-          disabled={isRunningArena || isComparingModels || predCooldownSeconds > 0}
-          onClick={() => (onRunArena ? onRunArena() : onRunCompare())}
-          title={onRunArena ? t('pred.arenaTitle') : t('pred.compareBtnTitle')}
-        >
-          {(isRunningArena || isComparingModels) ? (
-            <RefreshCw size={10} className="spin" />
-          ) : onRunArena ? (
-            <Trophy size={10} />
-          ) : null}
-          <span>
-            {onRunArena
-              ? isRunningArena
-                ? t('pred.runningArenaBtn')
-                : predCooldownSeconds > 0
-                  ? t('pred.compareCooldownBtn', { seconds: predCooldownSeconds })
-                  : t('pred.runArenaBtn')
-              : isComparingModels
-                ? t('pred.comparingBtn')
-                : predCooldownSeconds > 0
-                  ? t('pred.compareCooldownBtn', { seconds: predCooldownSeconds })
-                  : t('pred.compareBtn')}
-          </span>
-        </button>
+        <Tooltip content={arenaDisabledReason} disabled={!arenaFootDisabled} side="top" delayMs={60}>
+          <button
+            type="button"
+            className="moss-pill"
+            data-testid="run-arena-btn"
+            aria-disabled={arenaFootDisabled}
+            onClick={() => {
+              if (arenaFootDisabled) return;
+              if (onRunArena) onRunArena();
+              else onRunCompare();
+            }}
+            aria-label={arenaFootDisabled ? arenaDisabledReason : (onRunArena ? t('pred.arenaTitle') : t('pred.compareBtnTitle'))}
+          >
+            {(isRunningArena || isComparingModels) ? (
+              <RefreshCw size={10} className="spin" />
+            ) : onRunArena ? (
+              <Trophy size={10} />
+            ) : null}
+            <span>
+              {onRunArena
+                ? isRunningArena
+                  ? t('pred.runningArenaBtn')
+                  : predCooldownSeconds > 0
+                    ? t('pred.compareCooldownBtn', { seconds: predCooldownSeconds })
+                    : t('pred.runArenaBtn')
+                : isComparingModels
+                  ? t('pred.comparingBtn')
+                  : predCooldownSeconds > 0
+                    ? t('pred.compareCooldownBtn', { seconds: predCooldownSeconds })
+                    : t('pred.compareBtn')}
+            </span>
+          </button>
+        </Tooltip>
 
         <div className="flex items-center gap-1.5">
-          <button
-            type="button"
-            className="moss-pill"
-            data-testid="export-arena-json-btn"
-            disabled={!hasCompareLeaderboard}
-            onClick={() => {
-              if (hasArenaLeaderboard && onExportArena) {
-                onExportArena('json');
-              } else if (evaluationRun) {
-                exportEvaluationToJson(evaluationRun);
-              }
-            }}
-            title={t('pred.exportJsonTitle')}
-          >
-            <Download size={10} />
-            <span>{t('pred.exportJson')}</span>
-          </button>
-          <button
-            type="button"
-            className="moss-pill"
-            data-testid="export-arena-md-btn"
-            disabled={!hasCompareLeaderboard}
-            onClick={() => {
-              if (hasArenaLeaderboard && onExportArena) {
-                onExportArena('markdown');
-              } else if (evaluationRun) {
-                exportEvaluationToMarkdown(evaluationRun);
-              }
-            }}
-            title={t('pred.exportMdTitle')}
-          >
-            <Download size={10} />
-            <span>{t('pred.exportMd')}</span>
-          </button>
+          <Tooltip content={exportDisabledReason} disabled={!exportDisabled} side="top" delayMs={60}>
+            <button
+              type="button"
+              className="moss-pill"
+              data-testid="export-arena-json-btn"
+              aria-disabled={exportDisabled}
+              onClick={() => {
+                if (exportDisabled) return;
+                if (hasArenaLeaderboard && onExportArena) {
+                  onExportArena('json');
+                } else if (evaluationRun) {
+                  exportEvaluationToJson(evaluationRun);
+                }
+              }}
+              aria-label={exportDisabled ? exportDisabledReason : t('pred.exportJsonTitle')}
+            >
+              <Download size={10} />
+              <span>{t('pred.exportJson')}</span>
+            </button>
+          </Tooltip>
+          <Tooltip content={exportDisabledReason} disabled={!exportDisabled} side="top" delayMs={60}>
+            <button
+              type="button"
+              className="moss-pill"
+              data-testid="export-arena-md-btn"
+              aria-disabled={exportDisabled}
+              onClick={() => {
+                if (exportDisabled) return;
+                if (hasArenaLeaderboard && onExportArena) {
+                  onExportArena('markdown');
+                } else if (evaluationRun) {
+                  exportEvaluationToMarkdown(evaluationRun);
+                }
+              }}
+              aria-label={exportDisabled ? exportDisabledReason : t('pred.exportMdTitle')}
+            >
+              <Download size={10} />
+              <span>{t('pred.exportMd')}</span>
+            </button>
+          </Tooltip>
         </div>
       </div>
     </section>

@@ -26,6 +26,7 @@ export class ApiClientError extends Error {
   readonly detail: string;
   readonly meta: Record<string, unknown>;
   readonly requestId?: string;
+  readonly retryAfterSeconds?: number;
 
   constructor(options: {
     status: number;
@@ -33,6 +34,7 @@ export class ApiClientError extends Error {
     detail: string;
     meta?: Record<string, unknown>;
     requestId?: string;
+    retryAfterSeconds?: number;
     message?: string;
   }) {
     super(options.message || options.detail || `HTTP ${options.status}`);
@@ -42,6 +44,7 @@ export class ApiClientError extends Error {
     this.detail = options.detail;
     this.meta = options.meta ?? {};
     this.requestId = options.requestId;
+    this.retryAfterSeconds = options.retryAfterSeconds ?? parseRetryAfter(this.meta);
   }
 }
 
@@ -314,7 +317,11 @@ function normalizeHttpCode(status: number): string {
   return `HTTP_${status}`;
 }
 
-export function buildApiClientError(status: number, bodyText: string): ApiClientError {
+export function buildApiClientError(
+  status: number,
+  bodyText: string,
+  retryAfterHeader?: string | null,
+): ApiClientError {
   let code = normalizeHttpCode(status);
   let detail = '';
   let meta: Record<string, unknown> = {};
@@ -348,6 +355,14 @@ export function buildApiClientError(status: number, bodyText: string): ApiClient
     }
   }
 
+  let retryAfterSeconds = parseRetryAfter(meta);
+  if (retryAfterSeconds === undefined && retryAfterHeader && retryAfterHeader.trim()) {
+    const parsedHeader = Number(retryAfterHeader.trim());
+    if (Number.isFinite(parsedHeader) && parsedHeader > 0) {
+      retryAfterSeconds = Math.ceil(parsedHeader);
+    }
+  }
+
   const friendly = parseApiError({
     code,
     error_code: code,
@@ -362,6 +377,7 @@ export function buildApiClientError(status: number, bodyText: string): ApiClient
     detail,
     meta,
     requestId,
+    retryAfterSeconds,
     message: friendly.message,
   });
 }

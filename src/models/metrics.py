@@ -94,6 +94,23 @@ class StrategyReferenceMetrics(BaseModel):
     mean_net_return: float
 
 
+class PredictionScorecard(BaseModel):
+    """Unified prediction scorecard separating abstentions, flat actuals & unsettled tail."""
+
+    total_rows: int
+    settled_count: int
+    unsettled_count: int
+    abstain_count: int
+    flat_actual_count: int
+    directional_pred_count: int
+    comparable_non_flat_count: int
+    prediction_coverage: float
+    directional_hit_rate: float | None = None
+    always_up_baseline_rate: float | None = None
+    flat_threshold: float = 0.0
+    note: str = ""
+
+
 def _classify_array(values: np.ndarray, policy: ThresholdPolicy) -> list[str]:
     labels: list[str] = []
     for v in values:
@@ -382,4 +399,71 @@ class MetricRegistry:
             sharpe_approx=round(sharpe, 4),
             max_drawdown_approx=round(max_dd, 4),
             mean_net_return=round(mean_ret, 6),
+        )
+
+    @staticmethod
+    def compute_prediction_scorecard(
+        y_true: np.ndarray,
+        y_pred: np.ndarray,
+        *,
+        flat_threshold: float = 0.0,
+    ) -> PredictionScorecard:
+        """
+        Unified evaluation scorecard (`v0.11.3` 3B.4):
+        - Zero predictions (`|y_pred| <= flat_threshold`) are counted as abstentions.
+        - Flat actuals (`|y_true| <= flat_threshold`) are counted separately.
+        - Unsettled / NaN outcomes are excluded from coverage and accuracy denominators.
+        - `always_up_baseline_rate` uses the exact same comparable non-flat date set.
+        """
+        yt = np.asarray(y_true, dtype=float)
+        yp = np.asarray(y_pred, dtype=float)
+        if len(yt) != len(yp):
+            raise ValueError(f"Mismatched length: len(y_true)={len(yt)} != len(y_pred)={len(yp)}")
+        th = max(0.0, float(flat_threshold))
+        total_rows = int(len(yt))
+        settled_mask = np.isfinite(yt)
+        unsettled_count = total_rows - int(np.sum(settled_mask))
+
+        yt_s = yt[settled_mask]
+        yp_s = yp[settled_mask]
+        valid_pred_mask = np.isfinite(yp_s)
+        settled_valid = int(np.sum(valid_pred_mask))
+        yt_v = yt_s[valid_pred_mask]
+        yp_v = yp_s[valid_pred_mask]
+
+        abstain_mask = np.abs(yp_v) <= th
+        abstain_count = int(np.sum(abstain_mask))
+        flat_actual_mask = np.abs(yt_v) <= th
+        flat_actual_count = int(np.sum(flat_actual_mask))
+
+        dir_pred_mask = ~abstain_mask
+        directional_pred_count = int(np.sum(dir_pred_mask))
+        coverage = (directional_pred_count / settled_valid) if settled_valid > 0 else 0.0
+
+        comparable_mask = dir_pred_mask & (~flat_actual_mask)
+        comparable_count = int(np.sum(comparable_mask))
+        if comparable_count > 0:
+            yt_c = yt_v[comparable_mask]
+            yp_c = yp_v[comparable_mask]
+            hit_rate: float | None = round(float(np.mean(np.sign(yp_c) == np.sign(yt_c))), 4)
+            always_up: float | None = round(float(np.mean(yt_c > 0.0)), 4)
+            note = ""
+        else:
+            hit_rate = None
+            always_up = None
+            note = "No comparable non-flat directional predictions with settled outcomes."
+
+        return PredictionScorecard(
+            total_rows=total_rows,
+            settled_count=settled_valid,
+            unsettled_count=unsettled_count,
+            abstain_count=abstain_count,
+            flat_actual_count=flat_actual_count,
+            directional_pred_count=directional_pred_count,
+            comparable_non_flat_count=comparable_count,
+            prediction_coverage=round(coverage, 4),
+            directional_hit_rate=hit_rate,
+            always_up_baseline_rate=always_up,
+            flat_threshold=th,
+            note=note,
         )

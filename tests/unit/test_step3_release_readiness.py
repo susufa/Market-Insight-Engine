@@ -54,15 +54,18 @@ def test_step3_2_unified_version_across_ecosystem() -> None:
     pkg_json = json.loads((PROJECT_ROOT / "web" / "package.json").read_text(encoding="utf-8"))
     lock_json = json.loads((PROJECT_ROOT / "web" / "package-lock.json").read_text(encoding="utf-8"))
 
-    assert APP_VERSION == "0.7.7"
-    assert STEP_VERSION == "0.7.7"
-    assert PEP440_VERSION == "0.7.7"
-    assert SEMVER_VERSION == "0.7.7"
+    assert APP_VERSION == "0.12.7"
+    assert STEP_VERSION == "0.12.7"
+    assert PEP440_VERSION == "0.12.7"
+    assert SEMVER_VERSION == "0.12.7"
 
     assert pyproject["project"]["version"] == PEP440_VERSION
     assert pkg_json["version"] == SEMVER_VERSION
     assert lock_json["version"] == SEMVER_VERSION
     assert lock_json["packages"][""]["version"] == SEMVER_VERSION
+
+    compose_text = (PROJECT_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    assert f"market-insight-engine:{APP_VERSION}" in compose_text
 
     for md_name in ("README.md", "README_CN.md"):
         text = (PROJECT_ROOT / md_name).read_text(encoding="utf-8")

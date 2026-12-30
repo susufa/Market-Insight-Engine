@@ -183,6 +183,36 @@ class NaiveBaselinePredictor(BasePredictor):
             "as_of": as_of,
         }
 
+    def predict_batch(
+        self,
+        features: pl.DataFrame | np.ndarray,
+        *,
+        horizon: int | None = None,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Vectorized batch predictions matching row-by-row `predict` outputs."""
+        _ = horizon
+        n = (
+            features.height
+            if isinstance(features, pl.DataFrame)
+            else int(np.asarray(features).reshape(-1, 1).shape[0]
+                     if np.asarray(features).ndim == 1
+                     else np.asarray(features).shape[0])
+        )
+        z80 = 1.2816
+        z95 = 1.960
+        pt = round(self._drift, 5)
+        lo80 = round(self._drift - z80 * self._std, 5)
+        hi80 = round(self._drift + z80 * self._std, 5)
+        lo95 = round(self._drift - z95 * self._std, 5)
+        hi95 = round(self._drift + z95 * self._std, 5)
+        return (
+            np.full(n, pt, dtype=float),
+            np.full(n, lo80, dtype=float),
+            np.full(n, hi80, dtype=float),
+            np.full(n, lo95, dtype=float),
+            np.full(n, hi95, dtype=float),
+        )
+
     def evaluate(
         self,
         features: pl.DataFrame | np.ndarray,

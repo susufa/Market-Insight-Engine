@@ -230,6 +230,22 @@ class PredictionResult(BaseModel):
     ensemble_weights: list[dict[str, Any]] = Field(default_factory=list)
     ensemble_meta: dict[str, Any] | None = Field(default=None)
     plugin_id: str | None = Field(default=None)
+    status: str = Field(
+        default="ready",
+        description="Read-only state ('ready' for trained artifact or 'model_missing')",
+    )
+    requires_training: bool = Field(
+        default=False,
+        description="True when no persisted trained model exists for this symbol/horizon yet",
+    )
+    guidance: str | None = Field(
+        default=None,
+        description="Actionable user guidance when trained artifact is missing",
+    )
+    adj_type: str = Field(default="qfq", description="Bar adjustment basis used for features/model")
+    data_snapshot_epoch: int | None = Field(default=None)
+    write_epoch: int | None = Field(default=None)
+    feature_schema_version: str = Field(default="0.6.5.v1")
 
     @model_validator(mode="after")
     def validate_bounds_and_probs(self) -> PredictionResult:
@@ -317,4 +333,12 @@ class ModelEvaluationSummary(BaseModel):
         default=None,
         description="Operational warning, insufficient data notice, or demo disclaimer",
     )
+    status: str = Field(
+        default="ready",
+        description="Evaluation status ('ready' or 'model_missing' when absent)",
+    )
+    requires_training: bool = Field(default=False)
+    guidance: str | None = Field(default=None)
+    adj_type: str = Field(default="qfq")
+    feature_schema_version: str = Field(default="0.6.5.v1")
     evaluation_time: datetime = Field(default_factory=lambda: datetime.now(UTC))
