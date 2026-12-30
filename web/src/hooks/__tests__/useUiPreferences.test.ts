@@ -1,107 +1,25 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  createMemoryStorage,
+  type HookRuntimeInstance,
+} from '../../test-utils/hookRuntime';
 
-type CleanupFn = () => void;
-
-interface HookRuntime {
-  states: unknown[];
-  effectCleanups: Array<CleanupFn | undefined>;
-  pendingEffects: Array<{ index: number; deps?: unknown[]; create: () => void | CleanupFn }>;
-  prevDeps: Array<unknown[] | undefined>;
-  cursorState: number;
-  cursorEffect: number;
-}
-
-const runtime: HookRuntime = {
-  states: [],
-  effectCleanups: [],
-  pendingEffects: [],
-  prevDeps: [],
-  cursorState: 0,
-  cursorEffect: 0,
-};
-
-function resetHookRuntime() {
-  for (const cleanup of runtime.effectCleanups) {
-    if (cleanup) cleanup();
-  }
-  runtime.states = [];
-  runtime.effectCleanups = [];
-  runtime.pendingEffects = [];
-  runtime.prevDeps = [];
-  runtime.cursorState = 0;
-  runtime.cursorEffect = 0;
-}
+const rt = vi.hoisted(() => ({ current: undefined as unknown as HookRuntimeInstance }));
+const resetHookRuntime = () => rt.current.reset();
 
 vi.mock('react', async (importOriginal) => {
   const actual = await importOriginal<typeof import('react')>();
-  return {
-    ...actual,
-    useState: <T,>(initial: T | (() => T)) => {
-      const idx = runtime.cursorState++;
-      if (!(idx in runtime.states)) {
-        runtime.states[idx] = typeof initial === 'function' ? (initial as () => T)() : initial;
-      }
-      const setter = (next: T | ((prev: T) => T)) => {
-        const cur = runtime.states[idx] as T;
-        runtime.states[idx] = typeof next === 'function' ? (next as (prev: T) => T)(cur) : next;
-      };
-      return [runtime.states[idx] as T, setter] as const;
-    },
-    useCallback: <T extends (...args: never[]) => unknown>(fn: T) => fn,
-    useEffect: (create: () => void | CleanupFn, deps?: unknown[]) => {
-      const idx = runtime.cursorEffect++;
-      const prev = runtime.prevDeps[idx];
-      const changed =
-        prev === undefined ||
-        deps === undefined ||
-        deps.length !== prev.length ||
-        deps.some((d, i) => !Object.is(d, prev[i]));
-      if (changed) {
-        runtime.prevDeps[idx] = deps;
-        runtime.pendingEffects.push({ index: idx, deps, create });
-      }
-    },
-  };
+  const { createHookRuntime } = await vi.importActual<typeof import('../../test-utils/hookRuntime')>(
+    '../../test-utils/hookRuntime',
+  );
+  rt.current = createHookRuntime({ effectTiming: 'eager' });
+  return { ...actual, ...rt.current.hooks };
 });
 
 import { UI_PREF_KEYS, useUiPreferences, type UseUiPreferencesResult } from '../useUiPreferences';
 
-function createMemoryStorage(initial: Record<string, string> = {}): Storage {
-  const store = new Map<string, string>(Object.entries(initial));
-  return {
-    get length() {
-      return store.size;
-    },
-    clear() {
-      store.clear();
-    },
-    getItem(key: string) {
-      return store.has(key) ? (store.get(key) ?? null) : null;
-    },
-    key(index: number) {
-      return Array.from(store.keys())[index] ?? null;
-    },
-    removeItem(key: string) {
-      store.delete(key);
-    },
-    setItem(key: string, value: string) {
-      store.set(key, String(value));
-    },
-  };
-}
-
 function renderPreferences(): UseUiPreferencesResult {
-  runtime.cursorState = 0;
-  runtime.cursorEffect = 0;
-  runtime.pendingEffects = [];
-  const res = useUiPreferences();
-  for (const eff of runtime.pendingEffects) {
-    const oldCleanup = runtime.effectCleanups[eff.index];
-    if (oldCleanup) oldCleanup();
-    const nextCleanup = eff.create();
-    runtime.effectCleanups[eff.index] = typeof nextCleanup === 'function' ? nextCleanup : undefined;
-  }
-  return res;
+  return rt.current.render(() => useUiPreferences(), { clearPending: true });
 }
 
 describe('useUiPreferences', () => {

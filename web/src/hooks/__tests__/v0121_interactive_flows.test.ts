@@ -1,61 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createDeferred, createTwoAccountFixture } from '../../test-utils/asyncFixture';
+import {
+  findByTestId,
+  findElements,
+  flushMicrotasks as flushMicrotasksBase,
+  type HookRuntimeInstance,
+  type ReactElementLike as AnyElement,
+} from '../../test-utils/hookRuntime';
 
-type CleanupFn = () => void;
-
-interface HookRuntime {
-  states: unknown[];
-  refs: Array<{ current: unknown }>;
-  callbacks: Array<{ deps?: unknown[]; fn: unknown }>;
-  memos: Array<{ deps?: unknown[]; value: unknown }>;
-  effectCleanups: Array<CleanupFn | undefined>;
-  pendingEffects: Array<{ index: number; deps?: unknown[]; create: () => void | CleanupFn }>;
-  prevDeps: Array<unknown[] | undefined>;
-  cursorState: number;
-  cursorRef: number;
-  cursorCallback: number;
-  cursorMemo: number;
-  cursorEffect: number;
-}
-
-const runtime: HookRuntime = {
-  states: [],
-  refs: [],
-  callbacks: [],
-  memos: [],
-  effectCleanups: [],
-  pendingEffects: [],
-  prevDeps: [],
-  cursorState: 0,
-  cursorRef: 0,
-  cursorCallback: 0,
-  cursorMemo: 0,
-  cursorEffect: 0,
-};
-
-function depsChanged(prev?: unknown[], next?: unknown[]): boolean {
-  if (prev === undefined || next === undefined) return true;
-  if (prev.length !== next.length) return true;
-  return next.some((d, i) => !Object.is(d, prev[i]));
-}
-
-function resetHookRuntime() {
-  for (const cleanup of runtime.effectCleanups) {
-    if (cleanup) cleanup();
-  }
-  runtime.states = [];
-  runtime.refs = [];
-  runtime.callbacks = [];
-  runtime.memos = [];
-  runtime.effectCleanups = [];
-  runtime.pendingEffects = [];
-  runtime.prevDeps = [];
-  runtime.cursorState = 0;
-  runtime.cursorRef = 0;
-  runtime.cursorCallback = 0;
-  runtime.cursorMemo = 0;
-  runtime.cursorEffect = 0;
-}
+const rt = vi.hoisted(() => ({ current: undefined as unknown as HookRuntimeInstance }));
+const resetHookRuntime = () => rt.current.reset();
+const flushMicrotasks = (ticks = 6) => flushMicrotasksBase(ticks);
 
 const apiMocks = vi.hoisted(() => ({
   parseTradeImport: vi.fn(),
@@ -106,136 +61,26 @@ vi.mock('../../i18n/I18nContext', async (importOriginal) => {
 
 vi.mock('react', async (importOriginal) => {
   const actual = await importOriginal<typeof import('react')>();
-  return {
-    ...actual,
-    useState: <T,>(initial: T | (() => T)) => {
-      const idx = runtime.cursorState++;
-      if (!(idx in runtime.states)) {
-        runtime.states[idx] = typeof initial === 'function' ? (initial as () => T)() : initial;
-      }
-      const setter = (next: T | ((prev: T) => T)) => {
-        const cur = runtime.states[idx] as T;
-        runtime.states[idx] = typeof next === 'function' ? (next as (prev: T) => T)(cur) : next;
-      };
-      return [runtime.states[idx] as T, setter] as const;
-    },
-    useReducer: <S, A>(
-      reducer: (state: S, action: A) => S,
-      initialArg: S,
-      init?: (arg: S) => S,
-    ) => {
-      const idx = runtime.cursorState++;
-      if (!(idx in runtime.states)) {
-        runtime.states[idx] = init ? init(initialArg) : initialArg;
-      }
-      const dispatch = (action: A) => {
-        runtime.states[idx] = reducer(runtime.states[idx] as S, action);
-      };
-      return [runtime.states[idx] as S, dispatch] as const;
-    },
-    useRef: <T,>(initial: T) => {
-      const idx = runtime.cursorRef++;
-      if (!(idx in runtime.refs)) {
-        runtime.refs[idx] = { current: initial };
-      }
-      return runtime.refs[idx] as { current: T };
-    },
-    useCallback: <T extends (...args: never[]) => unknown>(fn: T, deps?: unknown[]) => {
-      const idx = runtime.cursorCallback++;
-      const prev = runtime.callbacks[idx];
-      if (!prev || depsChanged(prev.deps, deps)) {
-        runtime.callbacks[idx] = { deps, fn };
-      }
-      return runtime.callbacks[idx].fn as T;
-    },
-    useMemo: <T,>(factory: () => T, deps?: unknown[]) => {
-      const idx = runtime.cursorMemo++;
-      const prev = runtime.memos[idx];
-      if (!prev || depsChanged(prev.deps, deps)) {
-        runtime.memos[idx] = { deps, value: factory() };
-      }
-      return runtime.memos[idx].value as T;
-    },
-    useEffect: (create: () => void | CleanupFn, deps?: unknown[]) => {
-      const idx = runtime.cursorEffect++;
-      const prev = runtime.prevDeps[idx];
-      if (depsChanged(prev, deps)) {
-        runtime.prevDeps[idx] = deps;
-        runtime.pendingEffects.push({ index: idx, deps, create });
-      }
-    },
-  };
+  const { createHookRuntime } = await vi.importActual<typeof import('../../test-utils/hookRuntime')>(
+    '../../test-utils/hookRuntime',
+  );
+  rt.current = createHookRuntime({ effectTiming: 'eager' });
+  return { ...actual, ...rt.current.hooks, useReducer: rt.current.useReducer };
 });
 
 import { TradeImportModal } from '../../components/TradeImportModal';
 import { PortfolioPage } from '../../components/PortfolioPage';
 
-function flushEffects() {
-  const pending = runtime.pendingEffects.splice(0, runtime.pendingEffects.length);
-  for (const eff of pending) {
-    runtime.effectCleanups[eff.index]?.();
-    const cleanup = eff.create();
-    runtime.effectCleanups[eff.index] = typeof cleanup === 'function' ? cleanup : undefined;
-  }
-}
-
-async function flushMicrotasks(ticks = 6) {
-  for (let i = 0; i < ticks; i += 1) {
-    await Promise.resolve();
-  }
-}
-
-interface AnyElement {
-  type: unknown;
-  props: Record<string, unknown>;
-}
-
-function findElements(
-  node: unknown,
-  predicate: (el: AnyElement) => boolean,
-  acc: AnyElement[] = [],
-): AnyElement[] {
-  if (!node || typeof node !== 'object') return acc;
-  if (Array.isArray(node)) {
-    for (const item of node) findElements(item, predicate, acc);
-    return acc;
-  }
-  const el = node as AnyElement;
-  if (el.props && typeof el.props === 'object') {
-    if (predicate(el)) acc.push(el);
-    if (el.props.children) findElements(el.props.children, predicate, acc);
-  }
-  return acc;
-}
-
-function findByTestId(tree: unknown, testId: string): AnyElement {
-  const found = findElements(tree, (el) => el.props['data-testid'] === testId);
-  if (found.length === 0) {
-    throw new Error(`Could not find element with data-testid="${testId}"`);
-  }
-  return found[0];
-}
-
 function renderTradeImport(props: Parameters<typeof TradeImportModal>[0]): AnyElement {
-  runtime.cursorState = 0;
-  runtime.cursorRef = 0;
-  runtime.cursorCallback = 0;
-  runtime.cursorMemo = 0;
-  runtime.cursorEffect = 0;
-  const tree = (TradeImportModal as unknown as (p: typeof props) => AnyElement)(props);
-  flushEffects();
-  return tree;
+  return rt.current.render(() =>
+    (TradeImportModal as unknown as (p: typeof props) => AnyElement)(props),
+  );
 }
 
 function renderPortfolioPage(props: Parameters<typeof PortfolioPage>[0]): AnyElement {
-  runtime.cursorState = 0;
-  runtime.cursorRef = 0;
-  runtime.cursorCallback = 0;
-  runtime.cursorMemo = 0;
-  runtime.cursorEffect = 0;
-  const tree = (PortfolioPage as unknown as (p: typeof props) => AnyElement)(props);
-  flushEffects();
-  return tree;
+  return rt.current.render(() =>
+    (PortfolioPage as unknown as (p: typeof props) => AnyElement)(props),
+  );
 }
 
 describe('v0.12.1 interactive flows: TradeImportModal (U02) & PortfolioPage (U01/U03)', () => {

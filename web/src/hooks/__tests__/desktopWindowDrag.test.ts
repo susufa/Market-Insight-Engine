@@ -1,58 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+import {
+  findElements as findHookElements,
+  type HookRuntimeInstance,
+} from '../../test-utils/hookRuntime';
 
-interface HookRuntime {
-  states: unknown[];
-  callbacks: Array<{ deps?: unknown[]; fn: unknown }>;
-  memos: Array<{ deps?: unknown[]; value: unknown }>;
-  refs: Array<{ current: unknown }>;
-  pendingEffects: Array<{ index: number; deps?: unknown[]; create: () => void | (() => void) }>;
-  cleanups: Array<(() => void) | undefined>;
-  prevDeps: Array<unknown[] | undefined>;
-  cursorState: number;
-  cursorCallback: number;
-  cursorMemo: number;
-  cursorRef: number;
-  cursorEffect: number;
-}
-
-const runtime: HookRuntime = {
-  states: [],
-  callbacks: [],
-  memos: [],
-  refs: [],
-  pendingEffects: [],
-  cleanups: [],
-  prevDeps: [],
-  cursorState: 0,
-  cursorCallback: 0,
-  cursorMemo: 0,
-  cursorRef: 0,
-  cursorEffect: 0,
-};
-
-function depsChanged(prev?: unknown[], next?: unknown[]): boolean {
-  if (prev === undefined || next === undefined) return true;
-  if (prev.length !== next.length) return true;
-  return next.some((d, i) => !Object.is(d, prev[i]));
-}
-
-function resetRuntime() {
-  for (const fn of runtime.cleanups) fn?.();
-  runtime.states = [];
-  runtime.callbacks = [];
-  runtime.memos = [];
-  runtime.refs = [];
-  runtime.pendingEffects = [];
-  runtime.cleanups = [];
-  runtime.prevDeps = [];
-  runtime.cursorState = 0;
-  runtime.cursorCallback = 0;
-  runtime.cursorMemo = 0;
-  runtime.cursorRef = 0;
-  runtime.cursorEffect = 0;
-}
+const rt = vi.hoisted(() => ({ current: undefined as unknown as HookRuntimeInstance }));
+const resetRuntime = () => rt.current.reset();
 
 vi.mock('../../i18n/I18nContext', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../i18n/I18nContext')>();
@@ -69,70 +24,18 @@ vi.mock('../../i18n/I18nContext', async (importOriginal) => {
 
 vi.mock('react', async (importOriginal) => {
   const actual = await importOriginal<typeof import('react')>();
-  return {
-    ...actual,
-    useState: <T,>(initial: T | (() => T)) => {
-      const idx = runtime.cursorState++;
-      if (!(idx in runtime.states)) {
-        runtime.states[idx] = typeof initial === 'function' ? (initial as () => T)() : initial;
-      }
-      const setter = (val: T | ((prev: T) => T)) => {
-        runtime.states[idx] =
-          typeof val === 'function' ? (val as (prev: T) => T)(runtime.states[idx] as T) : val;
-      };
-      return [runtime.states[idx] as T, setter] as const;
-    },
-    useCallback: <T extends (...args: never[]) => unknown>(fn: T, deps?: unknown[]) => {
-      const idx = runtime.cursorCallback++;
-      const prev = runtime.callbacks[idx];
-      if (!prev || depsChanged(prev.deps, deps)) {
-        runtime.callbacks[idx] = { deps, fn };
-      }
-      return runtime.callbacks[idx].fn as T;
-    },
-    useMemo: <T,>(factory: () => T, deps?: unknown[]) => {
-      const idx = runtime.cursorMemo++;
-      const prev = runtime.memos[idx];
-      if (!prev || depsChanged(prev.deps, deps)) {
-        runtime.memos[idx] = { deps, value: factory() };
-      }
-      return runtime.memos[idx].value as T;
-    },
-    useRef: <T,>(initial: T) => {
-      const idx = runtime.cursorRef++;
-      if (!(idx in runtime.refs)) {
-        runtime.refs[idx] = { current: initial };
-      }
-      return runtime.refs[idx] as { current: T };
-    },
-    useEffect: (create: () => void | (() => void), deps?: unknown[]) => {
-      const idx = runtime.cursorEffect++;
-      if (!(idx in runtime.prevDeps) || depsChanged(runtime.prevDeps[idx], deps)) {
-        runtime.pendingEffects.push({ index: idx, deps, create });
-      }
-    },
-  };
+  const { createHookRuntime } = await vi.importActual<typeof import('../../test-utils/hookRuntime')>(
+    '../../test-utils/hookRuntime',
+  );
+  rt.current = createHookRuntime({ effectTiming: 'deferred' });
+  return { ...actual, ...rt.current.hooks };
 });
 
 import { TOPBAR_NO_DRAG_SELECTOR, TopBar, isTopbarNoDragTarget } from '../../components/TopBar';
 import { useDesktopWindow } from '../useDesktopWindow';
 
-function flushEffects() {
-  const queue = runtime.pendingEffects.splice(0);
-  for (const eff of queue) {
-    runtime.cleanups[eff.index]?.();
-    runtime.prevDeps[eff.index] = eff.deps;
-    const cleanup = eff.create();
-    runtime.cleanups[eff.index] = typeof cleanup === 'function' ? cleanup : undefined;
-  }
-}
-
 function renderTopBar(overrides: Partial<React.ComponentProps<typeof TopBar>> = {}) {
-  runtime.cursorState = 0;
-  runtime.cursorCallback = 0;
-  runtime.cursorMemo = 0;
-  runtime.cursorRef = 0;
-  runtime.cursorEffect = 0;
+  rt.current.beginRender();
   const props: React.ComponentProps<typeof TopBar> = {
     indices: [],
     indexCandidates: [],
@@ -154,38 +57,23 @@ function renderTopBar(overrides: Partial<React.ComponentProps<typeof TopBar>> = 
 }
 
 function renderDesktopHook() {
-  runtime.cursorState = 0;
-  runtime.cursorCallback = 0;
-  runtime.cursorMemo = 0;
-  runtime.cursorRef = 0;
-  runtime.cursorEffect = 0;
-  const res = useDesktopWindow();
-  flushEffects();
-  return res;
+  return rt.current.render(() => useDesktopWindow());
 }
 
 function findElements(
   node: React.ReactNode,
   predicate: (el: React.ReactElement<Record<string, unknown>>) => boolean,
-  acc: Array<React.ReactElement<Record<string, unknown>>> = [],
 ): Array<React.ReactElement<Record<string, unknown>>> {
-  if (!node || typeof node === 'string' || typeof node === 'number' || typeof node === 'boolean') {
-    return acc;
-  }
-  if (Array.isArray(node)) {
-    for (const child of node) findElements(child, predicate, acc);
-    return acc;
-  }
-  if (React.isValidElement(node)) {
-    const el = node as React.ReactElement<Record<string, unknown>>;
-    if (predicate(el)) acc.push(el);
-    if (typeof el.type === 'function' && (el.type as { name?: string }).name === 'TopbarTaskMenu') {
-      const rendered = (el.type as (p: Record<string, unknown>) => React.ReactNode)(el.props);
-      findElements(rendered, predicate, acc);
-    }
-    if (el.props?.children) findElements(el.props.children as React.ReactNode, predicate, acc);
-  }
-  return acc;
+  return findHookElements<React.ReactElement<Record<string, unknown>>>(
+    node,
+    (el) => React.isValidElement(el) && predicate(el),
+    (el) =>
+      React.isValidElement(el) &&
+      typeof el.type === 'function' &&
+      (el.type as { name?: string }).name === 'TopbarTaskMenu'
+        ? (el.type as (p: Record<string, unknown>) => React.ReactNode)(el.props)
+        : undefined,
+  );
 }
 
 function makeFakeTarget(matchedSelector: boolean): EventTarget {

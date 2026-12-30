@@ -2,6 +2,10 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createDeferred } from '../../test-utils/asyncFixture';
+import {
+  flushMicrotasks as flushMicrotasksBase,
+  type HookRuntimeInstance,
+} from '../../test-utils/hookRuntime';
 import { evaluateMarketFreshness } from '../../lib/marketFreshness';
 import {
   isFiniteForecast,
@@ -12,61 +16,9 @@ import {
 import { createRequestGuard } from '../../lib/requestGuard';
 import type { IndicatorRow, PredictionResult } from '../../types';
 
-type CleanupFn = () => void;
-
-interface HookRuntime {
-  states: unknown[];
-  refs: Array<{ current: unknown }>;
-  callbacks: Array<{ deps?: unknown[]; fn: unknown }>;
-  memos: Array<{ deps?: unknown[]; value: unknown }>;
-  effectCleanups: Array<CleanupFn | undefined>;
-  pendingEffects: Array<{ index: number; deps?: unknown[]; create: () => void | CleanupFn }>;
-  prevDeps: Array<unknown[] | undefined>;
-  cursorState: number;
-  cursorRef: number;
-  cursorCallback: number;
-  cursorMemo: number;
-  cursorEffect: number;
-}
-
-const runtime: HookRuntime = {
-  states: [],
-  refs: [],
-  callbacks: [],
-  memos: [],
-  effectCleanups: [],
-  pendingEffects: [],
-  prevDeps: [],
-  cursorState: 0,
-  cursorRef: 0,
-  cursorCallback: 0,
-  cursorMemo: 0,
-  cursorEffect: 0,
-};
-
-function depsChanged(prev?: unknown[], next?: unknown[]): boolean {
-  if (prev === undefined || next === undefined) return true;
-  if (prev.length !== next.length) return true;
-  return next.some((d, i) => !Object.is(d, prev[i]));
-}
-
-function resetHookRuntime() {
-  for (const cleanup of runtime.effectCleanups) {
-    if (cleanup) cleanup();
-  }
-  runtime.states = [];
-  runtime.refs = [];
-  runtime.callbacks = [];
-  runtime.memos = [];
-  runtime.effectCleanups = [];
-  runtime.pendingEffects = [];
-  runtime.prevDeps = [];
-  runtime.cursorState = 0;
-  runtime.cursorRef = 0;
-  runtime.cursorCallback = 0;
-  runtime.cursorMemo = 0;
-  runtime.cursorEffect = 0;
-}
+const rt = vi.hoisted(() => ({ current: undefined as unknown as HookRuntimeInstance }));
+const resetHookRuntime = () => rt.current.reset();
+const flushMicrotasks = (ticks = 8) => flushMicrotasksBase(ticks);
 
 const apiMocks = vi.hoisted(() => ({
   fetchSecurities: vi.fn(),
@@ -96,72 +48,17 @@ vi.mock('../../api', () => apiMocks);
 
 vi.mock('react', async (importOriginal) => {
   const actual = await importOriginal<typeof import('react')>();
-  return {
-    ...actual,
-    useState: <T,>(initial: T | (() => T)) => {
-      const idx = runtime.cursorState++;
-      if (!(idx in runtime.states)) {
-        runtime.states[idx] = typeof initial === 'function' ? (initial as () => T)() : initial;
-      }
-      const setter = (next: T | ((prev: T) => T)) => {
-        const cur = runtime.states[idx] as T;
-        runtime.states[idx] = typeof next === 'function' ? (next as (prev: T) => T)(cur) : next;
-      };
-      return [runtime.states[idx] as T, setter] as const;
-    },
-    useRef: <T,>(initial: T) => {
-      const idx = runtime.cursorRef++;
-      if (!(idx in runtime.refs)) {
-        runtime.refs[idx] = { current: initial };
-      }
-      return runtime.refs[idx] as { current: T };
-    },
-    useCallback: <T extends (...args: never[]) => unknown>(fn: T, deps?: unknown[]) => {
-      const idx = runtime.cursorCallback++;
-      const prev = runtime.callbacks[idx];
-      if (!prev || depsChanged(prev.deps, deps)) {
-        runtime.callbacks[idx] = { deps, fn };
-      }
-      return runtime.callbacks[idx].fn as T;
-    },
-    useMemo: <T,>(factory: () => T, deps?: unknown[]) => {
-      const idx = runtime.cursorMemo++;
-      const prev = runtime.memos[idx];
-      if (!prev || depsChanged(prev.deps, deps)) {
-        runtime.memos[idx] = { deps, value: factory() };
-      }
-      return runtime.memos[idx].value as T;
-    },
-    useEffect: (create: () => void | CleanupFn, deps?: unknown[]) => {
-      const idx = runtime.cursorEffect++;
-      const prev = runtime.prevDeps[idx];
-      if (depsChanged(prev, deps)) {
-        runtime.prevDeps[idx] = deps;
-        runtime.pendingEffects.push({ index: idx, deps, create });
-      }
-    },
-  };
+  const { createHookRuntime } = await vi.importActual<typeof import('../../test-utils/hookRuntime')>(
+    '../../test-utils/hookRuntime',
+  );
+  rt.current = createHookRuntime({ effectTiming: 'eager' });
+  return { ...actual, ...rt.current.hooks };
 });
 
 import { useMarketWorkspace } from '../useMarketWorkspace';
 import { usePredictionWorkbench } from '../usePredictionWorkbench';
 import { PredictionPanelCard } from '../../components/PredictionPanelCard';
 import { I18nProvider, translate } from '../../i18n/I18nContext';
-
-function flushEffects() {
-  const pending = runtime.pendingEffects.splice(0, runtime.pendingEffects.length);
-  for (const eff of pending) {
-    runtime.effectCleanups[eff.index]?.();
-    const cleanup = eff.create();
-    runtime.effectCleanups[eff.index] = typeof cleanup === 'function' ? cleanup : undefined;
-  }
-}
-
-async function flushMicrotasks(ticks = 8) {
-  for (let i = 0; i < ticks; i += 1) {
-    await Promise.resolve();
-  }
-}
 
 function makeBar(ts: string, close = 100): IndicatorRow {
   return { ts, open: close, high: close + 1, low: close - 1, close, volume: 1000, amount: 100000 };
@@ -190,29 +87,17 @@ function makePrediction(overrides: Partial<PredictionResult> = {}): PredictionRe
 }
 
 function renderMarket(onError?: (e: unknown) => void) {
-  runtime.cursorState = 0;
-  runtime.cursorRef = 0;
-  runtime.cursorCallback = 0;
-  runtime.cursorMemo = 0;
-  runtime.cursorEffect = 0;
-  const res = useMarketWorkspace({
-    locale: 'zh-CN',
-    onError: onError as never,
-    streamActive: false,
-  });
-  flushEffects();
-  return res;
+  return rt.current.render(() =>
+    useMarketWorkspace({
+      locale: 'zh-CN',
+      onError: onError as never,
+      streamActive: false,
+    }),
+  );
 }
 
 function renderPred(opts: Parameters<typeof usePredictionWorkbench>[0]) {
-  runtime.cursorState = 0;
-  runtime.cursorRef = 0;
-  runtime.cursorCallback = 0;
-  runtime.cursorMemo = 0;
-  runtime.cursorEffect = 0;
-  const res = usePredictionWorkbench(opts);
-  flushEffects();
-  return res;
+  return rt.current.render(() => usePredictionWorkbench(opts));
 }
 
 describe('v0.12.2 U05: market intraday refresh, quality authority & freshness clock', () => {

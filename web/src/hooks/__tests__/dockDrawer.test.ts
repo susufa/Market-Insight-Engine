@@ -1,42 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+import {
+  createMemoryStorage,
+  findElements as findHookElements,
+  type HookRuntimeInstance,
+} from '../../test-utils/hookRuntime';
 
-interface HookRuntime {
-  states: unknown[];
-  callbacks: Array<{ deps?: unknown[]; fn: unknown }>;
-  pendingEffects: Array<{ index: number; deps?: unknown[]; create: () => void | (() => void) }>;
-  prevDeps: Array<unknown[] | undefined>;
-  cursorState: number;
-  cursorCallback: number;
-  cursorEffect: number;
-}
-
-const runtime: HookRuntime = {
-  states: [],
-  callbacks: [],
-  pendingEffects: [],
-  prevDeps: [],
-  cursorState: 0,
-  cursorCallback: 0,
-  cursorEffect: 0,
-};
-
-function depsChanged(prev?: unknown[], next?: unknown[]): boolean {
-  if (prev === undefined || next === undefined) return true;
-  if (prev.length !== next.length) return true;
-  return next.some((d, i) => !Object.is(d, prev[i]));
-}
-
-function resetRuntime() {
-  runtime.states = [];
-  runtime.callbacks = [];
-  runtime.pendingEffects = [];
-  runtime.prevDeps = [];
-  runtime.cursorState = 0;
-  runtime.cursorCallback = 0;
-  runtime.cursorEffect = 0;
-}
+const rt = vi.hoisted(() => ({ current: undefined as unknown as HookRuntimeInstance }));
+const resetRuntime = () => rt.current.reset();
 
 vi.mock('../../i18n/I18nContext', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../i18n/I18nContext')>();
@@ -53,34 +25,11 @@ vi.mock('../../i18n/I18nContext', async (importOriginal) => {
 
 vi.mock('react', async (importOriginal) => {
   const actual = await importOriginal<typeof import('react')>();
-  return {
-    ...actual,
-    useState: <T,>(initial: T | (() => T)) => {
-      const idx = runtime.cursorState++;
-      if (!(idx in runtime.states)) {
-        runtime.states[idx] = typeof initial === 'function' ? (initial as () => T)() : initial;
-      }
-      const setter = (val: T | ((prev: T) => T)) => {
-        runtime.states[idx] =
-          typeof val === 'function' ? (val as (prev: T) => T)(runtime.states[idx] as T) : val;
-      };
-      return [runtime.states[idx] as T, setter] as const;
-    },
-    useCallback: <T extends (...args: never[]) => unknown>(fn: T, deps?: unknown[]) => {
-      const idx = runtime.cursorCallback++;
-      const prev = runtime.callbacks[idx];
-      if (!prev || depsChanged(prev.deps, deps)) {
-        runtime.callbacks[idx] = { deps, fn };
-      }
-      return runtime.callbacks[idx].fn as T;
-    },
-    useEffect: (create: () => void | (() => void), deps?: unknown[]) => {
-      const idx = runtime.cursorEffect++;
-      if (!(idx in runtime.prevDeps) || depsChanged(runtime.prevDeps[idx], deps)) {
-        runtime.pendingEffects.push({ index: idx, deps, create });
-      }
-    },
-  };
+  const { createHookRuntime } = await vi.importActual<typeof import('../../test-utils/hookRuntime')>(
+    '../../test-utils/hookRuntime',
+  );
+  rt.current = createHookRuntime({ effectTiming: 'deferred' });
+  return { ...actual, ...rt.current.hooks };
 });
 
 import { UI_PREF_KEYS, useUiPreferences } from '../useUiPreferences';
@@ -92,56 +41,16 @@ import {
 import type { DockTabId } from '../../components/InsightDock';
 
 function renderPrefs() {
-  runtime.cursorState = 0;
-  runtime.cursorCallback = 0;
-  runtime.cursorEffect = 0;
-  const res = useUiPreferences();
-  const queue = runtime.pendingEffects.splice(0);
-  for (const eff of queue) {
-    runtime.prevDeps[eff.index] = eff.deps;
-    eff.create();
-  }
-  return res;
-}
-
-function createMemoryStorage(initial: Record<string, string> = {}) {
-  const map = new Map<string, string>(Object.entries(initial));
-  return {
-    getItem: (key: string) => (map.has(key) ? map.get(key)! : null),
-    setItem: (key: string, val: string) => {
-      map.set(key, String(val));
-    },
-    removeItem: (key: string) => {
-      map.delete(key);
-    },
-    clear: () => map.clear(),
-    key: (i: number) => Array.from(map.keys())[i] ?? null,
-    get length() {
-      return map.size;
-    },
-  } as Storage;
+  return rt.current.render(() => useUiPreferences());
 }
 
 function findElements(
   node: React.ReactNode,
   predicate: (el: React.ReactElement<Record<string, unknown>>) => boolean,
-  acc: Array<React.ReactElement<Record<string, unknown>>> = [],
 ): Array<React.ReactElement<Record<string, unknown>>> {
-  if (!node || typeof node === 'string' || typeof node === 'number' || typeof node === 'boolean') {
-    return acc;
-  }
-  if (Array.isArray(node)) {
-    for (const child of node) findElements(child, predicate, acc);
-    return acc;
-  }
-  if (React.isValidElement(node)) {
-    const el = node as React.ReactElement<Record<string, unknown>>;
-    if (predicate(el)) acc.push(el);
-    if (el.props?.children) {
-      findElements(el.props.children as React.ReactNode, predicate, acc);
-    }
-  }
-  return acc;
+  return findHookElements<React.ReactElement<Record<string, unknown>>>(node, (el) =>
+    React.isValidElement(el) && predicate(el),
+  );
 }
 
 describe('DockToggleBar & dockCollapsed drawer integration', () => {
