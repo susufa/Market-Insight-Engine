@@ -41,6 +41,8 @@ from news.analyzer_schemas import (
     SymbolPriceReactionSnapshot,
 )
 from news.price_reaction import PriceReactionExtractor
+from news.price_reaction import _compute_volume_ratio as _compute_volume_ratio
+from news.price_reaction import _parse_utc_datetime as _parse_utc_datetime
 from storage.composite_engine import CompositeStorageEngine
 from storage.sqlite_meta import SQLiteMetadataManager
 
@@ -63,14 +65,6 @@ ReactionRegime = Literal[
 _IMPORTANCE_RANK: dict[str, int] = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
 
 
-def _parse_utc_datetime(raw: datetime | str) -> datetime:
-    if isinstance(raw, datetime):
-        return raw.replace(tzinfo=UTC) if raw.tzinfo is None else raw.astimezone(UTC)
-    clean = str(raw or "").strip().replace("Z", "+00:00")
-    dt = datetime.fromisoformat(clean)
-    return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
-
-
 def _exchange_close_hm(region: str) -> tuple[int, int]:
     profile = get_market_profile(region)
     times = re.findall(r"(\d{2}):(\d{2})", profile.trading_sessions)
@@ -78,22 +72,6 @@ def _exchange_close_hm(region: str) -> tuple[int, int]:
         hh, mm = times[-1]
         return int(hh), int(mm)
     return 15, 0
-
-
-def _compute_volume_ratio(volumes: Sequence[float], idx: int) -> float | None:
-    if idx < 0 or idx >= len(volumes):
-        return None
-    cur_vol = float(volumes[idx])
-    if cur_vol < 0:
-        return None
-    start_idx = max(0, idx - 19)
-    window = [float(v) for v in volumes[start_idx : idx + 1] if v is not None and float(v) > 0]
-    if not window:
-        return None
-    ma20 = sum(window) / len(window)
-    if ma20 <= 0:
-        return None
-    return round(cur_vol / ma20, 2)
 
 
 def _row_to_analysis_result(

@@ -1706,3 +1706,52 @@ def test_news_rest_api_end_to_end_and_secret_safety(
         assert prune_resp.status_code == 200
         assert prune_resp.json()["pruned"] == 0
         assert prune_resp.json()["remaining_total"] == 2
+
+
+def test_c02_news_shared_helpers_and_exchange_close_divergence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from news import analyzer as analyzer_mod
+    from news import price_reaction as pr_mod
+
+    # Identical pure helpers are reused from lower-level price_reaction with compat re-exports.
+    assert analyzer_mod._parse_utc_datetime is pr_mod._parse_utc_datetime
+    assert analyzer_mod._compute_volume_ratio is pr_mod._compute_volume_ratio
+    assert analyzer_mod._exchange_close_hm is not pr_mod._exchange_close_hm
+
+    # _parse_utc_datetime: Z, offset, naive str/datetime, aware datetime, invalid/empty.
+    expected = datetime(2026, 12, 30, 12, 0, 0, tzinfo=UTC)
+    assert analyzer_mod._parse_utc_datetime("2026-12-30T12:00:00Z") == expected
+    assert analyzer_mod._parse_utc_datetime("2026-12-30T20:00:00+08:00") == expected
+    assert analyzer_mod._parse_utc_datetime("2026-12-30T12:00:00") == expected
+    assert analyzer_mod._parse_utc_datetime(datetime(2026, 12, 30, 12, 0, 0)) == expected
+    assert analyzer_mod._parse_utc_datetime(expected) == expected
+    with pytest.raises(ValueError):
+        analyzer_mod._parse_utc_datetime("not-a-date")
+    with pytest.raises(ValueError):
+        analyzer_mod._parse_utc_datetime("")
+
+    # _compute_volume_ratio: negative/OOB idx, zero/negative vol, empty, <20 and >20 windows.
+    assert analyzer_mod._compute_volume_ratio([100.0, 200.0], -1) is None
+    assert analyzer_mod._compute_volume_ratio([100.0, 200.0], 2) is None
+    assert analyzer_mod._compute_volume_ratio([], 0) is None
+    assert analyzer_mod._compute_volume_ratio([0.0, 0.0], 1) is None
+    assert analyzer_mod._compute_volume_ratio([-5.0, 100.0], 0) is None
+    assert analyzer_mod._compute_volume_ratio([100.0, 0.0, 200.0], 2) == 1.33
+    assert analyzer_mod._compute_volume_ratio([10.0] * 10 + [20.0], 10) == 1.83
+    assert analyzer_mod._compute_volume_ratio([10.0] * 25 + [30.0], 25) == 2.73
+
+    # _exchange_close_hm preserves divergent trading_sessions vs close_hour/close_minute behavior.
+    mismatch_a = SimpleNamespace(trading_sessions="09:30-16:00", close_hour=15, close_minute=30)
+    monkeypatch.setattr(analyzer_mod, "get_market_profile", lambda _r: mismatch_a)
+    monkeypatch.setattr(pr_mod, "get_market_profile", lambda _r: mismatch_a)
+    assert analyzer_mod._exchange_close_hm("XX") == (16, 0)
+    assert pr_mod._exchange_close_hm("XX") == (15, 30)
+
+    mismatch_b = SimpleNamespace(trading_sessions="NO_TIMES", close_hour=14, close_minute=15)
+    monkeypatch.setattr(analyzer_mod, "get_market_profile", lambda _r: mismatch_b)
+    monkeypatch.setattr(pr_mod, "get_market_profile", lambda _r: mismatch_b)
+    assert analyzer_mod._exchange_close_hm("YY") == (15, 0)
+    assert pr_mod._exchange_close_hm("YY") == (14, 15)
