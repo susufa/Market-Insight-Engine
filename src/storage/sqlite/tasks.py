@@ -15,6 +15,41 @@ from storage.sqlite._mixin_typing import SQLiteMixinBase
 
 logger = logging.getLogger(__name__)
 
+_TASK_TO_CHECKPOINT_STATUS: dict[str, str] = {
+    "SUCCESS": "done",
+    "SKIPPED": "skipped",
+    "FAILED": "failed",
+    "PENDING": "pending",
+    "RUNNING": "running",
+    "PAUSED": "pending",
+    "INTERRUPTED": "failed",
+    "CANCELLED": "failed",
+}
+
+_ACQ_ITEM_UPDATE_SQL = """
+UPDATE acquisition_task_items
+SET status = ?,
+    row_count = ?,
+    provider_used = ?,
+    source_interface = ?,
+    execution_latency_ms = ?,
+    error_message = ?,
+    finished_at = ?
+WHERE task_id = ? AND symbol = ?;
+"""
+
+_ACQ_CHECKPOINT_UPSERT_SQL = """
+INSERT INTO acquisition_checkpoints (
+    task_id, symbol, status, attempts, last_error, fetched_rows, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(task_id, symbol) DO UPDATE SET
+    status = excluded.status,
+    attempts = acquisition_checkpoints.attempts + ?,
+    last_error = excluded.last_error,
+    fetched_rows = excluded.fetched_rows,
+    updated_at = excluded.updated_at;
+"""
+
 
 class SQLiteTasksMixin(SQLiteMixinBase):
     """SQLite domain repository mixin (expects `SQLiteConnectionMixin` base)."""
@@ -255,40 +290,8 @@ class SQLiteTasksMixin(SQLiteMixinBase):
         now_str = datetime.now(UTC).isoformat()
         clean_sym = symbol.upper().strip()
         upper_status = status.upper()
-        sql_item = """
-        UPDATE acquisition_task_items
-        SET status = ?,
-            row_count = ?,
-            provider_used = ?,
-            source_interface = ?,
-            execution_latency_ms = ?,
-            error_message = ?,
-            finished_at = ?
-        WHERE task_id = ? AND symbol = ?;
-        """
-        chk_map = {
-            "SUCCESS": "done",
-            "SKIPPED": "skipped",
-            "FAILED": "failed",
-            "PENDING": "pending",
-            "RUNNING": "running",
-            "PAUSED": "pending",
-            "INTERRUPTED": "failed",
-            "CANCELLED": "failed",
-        }
-        chk_status = chk_map.get(upper_status, upper_status.lower())
+        chk_status = _TASK_TO_CHECKPOINT_STATUS.get(upper_status, upper_status.lower())
         attempt_delta = 1 if (increment_attempts and chk_status in ("done", "failed")) else 0
-        sql_chk = """
-        INSERT INTO acquisition_checkpoints (
-            task_id, symbol, status, attempts, last_error, fetched_rows, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(task_id, symbol) DO UPDATE SET
-            status = excluded.status,
-            attempts = acquisition_checkpoints.attempts + ?,
-            last_error = excluded.last_error,
-            fetched_rows = excluded.fetched_rows,
-            updated_at = excluded.updated_at;
-        """
         sql_count = """
         UPDATE acquisition_tasks
         SET completed_symbols = (
@@ -308,7 +311,7 @@ class SQLiteTasksMixin(SQLiteMixinBase):
         """
         async with self._write_section():
             await self.conn.execute(
-                sql_item,
+                _ACQ_ITEM_UPDATE_SQL,
                 (
                     upper_status,
                     row_count,
@@ -322,7 +325,7 @@ class SQLiteTasksMixin(SQLiteMixinBase):
                 ),
             )
             await self.conn.execute(
-                sql_chk,
+                _ACQ_CHECKPOINT_UPSERT_SQL,
                 (
                     task_id,
                     clean_sym,
@@ -351,16 +354,6 @@ class SQLiteTasksMixin(SQLiteMixinBase):
             return 0
 
         now_str = datetime.now(UTC).isoformat()
-        chk_map = {
-            "SUCCESS": "done",
-            "SKIPPED": "skipped",
-            "FAILED": "failed",
-            "PENDING": "pending",
-            "RUNNING": "running",
-            "PAUSED": "pending",
-            "INTERRUPTED": "failed",
-            "CANCELLED": "failed",
-        }
         item_params: list[tuple[Any, ...]] = []
         chk_params: list[tuple[Any, ...]] = []
         completed_delta = 0
@@ -391,7 +384,7 @@ class SQLiteTasksMixin(SQLiteMixinBase):
                     clean_sym,
                 )
             )
-            chk_status = chk_map.get(upper_status, upper_status.lower())
+            chk_status = _TASK_TO_CHECKPOINT_STATUS.get(upper_status, upper_status.lower())
             attempt_delta = 1 if (increment_attempts and chk_status in ("done", "failed")) else 0
             chk_params.append(
                 (
@@ -427,28 +420,6 @@ class SQLiteTasksMixin(SQLiteMixinBase):
             elif was_skipped and not is_skipped:
                 skipped_delta -= 1
 
-        sql_item = """
-        UPDATE acquisition_task_items
-        SET status = ?,
-            row_count = ?,
-            provider_used = ?,
-            source_interface = ?,
-            execution_latency_ms = ?,
-            error_message = ?,
-            finished_at = ?
-        WHERE task_id = ? AND symbol = ?;
-        """
-        sql_chk = """
-        INSERT INTO acquisition_checkpoints (
-            task_id, symbol, status, attempts, last_error, fetched_rows, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(task_id, symbol) DO UPDATE SET
-            status = excluded.status,
-            attempts = acquisition_checkpoints.attempts + ?,
-            last_error = excluded.last_error,
-            fetched_rows = excluded.fetched_rows,
-            updated_at = excluded.updated_at;
-        """
         sql_task_delta = """
         UPDATE acquisition_tasks
         SET completed_symbols = MAX(0, MIN(total_symbols, completed_symbols + ?)),
@@ -458,8 +429,8 @@ class SQLiteTasksMixin(SQLiteMixinBase):
         WHERE task_id = ?;
         """
         async with self.batch_transaction():
-            await self.conn.executemany(sql_item, item_params)
-            await self.conn.executemany(sql_chk, chk_params)
+            await self.conn.executemany(_ACQ_ITEM_UPDATE_SQL, item_params)
+            await self.conn.executemany(_ACQ_CHECKPOINT_UPSERT_SQL, chk_params)
             await self.conn.execute(
                 sql_task_delta,
                 (completed_delta, failed_delta, skipped_delta, now_str, task_id),
@@ -480,20 +451,9 @@ class SQLiteTasksMixin(SQLiteMixinBase):
         """Insert or update a per-symbol checkpoint record."""
         now_str = datetime.now(UTC).isoformat()
         clean_sym = symbol.upper().strip()
-        sql = """
-        INSERT INTO acquisition_checkpoints (
-            task_id, symbol, status, attempts, last_error, fetched_rows, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(task_id, symbol) DO UPDATE SET
-            status = excluded.status,
-            attempts = acquisition_checkpoints.attempts + ?,
-            last_error = excluded.last_error,
-            fetched_rows = excluded.fetched_rows,
-            updated_at = excluded.updated_at;
-        """
         async with self._write_section():
             await self.conn.execute(
-                sql,
+                _ACQ_CHECKPOINT_UPSERT_SQL,
                 (
                     task_id,
                     clean_sym,

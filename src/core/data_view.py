@@ -14,25 +14,15 @@ import hashlib
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import polars as pl
 
-from core.entities import AdjustType, DataOrigin, MarketBar, Timeframe
+from core.entities import AdjustType, MarketBar, Timeframe, parse_data_origin
 from core.security import validate_symbol
 
 if TYPE_CHECKING:
     from storage.composite_engine import CompositeStorageEngine
-
-
-def _parse_origin(raw_val: Any) -> DataOrigin:
-    txt = str(raw_val or "unknown").strip()
-    if txt.startswith("DataOrigin."):
-        txt = txt.split(".", 1)[1].lower()
-    try:
-        return DataOrigin(txt)
-    except ValueError:
-        return DataOrigin.UNKNOWN
 
 
 def compute_bars_fingerprint(
@@ -122,7 +112,7 @@ def _df_to_bars(
                 volume=float(r["volume"]),
                 amount=float(r.get("amount") or 0.0),
                 source_id=str(r.get("source_id") or "local_store"),
-                data_origin=_parse_origin(r.get("data_origin")),
+                data_origin=parse_data_origin(r.get("data_origin")),
                 source_interface=str(r.get("source_interface") or "local_store"),
                 checksum=str(r.get("checksum") or ""),
                 fetched_at=r.get("fetched_at") or datetime.now(UTC),

@@ -26,10 +26,10 @@ from config import detect_storage_io_profile, get_settings
 from core.entities import (
     AdjustmentEvent,
     AdjustType,
-    DataOrigin,
     MarketBar,
     Security,
     Timeframe,
+    parse_data_origin,
 )
 from core.exceptions import StorageError
 from core.executors import resolve_io_worker_count
@@ -649,15 +649,6 @@ class CompositeStorageEngine(CompositeMaintenanceMixin, BaseStorageEngine, Marke
             if not events:
                 adjusted_frames.append(sym_df.with_columns(pl.lit(adj.value).alias("adj_type")))
                 continue
-            def _parse_origin(raw_val: Any) -> DataOrigin:
-                txt = str(raw_val or "unknown").strip()
-                if txt.startswith("DataOrigin."):
-                    txt = txt.split(".", 1)[1].lower()
-                try:
-                    return DataOrigin(txt)
-                except ValueError:
-                    return DataOrigin.UNKNOWN
-
             bars_list = [
                 MarketBar(
                     symbol=r["symbol"],
@@ -671,7 +662,7 @@ class CompositeStorageEngine(CompositeMaintenanceMixin, BaseStorageEngine, Marke
                     volume=float(r["volume"]),
                     amount=float(r["amount"]),
                     source_id=str(r.get("source_id") or "local"),
-                    data_origin=_parse_origin(r.get("data_origin")),
+                    data_origin=parse_data_origin(r.get("data_origin")),
                     source_interface=str(r.get("source_interface") or ""),
                     checksum=str(r.get("checksum") or ""),
                     fetched_at=r["fetched_at"],

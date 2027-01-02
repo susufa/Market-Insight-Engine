@@ -215,40 +215,6 @@ class SQLiteCoverageMixin(SQLiteMixinBase):
         s_conn = self.get_sync_connection()
         now_str = datetime.now(UTC).isoformat()
 
-        cov_sql = """
-            INSERT INTO bar_coverage (
-                symbol, timeframe, market, start_date, end_date,
-                row_count, file_path, file_hash, quality_status, last_updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(symbol, timeframe) DO UPDATE SET
-                start_date = CASE
-                    WHEN bar_coverage.start_date IS NULL THEN excluded.start_date
-                    WHEN excluded.start_date IS NULL THEN bar_coverage.start_date
-                    WHEN excluded.start_date < bar_coverage.start_date THEN excluded.start_date
-                    ELSE bar_coverage.start_date
-                END,
-                end_date = CASE
-                    WHEN bar_coverage.end_date IS NULL THEN excluded.end_date
-                    WHEN excluded.end_date IS NULL THEN bar_coverage.end_date
-                    WHEN excluded.end_date > bar_coverage.end_date THEN excluded.end_date
-                    ELSE bar_coverage.end_date
-                END,
-                row_count = CASE
-                    WHEN excluded.row_count > bar_coverage.row_count THEN excluded.row_count
-                    ELSE bar_coverage.row_count
-                END,
-                file_path = CASE
-                    WHEN excluded.file_hash = '' OR excluded.file_path = ''
-                    THEN bar_coverage.file_path
-                    ELSE excluded.file_path
-                END,
-                file_hash = CASE
-                    WHEN excluded.file_hash = '' THEN bar_coverage.file_hash
-                    ELSE excluded.file_hash
-                END,
-                quality_status = excluded.quality_status,
-                last_updated_at = excluded.last_updated_at;
-        """
         cov_sql_delta = """
             INSERT INTO bar_coverage (
                 symbol, timeframe, market, start_date, end_date,
@@ -378,7 +344,7 @@ class SQLiteCoverageMixin(SQLiteMixinBase):
                     s_conn.execute("BEGIN IMMEDIATE;")
                 try:
                     if cov_rows:
-                        s_conn.executemany(cov_sql, cov_rows)
+                        s_conn.executemany(BAR_COVERAGE_UPSERT_SQL, cov_rows)
                     if cov_delta_rows:
                         s_conn.executemany(cov_sql_delta, cov_delta_rows)
                     if sec_rows:

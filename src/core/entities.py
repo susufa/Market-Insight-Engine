@@ -114,6 +114,16 @@ class DataOrigin(StrEnum):
     UNKNOWN = "unknown"  # Unverified / indeterminate origin
 
 
+def parse_data_origin(raw_val: object) -> DataOrigin:
+    txt = str(raw_val or "unknown").strip()
+    if txt.startswith("DataOrigin."):
+        txt = txt.split(".", 1)[1].lower()
+    try:
+        return DataOrigin(txt)
+    except ValueError:
+        return DataOrigin.UNKNOWN
+
+
 class Timeframe(StrEnum):
     """Bar / K-line aggregation frequency."""
 

@@ -40,6 +40,7 @@ from core.entities import (
     MarketBar,
     Security,
     Timeframe,
+    parse_data_origin,
 )
 from core.exceptions import DataQualityError, StorageError
 from news.entities import NewsArticle
@@ -1057,3 +1058,325 @@ def test_cross_limit_queries_never_duplicate_or_corrupt_tail() -> None:
         "600519.SH", Timeframe.D1, AdjustType.QFQ, tail_100, exchange_tz="America/New_York"
     )
     assert hit4 is False
+
+
+def test_c04_parse_data_origin_and_data_view_defaults() -> None:
+    import polars as pl
+
+    from core.data_view import _df_to_bars
+
+    cases: list[tuple[object, DataOrigin]] = [
+        (None, DataOrigin.UNKNOWN),
+        ("", DataOrigin.UNKNOWN),
+        ("   ", DataOrigin.UNKNOWN),
+        ("DataOrigin.REAL_PROVIDER", DataOrigin.REAL_PROVIDER),
+        ("DataOrigin.SYNTHETIC_TEST", DataOrigin.SYNTHETIC_TEST),
+        ("DataOrigin.MANUAL_IMPORT", DataOrigin.MANUAL_IMPORT),
+        ("DataOrigin.UNKNOWN", DataOrigin.UNKNOWN),
+        ("DataOrigin.BOGUS", DataOrigin.UNKNOWN),
+        ("real_provider", DataOrigin.REAL_PROVIDER),
+        (" real_provider ", DataOrigin.REAL_PROVIDER),
+        ("REAL_PROVIDER", DataOrigin.UNKNOWN),
+        ("manual_import", DataOrigin.MANUAL_IMPORT),
+        ("synthetic_test", DataOrigin.SYNTHETIC_TEST),
+        ("unknown", DataOrigin.UNKNOWN),
+        ("bogus", DataOrigin.UNKNOWN),
+        (123, DataOrigin.UNKNOWN),
+        (DataOrigin.REAL_PROVIDER, DataOrigin.REAL_PROVIDER),
+    ]
+    for raw, expected in cases:
+        assert parse_data_origin(raw) is expected, f"raw={raw!r}"
+
+    df = pl.DataFrame(
+        [
+            {
+                "ts": datetime(2026, 1, 2, tzinfo=UTC),
+                "open": 10.0,
+                "high": 11.0,
+                "low": 9.0,
+                "close": 10.5,
+                "volume": 100.0,
+                "data_origin": "DataOrigin.REAL_PROVIDER",
+            }
+        ]
+    )
+    bars = _df_to_bars(df, symbol="600519.SH", timeframe=Timeframe.D1, adj_type=AdjustType.QFQ)
+    assert len(bars) == 1
+    assert bars[0].amount == 0.0
+    assert bars[0].source_id == "local_store"
+    assert bars[0].source_interface == "local_store"
+    assert bars[0].data_origin is DataOrigin.REAL_PROVIDER
+    assert bars[0].timeframe is Timeframe.D1
+    assert bars[0].adj_type is AdjustType.QFQ
+    assert bars[0].fetched_at.tzinfo is not None
+
+
+@pytest.mark.asyncio
+async def test_c04_cache_warmup_strict_origin_and_fields() -> None:
+    import polars as pl
+
+    from analysis.cache import warmup_storage_and_watchlist_caches
+
+    class _FakeSqlite:
+        async def get_storage_overview(self) -> dict[str, Any]:
+            return {"cached_securities_count": 1, "latest_bar_date": "2026-01-02"}
+
+        async def list_watchlist(self) -> list[dict[str, Any]]:
+            return [{"symbol": "600519.SH"}]
+
+    class _FakeStorage:
+        def __init__(self, frame: pl.DataFrame) -> None:
+            self.sqlite = _FakeSqlite()
+            self._frame = frame
+
+        def read_panel(self, *_args: Any, **_kwargs: Any) -> pl.DataFrame:
+            return self._frame
+
+    ok_df = pl.DataFrame(
+        [
+            {
+                "symbol": "600519.SH",
+                "ts": datetime(2026, 1, 2, tzinfo=UTC),
+                "open": 10.0,
+                "high": 11.0,
+                "low": 9.0,
+                "close": 10.5,
+                "volume": 100.0,
+                "amount": 1050.0,
+                "data_origin": "DataOrigin.REAL_PROVIDER",
+                "fetched_at": datetime(2026, 1, 2, tzinfo=UTC),
+            }
+        ]
+    )
+    res_ok = await warmup_storage_and_watchlist_caches(_FakeStorage(ok_df))
+    assert res_ok == {"securities": 1, "warmed_symbols": 1}
+
+    # Missing required strict field `amount` or `fetched_at` must not silently default
+    missing_amt_df = ok_df.drop("amount")
+    res_bad = await warmup_storage_and_watchlist_caches(_FakeStorage(missing_amt_df))
+    assert res_bad == {"securities": 1, "warmed_symbols": 0}
+
+
+@pytest.mark.asyncio
+async def test_c05_coverage_upsert_normal_vs_delta_and_rollback(tmp_path: Path) -> None:
+    db_path = tmp_path / "c05_cov.db"
+    mgr = SQLiteMetadataManager(db_path=db_path)
+    await mgr.connect()
+    try:
+        mgr.sync_batch_commit_writes(
+            [
+                {
+                    "symbol": "600519.SH",
+                    "timeframe": "1d",
+                    "start_date": "2026-01-02T00:00:00+00:00",
+                    "end_date": "2026-01-04T00:00:00+00:00",
+                    "row_count": 10,
+                    "file_path": "/old/600519.parquet",
+                    "file_hash": "hash_old",
+                    "quality_status": "PASS",
+                },
+                {
+                    "symbol": "000001.SZ",
+                    "timeframe": "1d",
+                    "start_date": "2026-01-02T00:00:00+00:00",
+                    "end_date": "2026-01-04T00:00:00+00:00",
+                    "row_count": 10,
+                    "file_path": "/old/000001.parquet",
+                    "file_hash": "hash_old_2",
+                    "quality_status": "PASS",
+                },
+            ]
+        )
+        # Mixed batch: normal keeps max(10, 3)=10 & old path/hash; delta adds 10+3=13
+        mgr.sync_batch_commit_writes(
+            [
+                {
+                    "symbol": "600519.SH",
+                    "timeframe": "1d",
+                    "start_date": None,
+                    "end_date": "2026-01-05T00:00:00+00:00",
+                    "row_count": 3,
+                    "file_path": "",
+                    "file_hash": "",
+                    "quality_status": "WARN",
+                },
+                {
+                    "symbol": "000001.SZ",
+                    "timeframe": "1d",
+                    "start_date": "2026-01-01T00:00:00+00:00",
+                    "end_date": None,
+                    "row_count": 3,
+                    "file_path": "/new/000001.parquet",
+                    "file_hash": "hash_new_2",
+                    "quality_status": "PASS",
+                    "row_count_is_delta": True,
+                },
+            ]
+        )
+        # Inject failure on 2nd write via trigger and verify atomic rollback across reconnect
+        s_conn = mgr.get_sync_connection()
+        s_conn.execute(
+            """
+            CREATE TRIGGER abort_c05_second
+            BEFORE UPDATE ON bar_coverage
+            WHEN NEW.symbol = '000001.SZ' AND NEW.row_count = 999
+            BEGIN
+                SELECT RAISE(ABORT, 'injected_cov_failure');
+            END;
+            """
+        )
+        s_conn.commit()
+        with pytest.raises(sqlite3.IntegrityError, match="injected_cov_failure"):
+            mgr.sync_batch_commit_writes(
+                [
+                    {
+                        "symbol": "600519.SH",
+                        "timeframe": "1d",
+                        "start_date": "2025-12-01T00:00:00+00:00",
+                        "end_date": "2026-01-10T00:00:00+00:00",
+                        "row_count": 500,
+                        "file_path": "/bad/600519.parquet",
+                        "file_hash": "hash_bad",
+                    },
+                    {
+                        "symbol": "000001.SZ",
+                        "timeframe": "1d",
+                        "start_date": "2026-01-01T00:00:00+00:00",
+                        "end_date": "2026-01-10T00:00:00+00:00",
+                        "row_count": 999,
+                        "file_path": "/bad/000001.parquet",
+                        "file_hash": "hash_bad_2",
+                    },
+                ]
+            )
+    finally:
+        await mgr.close()
+
+    reopened = SQLiteMetadataManager(db_path=db_path)
+    await reopened.connect()
+    try:
+        rows = await reopened._fetch_all(
+            "SELECT symbol, start_date, end_date, row_count, file_path, file_hash, quality_status "
+            "FROM bar_coverage ORDER BY symbol ASC;"
+        )
+        by_sym = {str(r[0]): tuple(r[1:]) for r in rows}
+        assert by_sym["600519.SH"] == (
+            "2026-01-02T00:00:00+00:00",
+            "2026-01-05T00:00:00+00:00",
+            10,
+            "/old/600519.parquet",
+            "hash_old",
+            "WARN",
+        )
+        assert by_sym["000001.SZ"] == (
+            "2026-01-01T00:00:00+00:00",
+            "2026-01-04T00:00:00+00:00",
+            13,
+            "/new/000001.parquet",
+            "hash_new_2",
+            "PASS",
+        )
+    finally:
+        await reopened.close()
+
+
+@pytest.mark.asyncio
+async def test_c06_task_item_and_checkpoint_parity_and_rollback(tmp_path: Path) -> None:
+    db_path = tmp_path / "c06_tasks.db"
+    mgr = SQLiteMetadataManager(db_path=db_path)
+    await mgr.connect()
+    try:
+        for tid in ("t_single", "t_batch"):
+            await mgr.create_acquisition_task(
+                tid, ["600519.SH"], "1d", "2026-01-01", "2026-01-10"
+            )
+        assert await mgr.flush_acquisition_item_updates("t_batch", []) == 0
+
+        steps = [
+            ("PAUSED", "PENDING", 0, "paused_once"),
+            ("FAILED", "PAUSED", 2, "err1"),
+            ("INTERRUPTED", "FAILED", 2, "boom"),
+        ]
+        for st, prev, rows, err in steps:
+            await mgr.update_acquisition_task_item(
+                "t_single", "600519.SH", st, row_count=rows, error_message=err
+            )
+            await mgr.flush_acquisition_item_updates(
+                "t_batch",
+                [
+                    {
+                        "symbol": "600519.SH",
+                        "status": st,
+                        "prev_status": prev,
+                        "row_count": rows,
+                        "error_message": err,
+                    }
+                ],
+            )
+        chk_s = (await mgr.get_acquisition_checkpoints("t_single"))[0]
+        chk_b = (await mgr.get_acquisition_checkpoints("t_batch"))[0]
+        assert (chk_s["status"], chk_s["attempts"], chk_s["last_error"], chk_s["fetched_rows"]) == (
+            "failed", 2, "boom", 2
+        )
+        assert (chk_b["status"], chk_b["attempts"], chk_b["last_error"], chk_b["fetched_rows"]) == (
+            "failed", 2, "boom", 2
+        )
+
+        # Inject failure on 2nd checkpoint row in multi-symbol batch -> atomic rollback
+        await mgr.create_acquisition_task(
+            "t_rb", ["600519.SH", "000001.SZ"], "1d", "2026-01-01", "2026-01-10"
+        )
+        await mgr.conn.execute(
+            """
+            CREATE TRIGGER abort_c06_second
+            BEFORE UPDATE ON acquisition_checkpoints
+            WHEN NEW.task_id = 't_rb' AND NEW.symbol = '000001.SZ'
+            BEGIN
+                SELECT RAISE(ABORT, 'injected_chk_failure');
+            END;
+            """
+        )
+        await mgr.conn.commit()
+        with pytest.raises(sqlite3.IntegrityError, match="injected_chk_failure"):
+            await mgr.flush_acquisition_item_updates(
+                "t_rb",
+                [
+                    {
+                        "symbol": "600519.SH",
+                        "status": "SUCCESS",
+                        "prev_status": "PENDING",
+                        "row_count": 5,
+                    },
+                    {
+                        "symbol": "000001.SZ",
+                        "status": "FAILED",
+                        "prev_status": "PENDING",
+                        "row_count": 0,
+                    },
+                ],
+            )
+    finally:
+        await mgr.close()
+
+    reopened = SQLiteMetadataManager(db_path=db_path)
+    await reopened.connect()
+    try:
+        items = await reopened.get_acquisition_task_items("t_rb")
+        assert [(it["symbol"], it["status"], it["row_count"]) for it in items] == [
+            ("600519.SH", "PENDING", 0),
+            ("000001.SZ", "PENDING", 0),
+        ]
+        chks = await reopened.get_acquisition_checkpoints("t_rb")
+        assert [(c["symbol"], c["status"], c["attempts"]) for c in chks] == [
+            ("000001.SZ", "pending", 0),
+            ("600519.SH", "pending", 0),
+        ]
+        task_rb = await reopened.get_acquisition_task("t_rb")
+        assert task_rb is not None
+        assert (
+            task_rb["completed_symbols"],
+            task_rb["failed_symbols"],
+            task_rb["skipped_symbols"],
+        ) == (0, 0, 0)
+    finally:
+        await reopened.close()

@@ -23,7 +23,7 @@ import polars as pl
 from cachetools import TTLCache
 
 from analysis.indicators.engine import IndicatorEngine
-from core.entities import AdjustType, MarketBar, Timeframe
+from core.entities import AdjustType, MarketBar, Timeframe, parse_data_origin
 from core.executors import run_in_compute_executor
 
 
@@ -186,8 +186,6 @@ async def warmup_storage_and_watchlist_caches(
     """
     from datetime import UTC, datetime, timedelta
 
-    from core.entities import DataOrigin
-
     warmed_symbols = 0
     security_count = 0
     try:
@@ -225,15 +223,6 @@ async def warmup_storage_and_watchlist_caches(
 
         cache_mgr = analytics_cache or AnalyticsCacheManager()
 
-        def _parse_origin(raw_val: Any) -> DataOrigin:
-            txt = str(raw_val or "unknown").strip()
-            if txt.startswith("DataOrigin."):
-                txt = txt.split(".", 1)[1].lower()
-            try:
-                return DataOrigin(txt)
-            except ValueError:
-                return DataOrigin.UNKNOWN
-
         for sym in sorted(set(panel["symbol"].to_list())):
             sym_df = panel.filter(pl.col("symbol") == sym).sort("ts")
             if sym_df.is_empty():
@@ -251,7 +240,7 @@ async def warmup_storage_and_watchlist_caches(
                     volume=float(r["volume"]),
                     amount=float(r["amount"]),
                     source_id=str(r.get("source_id") or "local"),
-                    data_origin=_parse_origin(r.get("data_origin")),
+                    data_origin=parse_data_origin(r.get("data_origin")),
                     source_interface=str(r.get("source_interface") or ""),
                     checksum=str(r.get("checksum") or ""),
                     fetched_at=r["fetched_at"],
