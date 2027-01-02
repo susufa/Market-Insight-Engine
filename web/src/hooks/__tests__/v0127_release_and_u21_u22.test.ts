@@ -163,14 +163,14 @@ describe('v0.12.7 U21–U22 release readiness, form draft guards & i18n parity',
     expect(hysteresisSplit.effectiveDockCollapsed).toBe(false);
   });
 
-  it('U22: web package.json and package-lock.json match coordinated release version 0.12.7', async () => {
+  it('U22: web package.json and package-lock.json match coordinated release version 0.13.9', async () => {
     const pkg = JSON.parse(await loadText('../../../package.json')) as { version: string };
     const lock = JSON.parse(await loadText('../../../package-lock.json')) as {
       version: string;
       packages: Record<string, { version?: string }>;
     };
-    expect(pkg.version).toBe('0.12.7');
-    expect(lock.version).toBe('0.12.7');
-    expect(lock.packages['']?.version).toBe('0.12.7');
+    expect(pkg.version).toBe('0.13.9');
+    expect(lock.version).toBe('0.13.9');
+    expect(lock.packages['']?.version).toBe('0.13.9');
   });
 });

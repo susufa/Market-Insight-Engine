@@ -1,7 +1,7 @@
 """
 scripts/build_portable_release.py
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-One-command Windows portable release builder for Market Insight Engine (`0.12.7`).
+One-command Windows portable release builder for Market Insight Engine (`0.13.9`).
 
 Produces `dist_release/Market_Insight_Engine/` with:
 - Thin PyInstaller stub `MIE_Launcher.exe` (icon converted verbatim from favicon SVG)

@@ -1,9 +1,9 @@
 # Market Insight Engine (MIE)
 
-> **Version:** `0.12.7` (Python `0.12.7` · Web `0.12.7` · SQLite Schema `V19`) · **License:** [MIT](LICENSE) · **Language:** [简体中文](README_CN.md)
+> **Version:** `0.13.9` (Python `0.13.9` · Web `0.13.9` · SQLite Schema `V19`) · **License:** [MIT](LICENSE) · **Language:** [简体中文](README_CN.md)
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-v0.12.7-000000?labelColor=C8F135&style=flat-square" alt="Version v0.12.7">
+  <img src="https://img.shields.io/badge/Version-v0.13.9-000000?labelColor=C8F135&style=flat-square" alt="Version v0.13.9">
   <img src="https://img.shields.io/badge/Python-3.11%2B-1F2937?style=flat-square" alt="Python 3.11+">
   <img src="https://img.shields.io/badge/Node.js-20.19%2B%20%7C%2022%20LTS-339933?style=flat-square" alt="Node.js 20.19+ or 22 LTS">
   <img src="https://img.shields.io/badge/FastAPI-0.115%2B-009688?style=flat-square" alt="FastAPI">
@@ -13,7 +13,7 @@
 
 ## 1. Project Overview
 
-**Market Insight Engine (MIE) `v0.12.7`** is a local-first, privacy-focused quantitative market research, time-series forecasting, authoritative financial news analysis, and personal portfolio ledger workbench built for desktop and local web use.
+**Market Insight Engine (MIE) `v0.13.9`** is a local-first, privacy-focused quantitative market research, time-series forecasting, authoritative financial news analysis, and personal portfolio ledger workbench built for desktop and local web use.
 
 Its architecture combines a thin Windows native shell (`pywebview` / `MIE_Launcher.exe`), an asynchronous `FastAPI` service with full-stack in-memory observability (`src/core/metrics.py` + redacted diagnostics export), a tiered HDD-friendly analytical store (`ZSTD Parquet` streaming bucket compaction + read-only `DuckDB` + `SQLite WAL Schema V1–V19` with `FTS5`, semantic meta, alerts, audit logs, fundamentals, macro calendar, append-only simulation journal & reproducible research runs), a strict anti-leakage 29-feature ML & statistical forecasting pipeline with zero-trust approved subprocess plugin sandboxing, multi-active market providers with DNS Rebinding SSRF pinning, DPAPI/Keyring `SecretVault` & read-only share mode, keyless/keyed direct financial news feeds paired with dual-LLM timeout failover, an exact `decimal.Decimal` local portfolio accounting engine (`weighted_avg` / `fifo`, historical NAV/TWR/MWR & rebalance), vectorized strategy backtest lab & offline HTML/MD/PDF/CSV report exporter, and a matte dual-theme + Okabe-Ito CVD (`#4DA6FF`/`#FF9F43`, `#0B5CAD`/`#9F3F00`) `React 19` terminal.
 
@@ -23,7 +23,7 @@ Its architecture combines a thin Windows native shell (`pywebview` / `MIE_Launch
 
 ---
 
-## 2. Live Terminal Preview (`v0.12.7`)
+## 2. Live Terminal Preview (`v0.13.9`)
 
 | Dark Slate Terminal (`#000000` / `#C8F135`) | Warm Paper Light Theme (`#F7F5F0` / `#E86A24`) |
 | :---: | :---: |
@@ -62,7 +62,7 @@ Its architecture combines a thin Windows native shell (`pywebview` / `MIE_Launch
 ### 3.2 Storage, Vectorized Analysis, Forecasting & Plugins (`src/storage/`, `src/analysis/`, `src/models/`)
 
 * **HDD-Friendly Tiered Engine**: 64-bucket `ZSTD` hot/cold Parquet partitioning + sequential bounded `WriteQueue` (batch-confirmed flushes) + sandboxed read-only `DuckDB` OLAP + `SQLite WAL` (`Schema V1–V19`) + `write_epoch`-invalidated `EpochMaterializedCache` & `30s` short TTL read cache (`ShortTTLCache`).
-* **Full-Stack Observability & Security (`v0.9.10`–`v0.12.7`)**: Zero-dependency `MetricsRegistry` (`deque(maxlen=512)` per latency series, `GET /api/v1/system/metrics`), deeply redacted diagnostics bundle (`GET /api/v1/system/diagnostics/export`, zero secrets/vault/portfolio leaks), DPAPI/Keyring `SecretVault` (supporting `MIE_VAULT_MASTER_KEY`), global read-only share mode (`MIE_READ_ONLY_MODE` -> `HTTP 403`), salted `scrypt` PIN lock, structured `audit_logs`, zero-trust approved subprocess plugin sandbox (`taskkill`/SIGKILL + outbound socket block), live market & unified job SSE (`/api/v1/market/stream`, `/api/v1/jobs/events`), 4-rule Alert Engine with optional global-off Webhook, and Okabe-Ito CVD colorblind-safe theme (`CN` / `INTL` / `CVD`). See [docs/UX_CHANGES_0.9.x.md](docs/UX_CHANGES_0.9.x.md) and [CHANGELOG.md](CHANGELOG.md) for full release history.
+* **Full-Stack Observability & Security (`v0.9.10`–`v0.13.9`)**: Zero-dependency `MetricsRegistry` (`deque(maxlen=512)` per latency series, `GET /api/v1/system/metrics`), deeply redacted diagnostics bundle (`GET /api/v1/system/diagnostics/export`, zero secrets/vault/portfolio leaks), DPAPI/Keyring `SecretVault` (supporting `MIE_VAULT_MASTER_KEY`), global read-only share mode (`MIE_READ_ONLY_MODE` -> `HTTP 403`), salted `scrypt` PIN lock, structured `audit_logs`, zero-trust approved subprocess plugin sandbox (`taskkill`/SIGKILL + outbound socket block), live market & unified job SSE (`/api/v1/market/stream`, `/api/v1/jobs/events`), 4-rule Alert Engine with optional global-off Webhook, and Okabe-Ito CVD colorblind-safe theme (`CN` / `INTL` / `CVD`). See [docs/UX_CHANGES_0.9.x.md](docs/UX_CHANGES_0.9.x.md) and [CHANGELOG.md](CHANGELOG.md) for full release history.
 * **Vectorized Indicators & Adjustments**: Polars calculation of `MA`, `EMA`, `MACD`, `RSI`, `KDJ`, `BOLL`, `ATR`, VWAP, market breadth, sector relative performance, `QFQ`/`HFQ` price adjustment, and formula-injection-safe CSV/Markdown/JSON exports.
 * **Unified Anti-Leakage 29-Feature Model Plane (`0.6.5.v1` / `0.9.6`)**: Single 29-feature `QuantFeaturePipeline` + `DataView(adj_type="qfq")` shared across training, Walk-Forward evaluation, Arena, and inference (`models/__init__`, `ModelRegistry`, `WalkForwardEvaluator`, `TrainingTaskManager`), zero GET side effects on `/prediction/forecast` & `/prediction/walk-forward-report`, physical `inference_executor`/`training_executor` isolation, multi-horizon shared feature panels, vectorized `predict_batch`, `(mtime_ns, size)` warm artifact LRU caching, automatic/manual model pruning (`POST /api/v1/ml/models/prune`), and live ML SSE updates (`/api/v1/ml/tasks/{task_id}/events`), verified by `LeakageGuard` (`gap >= horizon`, prefix invariance `< 1e-12`).
 * **7 Built-in Predictors + Ensemble + Custom Plugins**:
@@ -207,9 +207,9 @@ cd ..
 .cache/.venv/bin/python -m uvicorn api.app:create_app --factory --host 127.0.0.1 --port 8000
 ```
 
-### 7.3 Prebuilt Windows Portable Bundle (`Market_Insight_Engine_v0.12.7_win64_portable.zip`)
+### 7.3 Prebuilt Windows Portable Bundle (`Market_Insight_Engine_v0.13.9_win64_portable.zip`)
 
-1. Extract `Market_Insight_Engine_v0.12.7_win64_portable.zip` to a writable folder (contains `MIE_Launcher.exe`, SHA-256 verified embedded `runtime/python-embed/`, external `src/`, `desktop/`, `config/`, `web/dist/`, `docs/`). Verify archive integrity against the companion `.sha256` file before running if desired.
+1. Extract `Market_Insight_Engine_v0.13.9_win64_portable.zip` to a writable folder (contains `MIE_Launcher.exe`, SHA-256 verified embedded `runtime/python-embed/`, external `src/`, `desktop/`, `config/`, `web/dist/`, `docs/`). Verify archive integrity against the companion `.sha256` file before running if desired.
 2. Double-click `MIE_Launcher.exe` (or run `.\MIE_Launcher.exe --self-test` in PowerShell).
 3. **Zero-Recompile Live Customization**:
    * Edit `config/custom_theme.css` and reload UI (`Cache-Control: no-cache`) to customize CSS tokens live.
@@ -330,7 +330,7 @@ All backend settings read `MIE_*` process environment variables first and `.env`
   * **3 Optional Keyed Structured Channels**: `finnhub`, `alphavantage`, `marketaux` (API keys stored solely in `data/config/news_providers.json`).
   * Generic web search engines are rejected with HTTP `422`.
 * **Dual-LLM Failover (`src/llm/cloud_client.py`)**:
-  * Built directly on `httpx` (zero heavy LLM SDKs). Supports presets `deepseek`, `dashscope`, `openai`, `gemini_compat`, `zhipu`, and `custom`. Local runtime types (`ollama` / `vllm`) are reserved behind `LocalLLMClientStub` and return HTTP `422` in `0.12.7`.
+  * Built directly on `httpx` (zero heavy LLM SDKs). Supports presets `deepseek`, `dashscope`, `openai`, `gemini_compat`, `zhipu`, and `custom`. Local runtime types (`ollama` / `vllm`) are reserved behind `LocalLLMClientStub` and return HTTP `422` in `0.13.9`.
   * `FailoverCloudLLMClient` enforces per-request `asyncio.wait_for` hard cancellation on primary model timeout/error (`failover_timeout_seconds`) and transparently routes to your configured fallback model while surfacing triage codes (`llm_invalid_api`, `llm_network_proxy_required`).
 * **Smart Proxy Split (`src/core/network_proxy.py`)**: Domestic Chinese news/exchange/LLM domains (`cls.cn`, `sina.com.cn`, `eastmoney.com`, `sse.com.cn`, `szse.cn`, `bse.cn`, `aihot.news`, `baostock.com`, `api.deepseek.com`, `dashscope.aliyuncs.com`, `open.bigmodel.cn`, `api.moonshot.cn`, `api.baichuan-ai.com`, `ark.cn-beijing.volces.com`, loopback) force `proxy=None, trust_env=False` (direct connection, zero proxy hop). Overseas hosts automatically respect `MIE_PROXY_URL` / UI proxy config / OS proxy.
 
@@ -361,7 +361,7 @@ Market_Insight_Engine/
 │   ├── alerts/               # 4-rule local Alert Engine & optional async pinned-SSRF Webhook delivery
 │   ├── analysis/             # Polars indicators, breadth, sectors, relative performance, vectorized backtest lab (`backtest.py` + `backtest_engine.py`), offline MD/HTML/PDF/CSV exporter (`report_exporter.py`), resample & adjustments
 │   ├── api/                  # FastAPI factory (`api.app:create_app`), `AppContainer` DI, SSE hubs (`MarketStreamHub`, `UnifiedJobsHub`), CSRF/auth/rate-limit & `/api/v1/*` routers
-│   ├── core/                 # Domain entities, error codes, bounded `executors`, `data_view`, `fx_service`, `metrics`, `secret_vault`, `audit_log`, `network_proxy`, `provider_url_guard` & `version.py` (`0.12.7`)
+│   ├── core/                 # Domain entities, error codes, bounded `executors`, `data_view`, `fx_service`, `metrics`, `secret_vault`, `audit_log`, `network_proxy`, `provider_url_guard` & `version.py` (`0.13.9`)
 │   ├── llm/                  # OpenAI-compatible async client (pooled HTTP + SSRF redirect guard), `FailoverCloudLLMClient`, local stub & owner-ACL secret store
 │   ├── models/               # 29-feature `QuantFeaturePipeline`, `LeakageGuard`, Conformal calibrator, 7+1 predictors, `WalkForwardArena`, Python/ONNX plugin AST/sandbox SDK & templates
 │   ├── news/                 # 6 authoritative news providers (`aihot` + 5 core), offline RRF semantic search, 5D AI analyzer & `event_study.py`
@@ -369,19 +369,19 @@ Market_Insight_Engine/
 │   ├── quality/              # Multi-market `TradingCalendar` (through 2028) & bar integrity validator
 │   └── storage/              # `CompositeStorageEngine` (Hot/Cold-64 ZSTD Parquet, `WriteQueue`, DuckDB RO, SQLite WAL `V1–V19` + `FTS5` + `paper_*` + `research_runs`)
 ├── tests/                    # Domain-grouped offline security & unit test suites (`tests/security/`, `tests/unit/`)
-├── web/                      # React 19 + TypeScript + Tailwind v4 + Vite 8 + Vitest frontend (`0.12.7`, 17 split `types/` modules, lazy i18n chunks, 5-tab `InsightDock`, 8-tab Settings, `TaskDrawer`, `TradeImportModal`, `PortfolioNavCard`, `BacktestLabModal`, local `public/fonts/*.woff2`)
+├── web/                      # React 19 + TypeScript + Tailwind v4 + Vite 8 + Vitest frontend (`0.13.9`, 17 split `types/` modules, lazy i18n chunks, 5-tab `InsightDock`, 8-tab Settings, `TaskDrawer`, `TradeImportModal`, `PortfolioNavCard`, `BacktestLabModal`, local `public/fonts/*.woff2`)
 ├── .dockerignore             # Minimal container context exclusions
 ├── .env.example              # Verified 64-variable environment template + optional overrides
 ├── .gitignore                # Excludes `.cache/`, `/data/`, `/logs/`, secrets, keys, DBs, `web/node_modules/`, `web/dist/`, `*.exe`
-├── CHANGELOG.md              # Full `v0.10.x`–`v0.12.7` change log
+├── CHANGELOG.md              # Full `v0.10.x`–`v0.13.9` change log
 ├── Dockerfile                # Digest-pinned Node 22 Alpine + Python 3.11.9-slim (`libgomp1`), read-only app dirs
-├── docker-compose.yml        # Hardened loopback-default deployment (`market-insight-engine:0.12.7`)
+├── docker-compose.yml        # Hardened loopback-default deployment (`market-insight-engine:0.13.9`)
 ├── LICENSE                   # MIT License
 ├── MANIFEST.in               # Source distribution rules (includes docs, UPGRADE.md & CHANGELOG.md)
-├── pyproject.toml            # Packaging metadata (`0.12.7`), Ruff, Mypy & Pytest/Coverage config
+├── pyproject.toml            # Packaging metadata (`0.13.9`), Ruff, Mypy & Pytest/Coverage config
 ├── README.md                 # English documentation (this file)
 ├── README_CN.md              # Simplified Chinese documentation ([README_CN.md](README_CN.md))
-└── UPGRADE.md                # In-place upgrade (`0.6.8 -> 0.12.7`), backup & rollback guide
+└── UPGRADE.md                # In-place upgrade (`0.6.8 -> 0.13.9`), backup & rollback guide
 ```
 
 ---
@@ -392,7 +392,7 @@ Verified directly against `src/api/app.py` and `src/api/v1/*.py`:
 
 | Domain | Method & Path | Purpose |
 | :--- | :--- | :--- |
-| **System & Logs** | `GET /api/v1/system/{health,auth-status,info,overview,metrics,diagnostics/quick-check,diagnostics/export}`, `POST/DELETE /api/v1/system/auth/session`, `POST /api/v1/system/cache/clear` | Service health (`version: "0.12.7"`), HttpOnly cookie auth session, observability metrics, redacted diagnostics bundle & multi-layer cache eviction |
+| **System & Logs** | `GET /api/v1/system/{health,auth-status,info,overview,metrics,diagnostics/quick-check,diagnostics/export}`, `POST/DELETE /api/v1/system/auth/session`, `POST /api/v1/system/cache/clear` | Service health (`version: "0.13.9"`), HttpOnly cookie auth session, observability metrics, redacted diagnostics bundle & multi-layer cache eviction |
 | **Jobs Center** | `GET /api/v1/jobs`, `GET /api/v1/jobs/events` | Unified active-first task snapshot & shared SSE broadcast hub across acquisition, training & prediction |
 | **Drawings & Alerts** | `GET/POST/DELETE /api/v1/market/drawings`, `GET/POST/PATCH/DELETE /api/v1/alerts/rules`, `GET /api/v1/alerts/events`, `GET/PUT /api/v1/alerts/webhook` | Case-sensitive chart drawing persistence (`1M` vs `1m`), 4-rule local alerts & optional global-off Webhook |
 | **Schedules & DQ** | `GET/PUT /api/v1/system/schedules`, `POST /api/v1/system/schedules/{job_id}/run`, `GET /api/v1/system/quality/{summary,reports}`, `GET /api/v1/system/quarantine`, `POST /api/v1/system/quarantine/{id}/{refetch,release,dismiss}` | Automated maintenance schedules, DQ inspection audit & quarantine re-fetch/release/dismiss workflow |
@@ -443,18 +443,19 @@ assert not re.search(r"<script(?![^>]*\bsrc=)[^>]*>", html, re.I)
 assert pathlib.Path("web/dist/theme-init.js").exists()
 ```
 
-### `v0.12.x` & `v0.11.x` Release Highlights (Summary)
+### `v0.13.x`, `v0.12.x` & `v0.11.x` Release Highlights (Summary)
+* **`v0.13.9` (Coordinated Release Candidate, `C01`–`C15`)**: Consolidated duplicate implementations across news helpers, Hook test runtime (`WEBTEST -932` lines), origin/SQLite coverage & checkpoint constants, market/news adapter helpers, forecast output & threshold policy helpers, unified SSE stream reader (with post-read cancellation guard), config/index/job/alert write paths, `BriefModalShell` (with SSR `document` guard), and `canvasUtils` HiDPI/drawdown renderer (`setTransform` reset); retained the `v0.13.2` frameless window drag & 8-direction resize fix; net product delta `130,011 → 129,672` (`-339` physical / `-322` nonblank / `U8 -708`, `-0.2607%`); SQLite Schema remains **`V19`** (zero migrations).
 * **`v0.12.7` (Coordinated Release, `UI21`–`UI22`)**: Adopted `useFormDraft` reducer for portfolio risk limits (`PortfolioPage.tsx`), added late-init & request-guard protection for `NewsLlmConfigForm` / `ProviderSettingsForm`, aligned trilingual dictionaries (`1,865` keys, `0` placeholder mismatches), fixed relative-UTC date fixture in `test_alerts_and_backtest.py`, and synchronized release version **`0.12.7`** across Python, Web, Docker, and docs (SQLite Schema remains **`V19`**, zero migrations).
 * **`v0.12.1`–`v0.12.6` (Correctness, Async Consistency & UX Hardening)**: Unified portfolio account scope & immutable import snapshots, single-mapping delta tones, `createRequestGuard` + `AbortSignal` async isolation across Market/Prediction/Event Study/i18n, authoritative unified job counts & 3-state close guard, command palette keyboard/mouse/IME parity, hysteresis responsive layout (`1179/1180px`) & focus mode, 5 onboarding states, dual-layer Canvas rendering (hover never rebuilds base layer), acquisition preflight revision locks, 50-row semantic import table / 250-row logs window, portfolio drilldown & optional amount masking, prediction provenance & frozen backtest diff, and news/event-study round-trip state.
 * **`v0.11.1`–`v0.11.6` (Zero-Trust Security, `V19` Paper Journal & Hardened Packaging)**: Pure-AST scan + explicit SHA-256 trust + isolated subprocess plugin sandbox, DNS-rebinding pinned SSRF guard, `MIE_VAULT_MASTER_KEY`, SQLite `V18 -> V19` append-only `paper_*` simulation journal & `research_runs`, `open_to_open` 1D target mode & Wilder RSI/Sortino alignment, `UnifiedJobsHub` real-time snapshot versioning, lazy i18n chunks, `ruff`/`mypy --strict` zero errors, SHA-256 pinned Python embeddable builder, and hardened read-only Docker Compose defaults.
 * **Earlier `v0.9.x` Milestones**: Secret Vault (DPAPI/Keyring), read-only share mode, PIN lock, SSE market stream, 4-rule Alert Engine, Event Study, offline `tfidf_svd`+FTS5 RRF hybrid search, and CVD colorblind-safe theme are documented in [`docs/UX_CHANGES_0.9.x.md`](docs/UX_CHANGES_0.9.x.md) and [`CHANGELOG.md`](CHANGELOG.md).
 
-### Verified Offline Test & Gate Coverage (`0.12.7`)
+### Verified Offline Test & Gate Coverage (`0.13.9`)
 
 * **Backend Lint & Type Check**: `ruff check config src desktop tests scripts --no-fix` (`0` issues); `mypy --strict --explicit-package-bases config src desktop` (`0` issues across **236** source files).
-* **Offline Test Suite**: `pytest tests/unit tests/security -m "not live" --no-cov -q --tb=short` → **503/503 passed** (initial run `502 passed, 1 failed` due to hardcoded date `2026-12-10` aging out of `AlertEngine._read_recent_bars`'s 20-day window on `2026-12-30`; fixed to relative UTC date and re-verified `20/20` targeted pass), `1` upstream warning (`StarletteDeprecationWarning`). *Note: live network tests marked `live` are excluded in offline runs.*
-* **Frontend Gates**: `npm run typecheck` (`0` errors), `vitest run` (**29** test files, **214** passed, `1.18s`), `vite build` & external `theme-init.js` CSP verification (`CSP_OK`, default `zh-CN` entry 7-asset gzip **`230,430` B** ≤ `235,000` B, headroom **`4,570` B**; `App.tsx` = **379 lines**).
-* **Desktop, Portable & Compose Smoke**: `python -m desktop --self-test` (`SELF_TEST_OK`), `scripts/build_portable_release.py --dry-run` (`DRY_RUN_OK version=0.12.7`, zero writes), and `docker compose config --quiet` (`COMPOSE_CONFIG_OK`).
+* **Offline Test Suite**: `pytest tests/unit tests/security -m "not live" --no-cov -q --tb=short` → **511/511 passed** (`439.37s`), `1` upstream warning (`StarletteDeprecationWarning`). *Note: live network tests marked `live` are excluded in offline runs.*
+* **Frontend Gates**: `npm run typecheck` (`0` errors), `vitest run` (**33** test files, **244** passed, `10.50s`), `vite build` & external `theme-init.js` CSP verification (`CSP_OK`, default `zh-CN` entry 7-asset gzip **`230,302` B** ≤ `235,000` B, headroom **`4,698` B**; `App.tsx` = **379 lines**).
+* **Desktop, Legacy Compat, Portable & Compose Smoke**: `python -m desktop --self-test` (`SELF_TEST_OK`), isolated `0.12.7 → 0.13.9 (cold cache + restart) → 0.12.7` SQLite `V19` round-trip (`SEED_OK` / `NEW_CYCLE_OK` / `ROLLBACK_OK`), `scripts/build_portable_release.py --dry-run` (`DRY_RUN_OK version=0.13.9`, zero writes), and `docker compose config --quiet` (`COMPOSE_CONFIG_OK`). *Interactive GUI/WebView2, DPI scaling, screen-reader, full portable ZIP build, Docker container runtime, and `live` network tests remain unexecuted.*
 
 ---
 
@@ -474,8 +475,8 @@ assert pathlib.Path("web/dist/theme-init.js").exists()
 * **Research Disclaimer**: Market Insight Engine is strictly an engineering and quantitative data workbench. Data quality, upstream availability, forecasts, news sentiment scores, and AI portfolio health briefs are informational only and **do not constitute financial, tax, legal, or investment advice**. Use at your own risk.
 * **Related Documents**:
   * [README_CN.md](README_CN.md) — Simplified Chinese documentation
-  * [UPGRADE.md](UPGRADE.md) — In-place upgrade, backup & rollback guide (`0.6.8 -> 0.12.7`)
-  * [CHANGELOG.md](CHANGELOG.md) — Release history across `v0.10.x`, `v0.11.x`, and `v0.12.x` (`v0.12.7`)
+  * [UPGRADE.md](UPGRADE.md) — In-place upgrade, backup & rollback guide (`0.6.8 -> 0.13.9`)
+  * [CHANGELOG.md](CHANGELOG.md) — Release history across `v0.10.x`, `v0.11.x`, `v0.12.x`, and `v0.13.x` (`v0.13.9`)
   * [docs/CUSTOM_MODEL_PLUGIN_SDK_CN.md](docs/CUSTOM_MODEL_PLUGIN_SDK_CN.md) — Python AST-audited SDK & ONNX custom predictor plugin guide
   * [.env.example](.env.example) — Environment variable template
   * [pyproject.toml](pyproject.toml) — Package metadata, scripts, and tooling configuration

@@ -1,6 +1,6 @@
-# Market Insight Engine 自定义量化模型插件 SDK 开发指南（`v0.12.7`）
+# Market Insight Engine 自定义量化模型插件 SDK 开发指南（`v0.13.9`）
 
-> 适用版本：`Market Insight Engine >= 0.11.1`（已针对 **`v0.12.7`** 实际特征管线、零信任审批与子进程沙箱完成校对；特征契约与 `v0.11.6` 保持一致）  
+> 适用版本：`Market Insight Engine >= 0.11.1`（已针对 **`v0.13.9`** 实际特征管线、零信任审批与子进程沙箱完成校对；特征契约与 `v0.11.6` 保持一致）  
 > 插件扫描根目录：`data/models/custom/`  
 > 内置示例模板：`src/models/templates/example_momentum_plugin.py.template`（扫描或打开训练弹窗时自动同步至 `data/models/custom/example_momentum_plugin.py.template`）
 

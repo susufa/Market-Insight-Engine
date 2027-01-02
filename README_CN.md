@@ -1,9 +1,9 @@
 # Market Insight Engine (MIE)
 
-> **当前版本：** `0.12.7`（Python `0.12.7` · 前端 `0.12.7` · SQLite Schema `V19`） · **开源协议：** [MIT](LICENSE) · **English:** [README.md](README.md)
+> **当前版本：** `0.13.9`（Python `0.13.9` · 前端 `0.13.9` · SQLite Schema `V19`） · **开源协议：** [MIT](LICENSE) · **English:** [README.md](README.md)
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-v0.12.7-000000?labelColor=C8F135&style=flat-square" alt="Version v0.12.7">
+  <img src="https://img.shields.io/badge/Version-v0.13.9-000000?labelColor=C8F135&style=flat-square" alt="Version v0.13.9">
   <img src="https://img.shields.io/badge/Python-3.11%2B-1F2937?style=flat-square" alt="Python 3.11+">
   <img src="https://img.shields.io/badge/Node.js-20.19%2B%20%7C%2022%20LTS-339933?style=flat-square" alt="Node.js 20.19+ or 22 LTS">
   <img src="https://img.shields.io/badge/FastAPI-0.115%2B-009688?style=flat-square" alt="FastAPI">
@@ -11,9 +11,9 @@
   <img src="https://img.shields.io/badge/License-MIT-2EE59D?style=flat-square" alt="License MIT">
 </p>
 
-## 1. 项目定位与核心设计 (`v0.12.7`)
+## 1. 项目定位与核心设计 (`v0.13.9`)
 
-**Market Insight Engine (MIE) `v0.12.7`** 是一款面向桌面端与本地 Web 工作台的**本地优先（Local-First）、隐私安全、模块化股票行情分析、量化预测、权威新闻 AI 研判与个人私密仓位管理终端**。
+**Market Insight Engine (MIE) `v0.13.9`** 是一款面向桌面端与本地 Web 工作台的**本地优先（Local-First）、隐私安全、模块化股票行情分析、量化预测、权威新闻 AI 研判与个人私密仓位管理终端**。
 
 工程架构由轻量 Windows 原生桌面壳（`pywebview` / `MIE_Launcher.exe`）、异步 `FastAPI` 引擎与全栈内存可观测性中心（`src/core/metrics.py` + 脱敏诊断包导出）、机械硬盘友好的冷热分层存储（按桶流式压缩 `ZSTD Parquet` + 只读沙盒 `DuckDB` + `SQLite WAL Schema V1–V19`，涵盖 `FTS5` 语义索引、预警规则、审计日志、基本面分位、宏观日历、追加式前向模拟台账与研究运行重放表）、统一 29 维防泄露预测管线与零信任审批子进程真沙箱插件机制、DNS Rebinding IP 固定多活行情源、DPAPI/Keyring 密钥保险库与只读分享模式、免 Key / 密钥双轨直连财经新闻源与主/副双云端大模型容灾网关、纯 `decimal.Decimal` 本地私密仓位账本（支持 `weighted_avg` / `fifo`、历史 NAV/TWR/XIRR 与目标再平衡）、向量化多标的回测实验室与离线 HTML/Markdown/PDF/CSV 研究报告导出器，以及纯哑光高对比双主题 + CVD 色盲友好蓝橙主题（Dark `#4DA6FF`/`#FF9F43` · Light `#0B5CAD`/`#9F3F00`）的 `React 19` 终端共同构成。
 
@@ -23,7 +23,7 @@
 
 ---
 
-## 2. 实机终端预览 (`v0.12.7`)
+## 2. 实机终端预览 (`v0.13.9`)
 
 | 深石板暗色终端（`#000000` / `#C8F135`） | 暖纸亮色终端（`#F7F5F0` / `#E86A24`） |
 | :---: | :---: |
@@ -62,7 +62,7 @@
 ### 3.2 分层存储、向量化技术分析、量化预测与插件生态
 
 * **机械硬盘友好的存储引擎**：64 哈希分桶 `ZSTD` 热冷分层 Parquet + 有界顺序批量异步写盘队列（`WriteQueue`，逐项确认落盘）+ 只读沙盒 `DuckDB` OLAP + `SQLite WAL`（`Schema V1–V19`）+ `write_epoch` 统一失效的 `EpochMaterializedCache` 与 `30s` 读取短缓存（`ShortTTLCache`）。
-* **全栈可观测性、安全防线与无障碍深化（`v0.9.10`–`v0.12.7`）**：零重型外置依赖的 `MetricsRegistry`（环形缓冲 `deque(maxlen=512)`，`GET /api/v1/system/metrics`）、深度递归脱敏诊断包（`GET /api/v1/system/diagnostics/export`，零密钥/Vault/持仓泄露）、DPAPI/Keyring 密钥保险库（支持 `MIE_VAULT_MASTER_KEY`）、全局只读分享模式（`MIE_READ_ONLY_MODE` → `HTTP 403`）、`scrypt` 加盐 PIN 锁、结构化审计日志、零信任审批子进程插件真沙箱（禁用出网 + 硬超时强杀）、盘中行情与统一作业 SSE 流（`/api/v1/market/stream`、`/api/v1/jobs/events`）、四类本地预警规则与默认关闭的可选 Webhook，以及 `CN` / `INTL` / `CVD`（蓝涨橙跌色盲友好）全站三配色主题。完整演进见 [docs/UX_CHANGES_0.9.x.md](docs/UX_CHANGES_0.9.x.md) 与 [CHANGELOG.md](CHANGELOG.md)。
+* **全栈可观测性、安全防线与无障碍深化（`v0.9.10`–`v0.13.9`）**：零重型外置依赖的 `MetricsRegistry`（环形缓冲 `deque(maxlen=512)`，`GET /api/v1/system/metrics`）、深度递归脱敏诊断包（`GET /api/v1/system/diagnostics/export`，零密钥/Vault/持仓泄露）、DPAPI/Keyring 密钥保险库（支持 `MIE_VAULT_MASTER_KEY`）、全局只读分享模式（`MIE_READ_ONLY_MODE` → `HTTP 403`）、`scrypt` 加盐 PIN 锁、结构化审计日志、零信任审批子进程插件真沙箱（禁用出网 + 硬超时强杀）、盘中行情与统一作业 SSE 流（`/api/v1/market/stream`、`/api/v1/jobs/events`）、四类本地预警规则与默认关闭的可选 Webhook，以及 `CN` / `INTL` / `CVD`（蓝涨橙跌色盲友好）全站三配色主题。完整演进见 [docs/UX_CHANGES_0.9.x.md](docs/UX_CHANGES_0.9.x.md) 与 [CHANGELOG.md](CHANGELOG.md)。
 * **向量化指标与安全导出**：基于 Polars 高速计算 `MA`、`EMA`、`MACD`、`RSI`、`KDJ`、`BOLL`、`ATR`、VWAP、全市场涨跌广度、行业轮动、`QFQ`/`HFQ` 复权及防公式注入 CSV/Markdown/JSON 导出。
 * **统一防泄露 29 维 Model Plane（`0.6.5.v1` / `0.9.6`）**：训练、Walk-Forward 评估、Arena 与推理全面收口至单一 29 维 `QuantFeaturePipeline` 与 `DataView(adj_type="qfq")`，消除 `/prediction/forecast` 与 `/walk-forward-report` 的 GET 隐式训练副作用；`inference_executor`/`training_executor` 物理隔离，支持多步长特征共享、向量化 `predict_batch`、`(mtime_ns, size)` 暖加载缓存、版本自动/手动裁剪（`POST /api/v1/ml/models/prune`）及 ML SSE 进度推送（`/api/v1/ml/tasks/{task_id}/events`），并受 `LeakageGuard` 强制核验（`gap >= horizon` 与前缀因果不变性 `< 1e-12`）。
 * **7 大内置模型家族 + 动态集成 + 自定义插件 SDK**：
@@ -207,7 +207,7 @@ cd ..
 .cache/.venv/bin/python -m uvicorn api.app:create_app --factory --host 127.0.0.1 --port 8000
 ```
 
-### 7.3 Windows 绿色便携免安装版（`Market_Insight_Engine_v0.12.7_win64_portable.zip`）
+### 7.3 Windows 绿色便携免安装版（`Market_Insight_Engine_v0.13.9_win64_portable.zip`）
 
 1. 解压便携压缩包至任意有写入权限的本地文件夹（内含极薄 `MIE_Launcher.exe`、固定 SHA-256 校验的独立 `runtime/python-embed/` 与外置明文 `src/`、`desktop/`、`config/`、`web/dist/`、`docs/`），启动前可对照同名 `.sha256` 校验文件完整性。
 2. 双击 `MIE_Launcher.exe` 即可开箱启动，无需提前安装 Python 或 Node.js。
@@ -330,7 +330,7 @@ docker compose up -d --build
   * **3 条可选结构化财经密钥渠道**：`finnhub`、`alphavantage`、`marketaux`（凭证仅存本地 `data/config/news_providers.json`）。
   * 任何通用网页搜索引擎尝试均被策略防火墙以 `HTTP 422` 拦截。
 * **主/副双模型超时硬取消切换（`src/llm/cloud_client.py`）**：
-  * 完全基于 `httpx` 原生实现（零重型大模型 SDK 膨胀），内置 `deepseek`、`dashscope`、`openai`、`gemini_compat`、`zhipu`、`custom` 预设；`local`（`ollama`/`vllm`）在 `0.12.7` 保持 `LocalLLMClientStub` 预留并返回 `HTTP 422`。
+  * 完全基于 `httpx` 原生实现（零重型大模型 SDK 膨胀），内置 `deepseek`、`dashscope`、`openai`、`gemini_compat`、`zhipu`、`custom` 预设；`local`（`ollama`/`vllm`）在 `0.13.9` 保持 `LocalLLMClientStub` 预留并返回 `HTTP 422`。
   * `FailoverCloudLLMClient` 在主模型超过 `failover_timeout_seconds` 或返回连通错误时通过 `asyncio.wait_for` 立即硬切断连接并无缝切换至副模型，结合 `llm_invalid_api` / `llm_network_proxy_required` 输出中文可操作分诊指引。
 * **国内直连 / 海外代理分流（`src/core/network_proxy.py`）**：`cls.cn`、`sina.com.cn`、`eastmoney.com`、`sse.com.cn`、`szse.cn`、`bse.cn`、`aihot.news`、`baostock.com` 及国内大模型域（`api.deepseek.com`、`dashscope.aliyuncs.com`、`open.bigmodel.cn`、`api.moonshot.cn`、`api.baichuan-ai.com`、`ark.cn-beijing.volces.com`）与回环地址强制直连（`proxy=None, trust_env=False`），海外通道自动遵循 `MIE_PROXY_URL` 或系统代理。
 
@@ -361,7 +361,7 @@ Market_Insight_Engine/
 │   ├── alerts/               # 四类本地预警规则引擎与可选异步 pinned-SSRF Webhook
 │   ├── analysis/             # Polars 技术指标、市场宽度、板块轮动、相对强弱、向量化多标的回测 (`backtest.py` + `backtest_engine.py`)、离线 HTML/MD/PDF/CSV 研报导出 (`report_exporter.py`)、重采样与复权
 │   ├── api/                  # FastAPI 工厂 (`api.app:create_app`)、`AppContainer` DI、SSE 广播中心（`MarketStreamHub`、`UnifiedJobsHub`）、CSRF/鉴权/限流与 `/api/v1/*` 路由
-│   ├── core/                 # 领域实体、错误码、有界 `executors`、`data_view`、`fx_service`、`metrics`、`secret_vault`、`audit_log`、`network_proxy`、`provider_url_guard` 与版本号 (`0.12.7`)
+│   ├── core/                 # 领域实体、错误码、有界 `executors`、`data_view`、`fx_service`、`metrics`、`secret_vault`、`audit_log`、`network_proxy`、`provider_url_guard` 与版本号 (`0.13.9`)
 │   ├── llm/                  # 云端 OpenAI 兼容客户端（共享池与 SSRF 重定向防线）、`FailoverCloudLLMClient`、本地预留存根与密钥仓
 │   ├── models/               # 29 维防泄露特征、Conformal 区间校准、7+1 模型、`WalkForwardArena`、Python/ONNX 插件 AST/真沙箱 SDK 与模板
 │   ├── news/                 # 6 大权威新闻通道 (`aihot` + 5 核心)、离线 RRF 语义搜索、五维 AI 研判与 `event_study.py`
@@ -369,19 +369,19 @@ Market_Insight_Engine/
 │   ├── quality/              # 覆盖至 2028 年的分市场交易日历与 K 线数据质量校验器
 │   └── storage/              # `CompositeStorageEngine` (热/64 桶冷区 ZSTD Parquet、`WriteQueue`、只读 DuckDB、SQLite WAL `V1–V19` + `FTS5` + `paper_*` + `research_runs`)
 ├── tests/                    # 按业务域归拢的离线安全与单元测试套件 (`tests/security/` 与 `tests/unit/`)
-├── web/                      # React 19 + TypeScript + Tailwind v4 + Vite 8 + Vitest 前端工程 (`0.12.7`，17 个 `types/` 域模块、按需懒加载 i18n、5 标签 `InsightDock`、8 标签设置中心、`TaskDrawer`、`TradeImportModal`、`PortfolioNavCard`、`BacktestLabModal`、本地 `public/fonts/*.woff2`)
+├── web/                      # React 19 + TypeScript + Tailwind v4 + Vite 8 + Vitest 前端工程 (`0.13.9`，17 个 `types/` 域模块、按需懒加载 i18n、5 标签 `InsightDock`、8 标签设置中心、`TaskDrawer`、`TradeImportModal`、`PortfolioNavCard`、`BacktestLabModal`、本地 `public/fonts/*.woff2`)
 ├── .dockerignore             # 容器上下文忽略规则
 ├── .env.example              # 核对一致的 64 项环境变量模板与可选运行时覆写说明
 ├── .gitignore                # 忽略 `.cache/`、`/data/`、`/logs/`、密钥证书、数据库、`web/node_modules/`、`web/dist/`、`*.exe` 等
-├── CHANGELOG.md              # `v0.10.x`–`v0.12.7` 完整变更日志
+├── CHANGELOG.md              # `v0.10.x`–`v0.13.9` 完整变更日志
 ├── Dockerfile                # 固定摘要 Node 22 Alpine + Python 3.11.9-slim (`libgomp1`) 只读代码多阶段构建
-├── docker-compose.yml        # 强化版默认回环容器编排 (`market-insight-engine:0.12.7`)
+├── docker-compose.yml        # 强化版默认回环容器编排 (`market-insight-engine:0.13.9`)
 ├── LICENSE                   # MIT 开源许可证
 ├── MANIFEST.in               # 源码分发打包规则（含文档、`UPGRADE.md` 与 `CHANGELOG.md`）
-├── pyproject.toml            # Python 包元数据 (`0.12.7`)、Ruff、Mypy 与 Pytest/覆盖率配置
+├── pyproject.toml            # Python 包元数据 (`0.13.9`)、Ruff、Mypy 与 Pytest/覆盖率配置
 ├── README.md                 # 英文主文档 ([README.md](README.md))
 ├── README_CN.md              # 简体中文主文档（本文件）
-└── UPGRADE.md                # 从 `0.6.8` 原地升级至 `0.12.7`、备份与回退指南
+└── UPGRADE.md                # 从 `0.6.8` 原地升级至 `0.13.9`、备份与回退指南
 ```
 
 ---
@@ -392,7 +392,7 @@ Market_Insight_Engine/
 
 | 业务域 | 方法与路由路径 | 功能说明 |
 | :--- | :--- | :--- |
-| **系统与日志** | `GET /api/v1/system/{health,auth-status,info,overview,metrics,diagnostics/quick-check,diagnostics/export}`、`POST/DELETE /api/v1/system/auth/session`、`POST /api/v1/system/cache/clear` | 探活与版本号 (`0.12.7`)、HttpOnly 同源会话、运行指标、脱敏诊断导出包与全层缓存清理 |
+| **系统与日志** | `GET /api/v1/system/{health,auth-status,info,overview,metrics,diagnostics/quick-check,diagnostics/export}`、`POST/DELETE /api/v1/system/auth/session`、`POST /api/v1/system/cache/clear` | 探活与版本号 (`0.13.9`)、HttpOnly 同源会话、运行指标、脱敏诊断导出包与全层缓存清理 |
 | **统一作业中心** | `GET /api/v1/jobs`、`GET /api/v1/jobs/events` | 跨采集/训练/预测的全量活动任务快照与共享 SSE 广播流 |
 | **画线与预警** | `GET/POST/DELETE /api/v1/market/drawings`、`GET/POST/PATCH/DELETE /api/v1/alerts/rules`、`GET /api/v1/alerts/events`、`GET/PUT /api/v1/alerts/webhook` | 区分大小写周期画线持久化（`1M` vs `1m`）、四类本地预警规则与默认关闭的可选 Webhook |
 | **调度维护与质检** | `GET/PUT /api/v1/system/schedules`、`POST /api/v1/system/schedules/{job_id}/run`、`GET /api/v1/system/quality/{summary,reports}`、`GET /api/v1/system/quarantine`、`POST /api/v1/system/quarantine/{id}/{refetch,release,dismiss}` | 自动化后台维护调度管理、数据质量审计与隔离区重拉/放行/忽略工作流 |
@@ -443,19 +443,21 @@ assert not re.search(r"<script(?![^>]*\bsrc=)[^>]*>", html, re.I)
 assert pathlib.Path("web/dist/theme-init.js").exists()
 ```
 
-### `v0.12.x` 与 `v0.11.x` 核心升级摘要
+### `v0.13.x`、`v0.12.x` 与 `v0.11.x` 核心升级摘要
+
+* **`v0.13.9`（正式协调发布候选版，`C01`–`C15`）**：完成新闻纯函数、Hook 测试运行器（`WEBTEST -932` 行）、来源解析与覆盖/检查点 SQL 常量、行情/新闻适配器回执与采集辅助、预测输出装配与阈值策略、SSE 公共读取器（补取消后二次检查）、配置/指数/任务/提醒写操作、`BriefModalShell`（补 SSR `document` 守卫）及 `canvasUtils` 画布 HiDPI/净值回撤绘图复用（补 `setTransform` 复位），保留 `v0.13.2` 无边框桌面窗口拖动与八向缩放热修；产品源码相对 `0.12.7` 净减 `339` 物理行 / `322` 非空行 / `708` 个 `U8` 重复位置（`130,011 → 129,672`，`-0.2607%`）；SQLite Schema 维持 **`V19`** 零迁移。
 
 * **`v0.12.7`（正式协调发布版，`UI21`–`UI22`）**：`PortfolioPage.tsx` 风险阈值正式接入 `useFormDraft` reducer；`NewsLlmConfigForm` / `ProviderSettingsForm` 补齐晚到初值与请求序列保护；校验简/繁/英三语字典一致性（`1,865` 个键、零占位符差异）；修复 `test_alerts_and_backtest.py` 日期窗口依赖，并全仓统一升版至 **`0.12.7`**（SQLite Schema 维持 **`V19`** 零迁移）。
 * **`v0.12.1`–`v0.12.6`（正确性、异步一致性与体验打磨）**：统一组合账户范围与不可变导入快照、单映射涨跌色语义；行情/预测/事件研究/多语言全链路 `createRequestGuard` + `AbortSignal` 隔离；统一任务中心权威总数与三态关窗保护；命令面板键盘/鼠标/IME 同源；1179/1180px 滞回响应式布局与专注模式；五种引导态；双层 Canvas 图表分离绘制（静止悬停不重建底图）；采集预检修订锁；50 行语义导入表与 250 行日志窗口；组合流水下钻与可选金额遮蔽；预测来源/样本外口径与冻结回测 diff；新闻/事件研究跨页往返状态。
 * **`v0.11.1`–`v0.11.6`（零信任安全、`V19` 前向模拟台账与打包收口）**：纯静态 AST 扫描 + 显式 SHA-256 审批 + 独立子进程插件真沙箱、DNS Rebinding IP 固定 SSRF 防护、`MIE_VAULT_MASTER_KEY`、SQLite `V18 → V19` 追加式 `paper_*` 模拟台账与 `research_runs`、1D `open_to_open` 目标模式与 Wilder RSI/Sortino 口径对齐、`UnifiedJobsHub` 实时快照版本控制、默认简中懒加载 i18n、`ruff`/`mypy --strict` 清零、SHA-256 校验便携包构建器及只读加固 Docker Compose。
 * **更早 `v0.9.x` 里程碑**：密钥保险库（DPAPI/Keyring）、只读分享模式、PIN 锁、盘中 SSE 流、四类本地预警、事件研究、离线 `tfidf_svd`+FTS5 RRF 混合检索及 CVD 色盲友好主题详见 [`docs/UX_CHANGES_0.9.x.md`](docs/UX_CHANGES_0.9.x.md) 与 [`CHANGELOG.md`](CHANGELOG.md)。
 
-### `v0.12.7` 实测质量基线
+### `v0.13.9` 实测质量基线
 
 * **后端静态质检**：`ruff check config src desktop tests scripts --no-fix` 零错误通过；`mypy --strict --explicit-package-bases config src desktop` 完成 **236** 个源码文件严格类型校验零报错。
-* **离线回归测试**：`pytest tests/unit tests/security -m "not live" --no-cov -q --tb=short` → **503/503 项验证通过**（首轮 `502 passed, 1 failed` 系 `tests/unit/test_alerts_and_backtest.py` 硬编码日期 `2026-12-10` 在 `2026-12-30` 超出 20 天读取窗口，已改为相对当前 UTC 日期并复测 `20/20` 全过），1 处上游警告（`StarletteDeprecationWarning`）。*默认离线门禁排除 `live` 在线行情测试。*
-* **前端工程基线**：`npm run typecheck` 零报错、`vitest run` 共 **29** 个测试文件 **214** 项单测全部通过（`1.18s`）、`vite build` 与无内联脚本 CSP 巡检全部通过（`CSP_OK`，默认简中入口 7 项核心资源 gzip **`230,430` B** ≤ `235,000` B，余量 **`4,570` B**，`App.tsx` **379 行**）。
-* **桌面端、便携包与容器配置冒烟**：`python -m desktop --self-test`（`SELF_TEST_OK`）、`scripts/build_portable_release.py --dry-run`（`DRY_RUN_OK version=0.12.7`，零文件写入）与 `docker compose config --quiet`（`COMPOSE_CONFIG_OK`）全部通过。
+* **离线回归测试**：`pytest tests/unit tests/security -m "not live" --no-cov -q --tb=short` → **511/511 项通过**（`439.37s`），1 处上游警告（`StarletteDeprecationWarning`）。*默认离线门禁排除 `live` 在线行情测试。*
+* **前端工程基线**：`npm run typecheck` 零报错、`vitest run` 共 **33** 个测试文件 **244** 项单测全部通过（`10.50s`）、`vite build` 与无内联脚本 CSP 巡检全部通过（`CSP_OK`，默认简中入口 7 项核心资源 gzip **`230,302` B** ≤ `235,000` B，余量 **`4,698` B**，`App.tsx` **379 行**）。
+* **桌面端、旧库兼容、便携包与容器配置冒烟**：`python -m desktop --self-test`（`SELF_TEST_OK`）、隔离 `0.12.7 → 0.13.9（无缓存重启）→ 0.12.7` SQLite `V19` 往返校验（`SEED_OK` / `NEW_CYCLE_OK` / `ROLLBACK_OK`）、`scripts/build_portable_release.py --dry-run`（`DRY_RUN_OK version=0.13.9`，零文件写入）与 `docker compose config --quiet`（`COMPOSE_CONFIG_OK`）全部通过。*实机 GUI/WebView2、系统 DPI 缩放、读屏听测、便携包全量 ZIP 实打、Docker 容器启停与 `live` 在线测试未执行。*
 
 ---
 
@@ -475,8 +477,8 @@ assert pathlib.Path("web/dist/theme-init.js").exists()
 * **免责声明**：Market Insight Engine 仅为量化数据工程、本地账本记录与可视化研究工具。页面内一切行情计算、量化模型预测点/置信区间、新闻 AI 评分以及持仓健康简报**均不构成任何财务、税务、法律或投资建议**；使用者需对自身决策独立承担全部风险。
 * **关联技术文档**：
   * [README.md](README.md) — 英文主文档
-  * [UPGRADE.md](UPGRADE.md) — 从 `0.6.8` 原地升级至 `0.12.7`、备份与回退指南
-  * [CHANGELOG.md](CHANGELOG.md) — `v0.10.x`、`v0.11.x` 与 `v0.12.x`（`v0.12.7`）完整变更记录
+  * [UPGRADE.md](UPGRADE.md) — 从 `0.6.8` 原地升级至 `0.13.9`、备份与回退指南
+  * [CHANGELOG.md](CHANGELOG.md) — `v0.10.x`、`v0.11.x`、`v0.12.x` 与 `v0.13.x`（`v0.13.9`）完整变更记录
   * [docs/CUSTOM_MODEL_PLUGIN_SDK_CN.md](docs/CUSTOM_MODEL_PLUGIN_SDK_CN.md) — Python AST 安全审计插件与 ONNX 外部序列模型开发规范
   * [.env.example](.env.example) — 完整环境变量模板
   * [pyproject.toml](pyproject.toml) — 包元数据、脚本入口与质检参数配置
