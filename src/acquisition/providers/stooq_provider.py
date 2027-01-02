@@ -9,8 +9,7 @@ Finance is throttled, times out, or circuit-broken (`v0.9.9`).
 from __future__ import annotations
 
 import io
-import time
-from datetime import UTC, datetime
+from datetime import datetime
 
 import httpx
 import pandas as pd
@@ -111,20 +110,14 @@ class StooqProvider(BaseProvider):
         start: datetime,
         end: datetime,
     ) -> RawProviderResponse:
-        req_ts = datetime.now(UTC)
-        t0 = time.perf_counter()
+        resp_builder = self._begin_response(
+            symbol,
+            timeframe,
+            source_interface="stooq.csv",
+            volume_unit=VolumeUnit.SHARE,
+        )
         if timeframe != Timeframe.D1:
-            return RawProviderResponse(
-                symbol=symbol,
-                timeframe=timeframe,
-                raw_df=pd.DataFrame(),
-                raw_payload_text="",
-                source_id=self.provider_id,
-                source_interface="stooq.csv",
-                volume_unit=VolumeUnit.SHARE,
-                request_ts=req_ts,
-                response_ts=datetime.now(UTC),
-                latency_ms=(time.perf_counter() - t0) * 1000.0,
+            return resp_builder.build(
                 success=False,
                 error_message="StooqProvider supports 1d timeframe only.",
             )
@@ -145,46 +138,18 @@ class StooqProvider(BaseProvider):
                 raise RuntimeError(f"Stooq HTTP {resp.status_code}")
             df = parse_stooq_csv(resp.text)
             if df.empty:
-                return RawProviderResponse(
-                    symbol=symbol,
-                    timeframe=timeframe,
-                    raw_df=pd.DataFrame(),
-                    raw_payload_text=resp.text[:512],
-                    source_id=self.provider_id,
-                    source_interface="stooq.csv",
-                    volume_unit=VolumeUnit.SHARE,
-                    request_ts=req_ts,
-                    response_ts=datetime.now(UTC),
-                    latency_ms=(time.perf_counter() - t0) * 1000.0,
+                return resp_builder.build(
                     success=False,
+                    raw_payload_text=resp.text[:512],
                     error_message=f"Stooq returned empty data for {symbol} ({ticker}).",
                 )
-            return RawProviderResponse(
-                symbol=symbol,
-                timeframe=timeframe,
+            return resp_builder.build(
+                success=True,
                 raw_df=df,
                 raw_payload_text=df.to_json(orient="records", date_format="iso"),
-                source_id=self.provider_id,
-                source_interface="stooq.csv",
-                volume_unit=VolumeUnit.SHARE,
-                request_ts=req_ts,
-                response_ts=datetime.now(UTC),
-                latency_ms=(time.perf_counter() - t0) * 1000.0,
-                success=True,
-                error_message="",
             )
         except Exception as exc:
-            return RawProviderResponse(
-                symbol=symbol,
-                timeframe=timeframe,
-                raw_df=pd.DataFrame(),
-                raw_payload_text="",
-                source_id=self.provider_id,
-                source_interface="stooq.csv",
-                volume_unit=VolumeUnit.SHARE,
-                request_ts=req_ts,
-                response_ts=datetime.now(UTC),
-                latency_ms=(time.perf_counter() - t0) * 1000.0,
+            return resp_builder.build(
                 success=False,
                 error_message=sanitize_log_text(str(exc) or type(exc).__name__),
             )

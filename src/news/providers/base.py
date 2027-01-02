@@ -375,3 +375,101 @@ class BaseNewsProvider(ABC):
             return validate_news_article(article)
         except Exception:
             return None
+
+    def _require_api_key(self, api_key: str | None, label: str) -> str:
+        """Return a trimmed API key or raise `DataSourceUnavailableError`."""
+        clean_key = str(api_key or "").strip()
+        if not clean_key:
+            raise DataSourceUnavailableError(
+                self.provider_id,
+                f"{label} API key is not configured.",
+            )
+        return clean_key
+
+    def _start_collection(
+        self,
+        *,
+        since: datetime | None,
+        categories: list[NewsCategory] | None,
+        limit: int,
+        linker: SymbolMentionLinker | None,
+    ) -> _NewsArticleCollector:
+        return _NewsArticleCollector(
+            self,
+            since=since,
+            categories=categories,
+            limit=limit,
+            linker=linker,
+        )
+
+
+class _NewsArticleCollector:
+    """Per-call item validator, normalizer, category filter, and URL-hash deduper."""
+
+    def __init__(
+        self,
+        provider: BaseNewsProvider,
+        *,
+        since: datetime | None,
+        categories: list[NewsCategory] | None,
+        limit: int,
+        linker: SymbolMentionLinker | None,
+    ) -> None:
+        self._provider = provider
+        self._since = since
+        self._allowed_cats = set(categories) if categories else None
+        self._limit = limit
+        self._linker = linker
+        self._seen_hashes: set[str] = set()
+        self.articles: list[NewsArticle] = []
+
+    def add(
+        self,
+        item: Any,
+        *,
+        time_key: str,
+        title_key: str,
+        default_source: str,
+        summary_keys: tuple[str, ...] = ("summary",),
+        language: str = "en",
+        default_category: NewsCategory = "finance",
+        default_tier: SourceTier = "tier2_financial",
+        existing_symbols: Iterable[str] = (),
+    ) -> bool:
+        """Normalize and append one raw item; return True once `limit` is reached."""
+        if not isinstance(item, dict):
+            return False
+        pub_dt = parse_utc_datetime(item.get(time_key))
+        if pub_dt is None or (self._since is not None and pub_dt < self._since):
+            return False
+        title = str(item.get(title_key) or "").strip()
+        raw_url = str(item.get("url") or "").strip()
+        if not title or not raw_url:
+            return False
+        raw_summary: Any = ""
+        for key in summary_keys:
+            val = item.get(key)
+            if val:
+                raw_summary = val
+                break
+        article = self._provider._finalize_article(
+            title=title,
+            summary=clean_html_snippet(str(raw_summary or "")),
+            published_at=pub_dt,
+            source_name=str(item.get("source") or default_source).strip(),
+            raw_url=raw_url,
+            language=language,
+            default_category=default_category,
+            default_tier=default_tier,
+            existing_symbols=existing_symbols,
+            linker=self._linker,
+        )
+        if (
+            article is None
+            or (self._allowed_cats is not None and article.category not in self._allowed_cats)
+            or article.url_hash in self._seen_hashes
+        ):
+            return False
+        self._seen_hashes.add(article.url_hash)
+        self.articles.append(article)
+        return len(self.articles) >= self._limit

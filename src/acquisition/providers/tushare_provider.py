@@ -9,8 +9,7 @@ daily OHLCV (`daily`), adjustment factors (`adj_factor`), and catalog listing
 from __future__ import annotations
 
 import logging
-import time
-from datetime import UTC, datetime
+from datetime import datetime
 from typing import Any
 
 import httpx
@@ -133,35 +132,19 @@ class TushareProvider(BaseProvider):
         start: datetime,
         end: datetime,
     ) -> RawProviderResponse:
-        req_ts = datetime.now(UTC)
-        t0 = time.perf_counter()
+        resp_builder = self._begin_response(
+            symbol,
+            timeframe,
+            source_interface="tushare.daily",
+            volume_unit=VolumeUnit.LOT,
+        )
         if timeframe != Timeframe.D1:
-            return RawProviderResponse(
-                symbol=symbol,
-                timeframe=timeframe,
-                raw_df=pd.DataFrame(),
-                raw_payload_text="",
-                source_id=self.provider_id,
-                source_interface="tushare.daily",
-                volume_unit=VolumeUnit.LOT,
-                request_ts=req_ts,
-                response_ts=datetime.now(UTC),
-                latency_ms=(time.perf_counter() - t0) * 1000.0,
+            return resp_builder.build(
                 success=False,
                 error_message="TushareProvider supports 1d timeframe only.",
             )
         if not self._token:
-            return RawProviderResponse(
-                symbol=symbol,
-                timeframe=timeframe,
-                raw_df=pd.DataFrame(),
-                raw_payload_text="",
-                source_id=self.provider_id,
-                source_interface="tushare.daily",
-                volume_unit=VolumeUnit.LOT,
-                request_ts=req_ts,
-                response_ts=datetime.now(UTC),
-                latency_ms=(time.perf_counter() - t0) * 1000.0,
+            return resp_builder.build(
                 success=False,
                 error_message="Tushare token not configured.",
             )
@@ -183,18 +166,10 @@ class TushareProvider(BaseProvider):
                 fields="ts_code,trade_date,open,high,low,close,vol,amount",
             )
             if df.empty:
-                return RawProviderResponse(
-                    symbol=symbol,
-                    timeframe=timeframe,
-                    raw_df=pd.DataFrame(),
-                    raw_payload_text="[]",
-                    source_id=self.provider_id,
-                    source_interface=f"tushare.{api_name}",
-                    volume_unit=VolumeUnit.LOT,
-                    request_ts=req_ts,
-                    response_ts=datetime.now(UTC),
-                    latency_ms=(time.perf_counter() - t0) * 1000.0,
+                return resp_builder.build(
                     success=False,
+                    raw_payload_text="[]",
+                    source_interface=f"tushare.{api_name}",
                     error_message=f"Tushare returned empty bars for {symbol}.",
                 )
 
@@ -222,37 +197,16 @@ class TushareProvider(BaseProvider):
                 except Exception as adj_exc:
                     logger.debug("Optional adj_factor fetch skipped for %s: %s", symbol, adj_exc)
 
-            return RawProviderResponse(
-                symbol=symbol,
-                timeframe=timeframe,
+            return resp_builder.build(
+                success=not norm.empty,
                 raw_df=norm,
                 raw_payload_text=norm.to_json(orient="records", date_format="iso"),
-                source_id=self.provider_id,
                 source_interface=f"tushare.{api_name}",
-                volume_unit=VolumeUnit.LOT,
-                request_ts=req_ts,
-                response_ts=datetime.now(UTC),
-                latency_ms=(time.perf_counter() - t0) * 1000.0,
-                success=not norm.empty,
-                error_message="",
                 metadata=adj_meta,
             )
         except Exception as exc:
             err_msg = sanitize_log_text(str(exc) or type(exc).__name__)
-            return RawProviderResponse(
-                symbol=symbol,
-                timeframe=timeframe,
-                raw_df=pd.DataFrame(),
-                raw_payload_text="",
-                source_id=self.provider_id,
-                source_interface="tushare.daily",
-                volume_unit=VolumeUnit.LOT,
-                request_ts=req_ts,
-                response_ts=datetime.now(UTC),
-                latency_ms=(time.perf_counter() - t0) * 1000.0,
-                success=False,
-                error_message=err_msg,
-            )
+            return resp_builder.build(success=False, error_message=err_msg)
 
     async def fetch_security_list(self, market: Market) -> list[Security]:
         if market != Market.CN_A or not self._token:

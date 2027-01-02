@@ -1755,3 +1755,194 @@ def test_c02_news_shared_helpers_and_exchange_close_divergence(
     monkeypatch.setattr(pr_mod, "get_market_profile", lambda _r: mismatch_b)
     assert analyzer_mod._exchange_close_hm("YY") == (15, 0)
     assert pr_mod._exchange_close_hm("YY") == (14, 15)
+
+
+@pytest.mark.asyncio
+async def test_c07_news_adapters_key_guard_filtering_dedup_and_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C07: Verify shared key check and per-call collector preserve news adapter semantics."""
+    from core.exceptions import DataSourceUnavailableError
+    from news.providers import base as news_base
+
+    since = datetime(2026, 12, 6, 4, 0, tzinfo=UTC)
+    recent_ts = int(datetime(2026, 12, 6, 5, 0, tzinfo=UTC).timestamp())
+    linker = SymbolMentionLinker(include_builtin_seed=True)
+    attempts: dict[str, int] = {}
+    captured: list[tuple[str, dict[str, Any] | None, dict[str, str] | None]] = []
+
+    class _Resp:
+        def __init__(self, status: int, data: Any) -> None:
+            self.status_code = status
+            self._data = data
+            self.headers: dict[str, str] = {}
+
+        def json(self) -> Any:
+            return self._data
+
+        def raise_for_status(self) -> None:
+            if self.status_code >= 400:
+                raise RuntimeError(f"HTTP {self.status_code}")
+
+    async def _fake_send(_client: Any, _method: str, url: str, **kwargs: Any) -> Any:
+        captured.append((url, kwargs.get("params"), kwargs.get("headers")))
+        attempts[url] = attempts.get(url, 0) + 1
+        if "alphavantage" in url:
+            if attempts[url] == 1:
+                return _Resp(500, {})
+            return _Resp(
+                200,
+                {
+                    "feed": [
+                        "non-dict",
+                        {
+                            "title": "Bad time",
+                            "url": "https://reuters.com/bad",
+                            "time_published": "invalid",
+                        },
+                        {
+                            "title": "Too old",
+                            "url": "https://reuters.com/old",
+                            "time_published": "20261205T000000",
+                        },
+                        {
+                            "title": "",
+                            "url": "https://reuters.com/empty",
+                            "time_published": "20261206T053000",
+                        },
+                        {
+                            "title": "Fed holds rates",
+                            "summary": "<b>FOMC</b> update.",
+                            "source": "Bloomberg",
+                            "url": "https://www.bloomberg.com/fed-1",
+                            "time_published": "20261206T053000",
+                            "topics": [{"topic": "economy_macro"}],
+                            "ticker_sentiment": [{"ticker": "SPY"}, {"ticker": "CRYPTO:BTC"}],
+                        },
+                        {
+                            "title": "Fed holds rates dup",
+                            "summary": "dup",
+                            "source": "Bloomberg",
+                            "url": "https://www.bloomberg.com/fed-1",
+                            "time_published": "20261206T053100",
+                        },
+                        {
+                            "title": "OpenAI chips launch",
+                            "summary": "AI infra",
+                            "source": "Reuters",
+                            "url": "https://www.reuters.com/ai-1",
+                            "time_published": "20261206T060000",
+                            "topics": [{"topic": "technology"}],
+                            "ticker_sentiment": [{"ticker": "NVDA"}],
+                        },
+                        {
+                            "title": "Over limit",
+                            "summary": "ignored",
+                            "source": "Reuters",
+                            "url": "https://www.reuters.com/extra",
+                            "time_published": "20261206T061000",
+                        },
+                    ]
+                },
+            )
+        if "company-news" in url:
+            return _Resp(
+                200,
+                [
+                    {
+                        "headline": "NVIDIA unveils Blackwell Ultra AI inference stack",
+                        "summary": "Anthropic adopts GPU cluster.",
+                        "source": "CNBC",
+                        "url": "https://www.cnbc.com/nvda-1",
+                        "datetime": recent_ts,
+                        "related": "NVDA, AMD",
+                    },
+                    {
+                        "headline": "NVDA dup",
+                        "summary": "dup",
+                        "source": "CNBC",
+                        "url": "https://www.cnbc.com/nvda-1",
+                        "datetime": recent_ts + 10,
+                    },
+                    {"headline": "Missing url", "url": "", "datetime": recent_ts + 20},
+                    {
+                        "headline": "Macro bond yield update",
+                        "summary": "Treasury auction steady.",
+                        "source": "Reuters",
+                        "url": "https://www.reuters.com/bond-1",
+                        "datetime": recent_ts + 30,
+                    },
+                ],
+            )
+        return _Resp(
+            200,
+            {
+                "data": [
+                    "bad",
+                    {
+                        "title": "Apple silicon",
+                        "description": "",
+                        "snippet": "<p>Fallback snippet.</p>",
+                        "source": "",
+                        "url": "https://www.cnbc.com/aapl-1",
+                        "published_at": "2026-12-06T04:15:00Z",
+                        "language": "EN",
+                        "entities": [{"symbol": "AAPL"}],
+                    },
+                ]
+            },
+        )
+
+    async def _noop_sleep(_s: float) -> None:
+        return None
+
+    monkeypatch.setattr(news_base, "send_with_ssrf_redirect_guard", _fake_send)
+    monkeypatch.setattr(news_base.asyncio, "sleep", _noop_sleep)
+
+    for prov, label in (
+        (AlphaVantageNewsProvider(), "Alpha Vantage"),
+        (FinnhubNewsProvider(), "Finnhub"),
+        (MarketauxNewsProvider(), "Marketaux"),
+    ):
+        with pytest.raises(DataSourceUnavailableError) as exc_info:
+            await prov.fetch_news(api_key="   ")
+        assert f"{label} API key is not configured." in str(exc_info.value)
+
+    av_items = await AlphaVantageNewsProvider(max_retries=2).fetch_news(
+        symbols=["AAPL.US", "MSFT.US", "NVDA.US", "AMD.US", "TSM.US", "INTC.US"],
+        since=since,
+        limit=2,
+        api_key="synth_av_key",
+        linker=linker,
+    )
+    assert [a.title for a in av_items] == ["Fed holds rates", "OpenAI chips launch"]
+    assert av_items[0].category == "geopolitics"
+    assert av_items[0].related_symbols == ["SPY.US"]
+    assert attempts["https://www.alphavantage.co/query"] == 2
+    assert captured[0][1] is not None and captured[0][1]["tickers"] == "AAPL,MSFT,NVDA,AMD,TSM"
+
+    fh_items = await FinnhubNewsProvider().fetch_news(
+        symbols=["NVDA.US"],
+        categories=["ai"],
+        since=since,
+        limit=5,
+        api_key="synth_fh_key",
+        linker=linker,
+    )
+    assert [a.title for a in fh_items] == ["NVIDIA unveils Blackwell Ultra AI inference stack"]
+    assert "NVDA.US" in fh_items[0].related_symbols
+    assert "AMD" in fh_items[0].related_symbols
+    assert "ANT.US" in fh_items[0].related_symbols
+    assert captured[2][2] is not None and captured[2][2]["X-Finnhub-Token"] == "synth_fh_key"
+
+    mx_items = await MarketauxNewsProvider().fetch_news(
+        symbols=["AAPL.US"],
+        since=since,
+        limit=5,
+        api_key="synth_mx_key",
+        linker=linker,
+    )
+    assert len(mx_items) == 1
+    assert mx_items[0].summary == "Fallback snippet."
+    assert mx_items[0].source_name == "Marketaux"
+    assert mx_items[0].language == "en"

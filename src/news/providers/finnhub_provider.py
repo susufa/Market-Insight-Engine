@@ -13,14 +13,9 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from core.exceptions import DataSourceUnavailableError
 from news.entities import NewsArticle, NewsCategory
 from news.governance import SymbolMentionLinker
-from news.providers.base import (
-    BaseNewsProvider,
-    clean_html_snippet,
-    parse_utc_datetime,
-)
+from news.providers.base import BaseNewsProvider
 
 _FINNHUB_MARKET_NEWS_URL = "https://finnhub.io/api/v1/news"
 _FINNHUB_COMPANY_NEWS_URL = "https://finnhub.io/api/v1/company-news"
@@ -72,12 +67,7 @@ class FinnhubNewsProvider(BaseNewsProvider):
         proxy_url: str | None = None,
         linker: SymbolMentionLinker | None = None,
     ) -> list[NewsArticle]:
-        clean_key = str(api_key or "").strip()
-        if not clean_key:
-            raise DataSourceUnavailableError(
-                self.provider_id,
-                "Finnhub API key is not configured.",
-            )
+        clean_key = self._require_api_key(api_key, "Finnhub")
 
         headers = {"X-Finnhub-Token": clean_key}
         raw_items: list[tuple[dict[str, Any], tuple[str, ...]]] = []
@@ -117,21 +107,10 @@ class FinnhubNewsProvider(BaseNewsProvider):
                     if isinstance(item, dict):
                         raw_items.append((item, ()))
 
-        allowed_cats = set(categories) if categories else None
-        out: list[NewsArticle] = []
-        seen_hashes: set[str] = set()
+        collector = self._start_collection(
+            since=since, categories=categories, limit=limit, linker=linker
+        )
         for item, base_syms in raw_items:
-            pub_dt = parse_utc_datetime(item.get("datetime"))
-            if pub_dt is None:
-                continue
-            if since is not None and pub_dt < since:
-                continue
-            title = str(item.get("headline") or "").strip()
-            raw_url = str(item.get("url") or "").strip()
-            source_name = str(item.get("source") or "Finnhub").strip()
-            if not title or not raw_url:
-                continue
-            summary = clean_html_snippet(str(item.get("summary") or ""))
             related_raw = str(item.get("related") or "").strip()
             hint_syms = list(base_syms)
             if related_raw:
@@ -140,26 +119,12 @@ class FinnhubNewsProvider(BaseNewsProvider):
                     if cleaned_tok:
                         hint_syms.append(cleaned_tok)
 
-            article = self._finalize_article(
-                title=title,
-                summary=summary,
-                published_at=pub_dt,
-                source_name=source_name,
-                raw_url=raw_url,
-                language="en",
-                default_category="finance",
-                default_tier="tier2_financial",
+            if collector.add(
+                item,
+                time_key="datetime",
+                title_key="headline",
+                default_source="Finnhub",
                 existing_symbols=hint_syms,
-                linker=linker,
-            )
-            if article is None:
-                continue
-            if allowed_cats is not None and article.category not in allowed_cats:
-                continue
-            if article.url_hash in seen_hashes:
-                continue
-            seen_hashes.add(article.url_hash)
-            out.append(article)
-            if len(out) >= limit:
+            ):
                 break
-        return out
+        return collector.articles

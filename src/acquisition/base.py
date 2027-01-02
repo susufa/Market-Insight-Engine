@@ -6,9 +6,10 @@ Core abstractions, contracts, and data structures for modular data acquisition.
 
 from __future__ import annotations
 
+import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
 
@@ -62,6 +63,44 @@ class RawProviderResponse:
     metadata: dict[str, Any] = field(default_factory=dict)
 
 
+@dataclass(slots=True)
+class _RawResponseBuilder:
+    symbol: str
+    timeframe: Timeframe
+    source_id: str
+    source_interface: str
+    volume_unit: VolumeUnit
+    request_ts: datetime = field(default_factory=lambda: datetime.now(UTC))
+    started_at: float = field(default_factory=lambda: time.perf_counter())
+
+    def build(
+        self,
+        *,
+        success: bool,
+        raw_df: pd.DataFrame | None = None,
+        raw_payload_text: str = "",
+        error_message: str = "",
+        source_interface: str | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> RawProviderResponse:
+        iface = self.source_interface if source_interface is None else source_interface
+        return RawProviderResponse(
+            symbol=self.symbol,
+            timeframe=self.timeframe,
+            raw_df=pd.DataFrame() if raw_df is None else raw_df,
+            raw_payload_text=raw_payload_text,
+            source_id=self.source_id,
+            source_interface=iface,
+            volume_unit=self.volume_unit,
+            request_ts=self.request_ts,
+            response_ts=datetime.now(UTC),
+            latency_ms=(time.perf_counter() - self.started_at) * 1000.0,
+            success=success,
+            error_message=error_message,
+            metadata={} if metadata is None else metadata,
+        )
+
+
 class BaseProvider(ABC):
     """
     Abstract interface contract for all external and internal market data providers.
@@ -72,6 +111,22 @@ class BaseProvider(ABC):
     def provider_id(self) -> str:
         """Unique provider identifier (e.g. 'akshare', 'baostock', 'mock')."""
         pass
+
+    def _begin_response(
+        self,
+        symbol: str,
+        timeframe: Timeframe,
+        *,
+        source_interface: str,
+        volume_unit: VolumeUnit,
+    ) -> _RawResponseBuilder:
+        return _RawResponseBuilder(
+            symbol=symbol,
+            timeframe=timeframe,
+            source_id=self.provider_id,
+            source_interface=source_interface,
+            volume_unit=volume_unit,
+        )
 
     @property
     @abstractmethod

@@ -1706,3 +1706,199 @@ def test_vectorized_bar_normalizer_equivalence_and_10k_speed() -> None:
             start=base_dt,
             end=base_dt + timedelta(days=10),
         )
+
+
+@pytest.mark.asyncio
+async def test_c07_provider_response_builder_parity_and_invariants(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C07: Verify shared RawResponseBuilder preserves identity, timings, units, and redaction."""
+    import json
+
+    import httpx
+
+    from acquisition import base as acq_base
+    from acquisition.providers.custom_http_provider import CustomHttpProvider
+    from acquisition.providers.stooq_provider import StooqProvider
+    from acquisition.providers.tushare_provider import TushareProvider
+
+    ticks = [0]
+
+    class _FakeDt(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> datetime:
+            ticks[0] += 1
+            return datetime(2026, 12, 16, 10, 0, ticks[0], tzinfo=tz or UTC)
+
+    perf = [100.0]
+
+    def _perf() -> float:
+        perf[0] += 0.025
+        return perf[0]
+
+    monkeypatch.setattr(acq_base, "datetime", _FakeDt)
+    monkeypatch.setattr(acq_base.time, "perf_counter", _perf)
+    monkeypatch.setattr(
+        "core.network_proxy.resolve_and_validate_pinned_ips",
+        lambda url: (url, 443, ["93.184.216.34"], "example.com"),
+    )
+
+    start = datetime(2026, 12, 1, tzinfo=UTC)
+    end = datetime(2026, 12, 17, tzinfo=UTC)
+
+    # Stooq: success, empty, unsupported timeframe, HTTP 500, unsupported suffix.
+    stooq_csv = (
+        "Date,Open,High,Low,Close,Volume\n"
+        "2026-12-16,23000,23150,22900,23100,123456\n"
+    )
+    stooq_cases = [
+        ("TWII.TW", Timeframe.D1, httpx.Response(200, text=stooq_csv), True, "", 50.0),
+        (
+            "TWII.TW",
+            Timeframe.D1,
+            httpx.Response(200, text="No data"),
+            False,
+            "Stooq returned empty data for TWII.TW (^twii).",
+            50.0,
+        ),
+        (
+            "TWII.TW",
+            Timeframe.M5,
+            httpx.Response(200, text=""),
+            False,
+            "StooqProvider supports 1d timeframe only.",
+            25.0,
+        ),
+        (
+            "TWII.TW",
+            Timeframe.D1,
+            httpx.Response(500, text="boom"),
+            False,
+            "Stooq HTTP 500",
+            50.0,
+        ),
+        (
+            "00700.HK",
+            Timeframe.D1,
+            httpx.Response(200, text=""),
+            False,
+            "Unsupported Stooq symbol suffix for '00700.HK'.",
+            25.0,
+        ),
+    ]
+    for sym, tf, mock_resp, ok, err, expected_ms in stooq_cases:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _r, mr=mock_resp: mr)
+        ) as client:
+            r = await StooqProvider(client=client).fetch_raw_bars(sym, tf, start, end)
+        assert r.source_id == "stooq"
+        assert r.source_interface == "stooq.csv"
+        assert r.volume_unit == VolumeUnit.SHARE
+        assert r.success is ok
+        assert r.error_message == err
+        assert r.request_ts < r.response_ts
+        assert r.latency_ms == pytest.approx(expected_ms)
+        assert r.metadata == {}
+
+    # Custom HTTP: preserves custom.http on unsupported tf vs custom.{json|csv} otherwise.
+    def _custom_handler(req: httpx.Request) -> httpx.Response:
+        if "fmt=csv" in str(req.url):
+            return httpx.Response(200, text="t,o,h,l,c,v\n2026-12-16,10,12,9,11,500\n")
+        if "empty=1" in str(req.url):
+            return httpx.Response(200, json={"data": {"rows": []}})
+        if "badcol=1" in str(req.url):
+            return httpx.Response(200, json={"data": {"rows": [{"x": 1}]}})
+        row = {"t": "2026-12-16", "o": 1, "h": 2, "l": 1, "c": 2, "v": 10}
+        return httpx.Response(200, json={"data": {"rows": [row]}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_custom_handler)) as client:
+        fmap = {"date": "t", "open": "o", "high": "h", "low": "l", "close": "c", "volume": "v"}
+        cu_tf = await CustomHttpProvider(
+            url_template="https://example.com/b?s={symbol}",
+            response_format="json",
+            data_path="data.rows",
+            field_map=fmap,
+            client=client,
+        ).fetch_raw_bars("AAPL.US", Timeframe.M15, start, end)
+        assert cu_tf.source_interface == "custom.http"
+        assert not cu_tf.success
+
+        cu_ok = await CustomHttpProvider(
+            url_template="https://example.com/b?s={symbol}",
+            response_format="json",
+            data_path="data.rows",
+            field_map=fmap,
+            client=client,
+        ).fetch_raw_bars("AAPL.US", Timeframe.D1, start, end)
+        assert cu_ok.source_interface == "custom.json"
+        assert cu_ok.success and len(cu_ok.raw_df) == 1
+
+        cu_csv = await CustomHttpProvider(
+            url_template="https://example.com/b?fmt=csv&s={symbol}",
+            response_format="csv",
+            field_map=fmap,
+            client=client,
+        ).fetch_raw_bars("AAPL.US", Timeframe.D1, start, end)
+        assert cu_csv.source_interface == "custom.csv"
+        assert cu_csv.success and len(cu_csv.raw_df) == 1
+
+        cu_empty = await CustomHttpProvider(
+            url_template="https://example.com/b?empty=1&s={symbol}",
+            response_format="json",
+            data_path="data.rows",
+            field_map=fmap,
+            client=client,
+        ).fetch_raw_bars("AAPL.US", Timeframe.D1, start, end)
+        assert cu_empty.source_interface == "custom.json"
+        assert not cu_empty.success
+        assert cu_empty.raw_payload_text == '{"data":{"rows":[]}}'
+
+        cu_bad = await CustomHttpProvider(
+            url_template="https://example.com/b?badcol=1&s={symbol}",
+            response_format="json",
+            data_path="data.rows",
+            field_map=fmap,
+            client=client,
+        ).fetch_raw_bars("AAPL.US", Timeframe.D1, start, end)
+        assert "Mapped date column 't' missing" in cu_bad.error_message
+
+    # Tushare: equity daily + adj_factor meta, index empty, missing token, redacted API error.
+    def _ts_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content)
+        if body["params"].get("ts_code") == "000300.SH":
+            empty_data: dict[str, Any] = {"fields": [], "items": []}
+            return httpx.Response(200, json={"code": 0, "msg": "", "data": empty_data})
+        if body["params"].get("ts_code") == "600000.SH":
+            return httpx.Response(200, json={"code": -2001, "msg": "bad token=synth_ts_tok"})
+        if body["api_name"] == "adj_factor":
+            adj_data = {
+                "fields": ["ts_code", "trade_date", "adj_factor"],
+                "items": [["600519.SH", "20261216", 1.23]],
+            }
+            return httpx.Response(200, json={"code": 0, "msg": "", "data": adj_data})
+        bar_data = {
+            "fields": ["trade_date", "open", "high", "low", "close", "vol", "amount"],
+            "items": [["20261216", 1500, 1520, 1490, 1510, 12000, 18000]],
+        }
+        return httpx.Response(200, json={"code": 0, "msg": "", "data": bar_data})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_ts_handler)) as client:
+        ts = TushareProvider(token="synth_ts_tok", client=client)
+        r_ok = await ts.fetch_raw_bars("600519.SH", Timeframe.D1, start, end)
+        assert r_ok.success and r_ok.volume_unit == VolumeUnit.LOT
+        assert r_ok.source_interface == "tushare.daily"
+        assert r_ok.metadata == {"adj_factor_rows": 1}
+
+        r_idx = await ts.fetch_raw_bars("000300.SH", Timeframe.D1, start, end)
+        assert not r_idx.success and r_idx.source_interface == "tushare.index_daily"
+        assert r_idx.raw_payload_text == "[]"
+
+        r_err = await ts.fetch_raw_bars("600000.SH", Timeframe.D1, start, end)
+        assert not r_err.success and r_err.source_interface == "tushare.daily"
+        assert "synth_ts_tok" not in r_err.error_message
+        assert "***REDACTED***" in r_err.error_message
+
+        r_notok = await TushareProvider(token="", client=client).fetch_raw_bars(
+            "600519.SH", Timeframe.D1, start, end
+        )
+        assert not r_notok.success and r_notok.error_message == "Tushare token not configured."

@@ -9,14 +9,9 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
-from core.exceptions import DataSourceUnavailableError
 from news.entities import NewsArticle, NewsCategory
 from news.governance import SymbolMentionLinker
-from news.providers.base import (
-    BaseNewsProvider,
-    clean_html_snippet,
-    parse_utc_datetime,
-)
+from news.providers.base import BaseNewsProvider
 
 _MARKETAUX_ENDPOINT = "https://api.marketaux.com/v1/news/all"
 
@@ -58,12 +53,7 @@ class MarketauxNewsProvider(BaseNewsProvider):
         proxy_url: str | None = None,
         linker: SymbolMentionLinker | None = None,
     ) -> list[NewsArticle]:
-        clean_key = str(api_key or "").strip()
-        if not clean_key:
-            raise DataSourceUnavailableError(
-                self.provider_id,
-                "Marketaux API key is not configured.",
-            )
+        clean_key = self._require_api_key(api_key, "Marketaux")
 
         params: dict[str, Any] = {
             "api_token": clean_key,
@@ -86,27 +76,13 @@ class MarketauxNewsProvider(BaseNewsProvider):
         payload = resp.json()
         rows = payload.get("data", []) if isinstance(payload, dict) else []
 
-        allowed_cats = set(categories) if categories else None
-        out: list[NewsArticle] = []
-        seen_hashes: set[str] = set()
+        collector = self._start_collection(
+            since=since, categories=categories, limit=limit, linker=linker
+        )
 
         for item in rows:
             if not isinstance(item, dict):
                 continue
-            pub_dt = parse_utc_datetime(item.get("published_at"))
-            if pub_dt is None:
-                continue
-            if since is not None and pub_dt < since:
-                continue
-            title = str(item.get("title") or "").strip()
-            raw_url = str(item.get("url") or "").strip()
-            source_name = str(item.get("source") or "Marketaux").strip()
-            if not title or not raw_url:
-                continue
-            summary = clean_html_snippet(
-                str(item.get("description") or item.get("snippet") or "")
-            )
-
             hint_syms: list[str] = []
             for ent in item.get("entities") or []:
                 if isinstance(ent, dict):
@@ -114,26 +90,14 @@ class MarketauxNewsProvider(BaseNewsProvider):
                     if sym:
                         hint_syms.append(f"{sym}.US" if "." not in sym else sym)
 
-            article = self._finalize_article(
-                title=title,
-                summary=summary,
-                published_at=pub_dt,
-                source_name=source_name,
-                raw_url=raw_url,
+            if collector.add(
+                item,
+                time_key="published_at",
+                title_key="title",
+                default_source="Marketaux",
+                summary_keys=("description", "snippet"),
                 language=str(item.get("language") or "en").lower(),
-                default_category="finance",
-                default_tier="tier2_financial",
                 existing_symbols=hint_syms,
-                linker=linker,
-            )
-            if article is None:
-                continue
-            if allowed_cats is not None and article.category not in allowed_cats:
-                continue
-            if article.url_hash in seen_hashes:
-                continue
-            seen_hashes.add(article.url_hash)
-            out.append(article)
-            if len(out) >= limit:
+            ):
                 break
-        return out
+        return collector.articles

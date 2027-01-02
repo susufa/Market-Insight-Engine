@@ -13,8 +13,7 @@ from __future__ import annotations
 
 import io
 import json
-import time
-from datetime import UTC, datetime
+from datetime import datetime
 from typing import Any
 from urllib.parse import quote
 
@@ -167,20 +166,14 @@ class CustomHttpProvider(BaseProvider):
         start: datetime,
         end: datetime,
     ) -> RawProviderResponse:
-        req_ts = datetime.now(UTC)
-        t0 = time.perf_counter()
+        resp_builder = self._begin_response(
+            symbol,
+            timeframe,
+            source_interface="custom.http",
+            volume_unit=VolumeUnit.SHARE,
+        )
         if timeframe != Timeframe.D1:
-            return RawProviderResponse(
-                symbol=symbol,
-                timeframe=timeframe,
-                raw_df=pd.DataFrame(),
-                raw_payload_text="",
-                source_id=self.provider_id,
-                source_interface="custom.http",
-                volume_unit=VolumeUnit.SHARE,
-                request_ts=req_ts,
-                response_ts=datetime.now(UTC),
-                latency_ms=(time.perf_counter() - t0) * 1000.0,
+            return resp_builder.build(
                 success=False,
                 error_message="CustomHttpProvider supports 1d timeframe only.",
             )
@@ -199,47 +192,22 @@ class CustomHttpProvider(BaseProvider):
             text = resp.text
             df = self._parse_payload(text)
             if df.empty:
-                return RawProviderResponse(
-                    symbol=symbol,
-                    timeframe=timeframe,
-                    raw_df=pd.DataFrame(),
-                    raw_payload_text=text[:1024],
-                    source_id=self.provider_id,
-                    source_interface=f"custom.{self._response_format}",
-                    volume_unit=VolumeUnit.SHARE,
-                    request_ts=req_ts,
-                    response_ts=datetime.now(UTC),
-                    latency_ms=(time.perf_counter() - t0) * 1000.0,
+                return resp_builder.build(
                     success=False,
+                    raw_payload_text=text[:1024],
+                    source_interface=f"custom.{self._response_format}",
                     error_message=f"Custom endpoint returned empty rows for {symbol}.",
                 )
-            return RawProviderResponse(
-                symbol=symbol,
-                timeframe=timeframe,
+            return resp_builder.build(
+                success=True,
                 raw_df=df,
                 raw_payload_text=df.to_json(orient="records", date_format="iso"),
-                source_id=self.provider_id,
                 source_interface=f"custom.{self._response_format}",
-                volume_unit=VolumeUnit.SHARE,
-                request_ts=req_ts,
-                response_ts=datetime.now(UTC),
-                latency_ms=(time.perf_counter() - t0) * 1000.0,
-                success=True,
-                error_message="",
             )
         except Exception as exc:
-            return RawProviderResponse(
-                symbol=symbol,
-                timeframe=timeframe,
-                raw_df=pd.DataFrame(),
-                raw_payload_text="",
-                source_id=self.provider_id,
-                source_interface=f"custom.{self._response_format}",
-                volume_unit=VolumeUnit.SHARE,
-                request_ts=req_ts,
-                response_ts=datetime.now(UTC),
-                latency_ms=(time.perf_counter() - t0) * 1000.0,
+            return resp_builder.build(
                 success=False,
+                source_interface=f"custom.{self._response_format}",
                 error_message=sanitize_log_text(str(exc) or type(exc).__name__),
             )
 

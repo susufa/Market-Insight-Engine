@@ -12,11 +12,7 @@ from typing import Any
 from core.exceptions import DataSourceRateLimitError, DataSourceUnavailableError
 from news.entities import NewsArticle, NewsCategory
 from news.governance import SymbolMentionLinker
-from news.providers.base import (
-    BaseNewsProvider,
-    clean_html_snippet,
-    parse_utc_datetime,
-)
+from news.providers.base import BaseNewsProvider
 
 _AV_ENDPOINT = "https://www.alphavantage.co/query"
 
@@ -58,12 +54,7 @@ class AlphaVantageNewsProvider(BaseNewsProvider):
         proxy_url: str | None = None,
         linker: SymbolMentionLinker | None = None,
     ) -> list[NewsArticle]:
-        clean_key = str(api_key or "").strip()
-        if not clean_key:
-            raise DataSourceUnavailableError(
-                self.provider_id,
-                "Alpha Vantage API key is not configured.",
-            )
+        clean_key = self._require_api_key(api_key, "Alpha Vantage")
 
         params: dict[str, Any] = {
             "function": "NEWS_SENTIMENT",
@@ -100,25 +91,13 @@ class AlphaVantageNewsProvider(BaseNewsProvider):
             raise DataSourceUnavailableError(self.provider_id, str(payload["Error Message"]))
 
         feed = payload.get("feed", []) if isinstance(payload, dict) else []
-        allowed_cats = set(categories) if categories else None
-        out: list[NewsArticle] = []
-        seen_hashes: set[str] = set()
+        collector = self._start_collection(
+            since=since, categories=categories, limit=limit, linker=linker
+        )
 
         for item in feed:
             if not isinstance(item, dict):
                 continue
-            pub_dt = parse_utc_datetime(item.get("time_published"))
-            if pub_dt is None:
-                continue
-            if since is not None and pub_dt < since:
-                continue
-            title = str(item.get("title") or "").strip()
-            raw_url = str(item.get("url") or "").strip()
-            source_name = str(item.get("source") or "Alpha Vantage").strip()
-            if not title or not raw_url:
-                continue
-            summary = clean_html_snippet(str(item.get("summary") or ""))
-
             hint_syms: list[str] = []
             for ts_item in item.get("ticker_sentiment") or []:
                 if isinstance(ts_item, dict):
@@ -137,26 +116,13 @@ class AlphaVantageNewsProvider(BaseNewsProvider):
             elif any("technology" in t for t in topics_list):
                 default_cat = "ai"
 
-            article = self._finalize_article(
-                title=title,
-                summary=summary,
-                published_at=pub_dt,
-                source_name=source_name,
-                raw_url=raw_url,
-                language="en",
+            if collector.add(
+                item,
+                time_key="time_published",
+                title_key="title",
+                default_source="Alpha Vantage",
                 default_category=default_cat,
-                default_tier="tier2_financial",
                 existing_symbols=hint_syms,
-                linker=linker,
-            )
-            if article is None:
-                continue
-            if allowed_cats is not None and article.category not in allowed_cats:
-                continue
-            if article.url_hash in seen_hashes:
-                continue
-            seen_hashes.add(article.url_hash)
-            out.append(article)
-            if len(out) >= limit:
+            ):
                 break
-        return out
+        return collector.articles
