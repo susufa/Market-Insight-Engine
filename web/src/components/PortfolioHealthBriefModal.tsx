@@ -50,10 +50,12 @@ export const PortfolioHealthBriefModal: React.FC<PortfolioHealthBriefModalProps>
   const [brief, setBrief] = useState<PortfolioHealthBriefResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<FriendlyError | null>(null);
+  const requestSeqRef = useRef(0);
   const showProgress = useDelayedLoading(loading, 250, 280);
 
   const loadBrief = useCallback(
     async (force = false) => {
+      const seq = ++requestSeqRef.current;
       setLoading(true);
       setError(null);
       try {
@@ -64,11 +66,15 @@ export const PortfolioHealthBriefModal: React.FC<PortfolioHealthBriefModalProps>
           force,
           language: locale,
         });
+        if (seq !== requestSeqRef.current) return;
         setBrief(res);
       } catch (err) {
+        if (seq !== requestSeqRef.current) return;
         setError(parseApiError(err, locale));
       } finally {
-        setLoading(false);
+        if (seq === requestSeqRef.current) {
+          setLoading(false);
+        }
       }
     },
     [accountId, baseCurrency, locale],
@@ -76,8 +82,10 @@ export const PortfolioHealthBriefModal: React.FC<PortfolioHealthBriefModalProps>
 
   useEffect(() => {
     if (!isOpen) {
+      requestSeqRef.current += 1;
       setBrief(null);
       setError(null);
+      setLoading(false);
       return;
     }
     if (!hasCloudLlmReady) {

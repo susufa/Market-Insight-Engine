@@ -454,6 +454,11 @@ def assemble_embedded_python(
     embed_target.mkdir(parents=True, exist_ok=True)
 
     with zipfile.ZipFile(embed_zip, "r") as zf:
+        root_resolved = embed_target.resolve()
+        for info in zf.infolist():
+            member_path = (embed_target / info.filename).resolve()
+            if member_path != root_resolved and root_resolved not in member_path.parents:
+                raise RuntimeError(f"Unsafe path in embeddable ZIP archive: {info.filename}")
         zf.extractall(embed_target)
 
     # Configure python<XY>._pth so embeddable Python resolves external APP_ROOT & APP_ROOT/src
@@ -570,6 +575,7 @@ def _resolve_embed_zip(
     skip_download: bool,
     dry_run: bool,
     cache_build: Path,
+    allow_unverified_embed: bool = False,
 ) -> Path | None:
     if explicit_path is not None:
         resolved = explicit_path.expanduser().resolve()
@@ -577,7 +583,9 @@ def _resolve_embed_zip(
             raise FileNotFoundError(f"Provided --python-embed-zip not found: {resolved}")
         inferred = _infer_embed_version(resolved, PYTHON_EMBED_VERSION)
         if not dry_run:
-            verify_embed_zip_sha256(resolved, inferred, require_pinned=False)
+            verify_embed_zip_sha256(
+                resolved, inferred, require_pinned=not allow_unverified_embed
+            )
         return resolved
 
     cached = cache_build / f"python-{PYTHON_EMBED_VERSION}-embed-amd64.zip"
@@ -654,6 +662,7 @@ def run_build(
     skip_frontend_build: bool = False,
     skip_embed_download: bool = False,
     python_embed_zip: Path | None = None,
+    allow_unverified_embed: bool = False,
     dry_run: bool = False,
     output_dir: Path | None = None,
     install_root_launcher: bool = True,
@@ -700,6 +709,7 @@ def run_build(
         skip_download=skip_embed_download,
         dry_run=dry_run,
         cache_build=cache_build,
+        allow_unverified_embed=allow_unverified_embed,
     )
 
     plan = BuildPlan(
@@ -829,6 +839,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--skip-frontend-build", action="store_true")
     parser.add_argument("--skip-embed-download", action="store_true")
     parser.add_argument("--python-embed-zip", type=Path, default=None)
+    parser.add_argument("--allow-unverified-embed", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--launcher-only", action="store_true")
     parser.add_argument("--no-root-launcher", action="store_true")
@@ -842,6 +853,7 @@ def main(argv: list[str] | None = None) -> int:
         skip_frontend_build=bool(args.skip_frontend_build),
         skip_embed_download=bool(args.skip_embed_download),
         python_embed_zip=args.python_embed_zip,
+        allow_unverified_embed=bool(args.allow_unverified_embed),
         dry_run=bool(args.dry_run),
         install_root_launcher=not bool(args.no_root_launcher),
         launcher_only=bool(args.launcher_only),

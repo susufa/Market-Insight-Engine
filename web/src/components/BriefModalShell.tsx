@@ -25,7 +25,7 @@ export interface BriefModalShellProps {
 const BACKDROP_STYLE: React.CSSProperties = {
   position: 'fixed',
   inset: 0,
-  zIndex: 1200,
+  zIndex: 1250,
   display: 'flex',
   alignItems: 'center',
   justifyContent: 'center',

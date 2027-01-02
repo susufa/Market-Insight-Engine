@@ -538,7 +538,12 @@ def test_begin_native_window_drag_uses_nonblocking_postmessage(
 
     calls: list[tuple[Any, ...]] = []
 
+    left_down = True
+
     class _FakeUser32:
+        def GetAsyncKeyState(self, _vk: int) -> int:
+            return 0x8000 if left_down else 0
+
         def ReleaseCapture(self) -> int:
             calls.append(("ReleaseCapture",))
             return 1
@@ -556,6 +561,10 @@ def test_begin_native_window_drag_uses_nonblocking_postmessage(
         ("ReleaseCapture",),
         ("PostMessageW", 7788, _WM_NCLBUTTONDOWN, _HTCAPTION, 0),
     ]
+    calls.clear()
+    left_down = False
+    assert begin_native_window_drag(7788) is False
+    assert calls == []
 
 
 def test_js_api_multimonitor_maximize_drag_restore_and_sync(

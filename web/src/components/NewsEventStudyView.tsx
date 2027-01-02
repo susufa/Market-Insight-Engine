@@ -359,77 +359,78 @@ export const NewsEventStudyView: React.FC<NewsEventStudyViewProps> = ({
     const { ctx, w, h, colors } = ready;
     const { surfaceBg, lineCol, inkCol, inkMuted, accent, upCol, downCol } = colors;
 
-    ctx.fillStyle = surfaceBg;
-    ctx.fillRect(0, 0, w, h);
+    try {
+      ctx.fillStyle = surfaceBg;
+      ctx.fillRect(0, 0, w, h);
 
-    if (windows.length === 0) {
-      ctx.restore();
-      return;
-    }
-
-    const padL = 56;
-    const padR = 20;
-    const padT = 36;
-    const padB = 34;
-    const plotW = Math.max(40, w - padL - padR);
-    const plotH = Math.max(40, h - padT - padB);
-
-    const vals = windows.map((item) => item.mean_car_pct);
-    const absMax = Math.max(1.0, ...vals.map((v) => Math.abs(v))) * 1.25;
-    const yZero = padT + plotH * 0.5;
-    const yOf = (val: number) => yZero - (val / absMax) * (plotH * 0.48);
-
-    // Grid & zero axis
-    ctx.strokeStyle = lineCol;
-    ctx.lineWidth = 1;
-    ctx.font = '11px "JetBrains Mono", monospace';
-    for (const tick of [absMax, 0, -absMax]) {
-      const y = yOf(tick);
-      ctx.beginPath();
-      ctx.moveTo(padL, y);
-      ctx.lineTo(w - padR, y);
-      ctx.stroke();
-      ctx.fillStyle = inkMuted;
-      ctx.fillText(`${tick > 0 ? '+' : ''}${tick.toFixed(1)}%`, 4, y + 4);
-    }
-
-    const slotW = plotW / windows.length;
-    const barW = Math.max(24, Math.min(64, slotW * 0.46));
-
-    windows.forEach((item, i) => {
-      const cx = padL + slotW * (i + 0.5);
-      const val = item.mean_car_pct;
-      const yVal = yOf(val);
-      const barTop = Math.min(yZero, yVal);
-      const barH = Math.max(3, Math.abs(yZero - yVal));
-      const isSelected = item.window === activeWindow;
-      const fillCol = val > 0 ? upCol : val < 0 ? downCol : inkMuted;
-
-      ctx.fillStyle = fillCol;
-      ctx.fillRect(cx - barW / 2, barTop, barW, barH);
-
-      if (isSelected) {
-        ctx.strokeStyle = accent;
-        ctx.lineWidth = 2;
-        ctx.strokeRect(cx - barW / 2 - 2, barTop - 2, barW + 4, barH + 4);
+      if (windows.length === 0) {
+        return;
       }
 
-      // Value + significance stars
-      const lbl = `${val >= 0 ? '+' : ''}${val.toFixed(2)}%${sigStars(item.sig_level)}`;
-      ctx.fillStyle = inkCol;
-      ctx.font = 'bold 11px "JetBrains Mono", monospace';
-      const lblY = val >= 0 ? Math.max(16, barTop - 6) : Math.min(padT + plotH - 4, barTop + barH + 14);
-      ctx.fillText(lbl, cx - lbl.length * 3.3, lblY);
+      const padL = 56;
+      const padR = 20;
+      const padT = 36;
+      const padB = 34;
+      const plotW = Math.max(40, w - padL - padR);
+      const plotH = Math.max(40, h - padT - padB);
 
-      // X-axis label
-      const winMeta = WINDOWS.find((wItem) => wItem.key === item.window);
-      const winLbl = `${winMeta?.label ?? item.window} (n=${item.sample_count})`;
-      ctx.fillStyle = isSelected ? inkCol : inkMuted;
+      const vals = windows.map((item) => item.mean_car_pct).filter((v) => Number.isFinite(v));
+      const absMax = Math.max(1.0, ...vals.map((v) => Math.abs(v))) * 1.25;
+      const yZero = padT + plotH * 0.5;
+      const yOf = (val: number) => yZero - (val / absMax) * (plotH * 0.48);
+
+      // Grid & zero axis
+      ctx.strokeStyle = lineCol;
+      ctx.lineWidth = 1;
       ctx.font = '11px "JetBrains Mono", monospace';
-      ctx.fillText(winLbl, cx - winLbl.length * 3.1, h - 10);
-    });
+      for (const tick of [absMax, 0, -absMax]) {
+        const y = yOf(tick);
+        ctx.beginPath();
+        ctx.moveTo(padL, y);
+        ctx.lineTo(w - padR, y);
+        ctx.stroke();
+        ctx.fillStyle = inkMuted;
+        ctx.fillText(`${tick > 0 ? '+' : ''}${tick.toFixed(1)}%`, 4, y + 4);
+      }
 
-    ctx.restore();
+      const slotW = plotW / windows.length;
+      const barW = Math.max(24, Math.min(64, slotW * 0.46));
+
+      windows.forEach((item, i) => {
+        const cx = padL + slotW * (i + 0.5);
+        const val = Number.isFinite(item.mean_car_pct) ? item.mean_car_pct : 0;
+        const yVal = yOf(val);
+        const barTop = Math.min(yZero, yVal);
+        const barH = Math.max(3, Math.abs(yZero - yVal));
+        const isSelected = item.window === activeWindow;
+        const fillCol = val > 0 ? upCol : val < 0 ? downCol : inkMuted;
+
+        ctx.fillStyle = fillCol;
+        ctx.fillRect(cx - barW / 2, barTop, barW, barH);
+
+        if (isSelected) {
+          ctx.strokeStyle = accent;
+          ctx.lineWidth = 2;
+          ctx.strokeRect(cx - barW / 2 - 2, barTop - 2, barW + 4, barH + 4);
+        }
+
+        // Value + significance stars
+        const lbl = `${val >= 0 ? '+' : ''}${val.toFixed(2)}%${sigStars(item.sig_level)}`;
+        ctx.fillStyle = inkCol;
+        ctx.font = 'bold 11px "JetBrains Mono", monospace';
+        const lblY = val >= 0 ? Math.max(16, barTop - 6) : Math.min(padT + plotH - 4, barTop + barH + 14);
+        ctx.fillText(lbl, cx - lbl.length * 3.3, lblY);
+
+        // X-axis label
+        const winMeta = WINDOWS.find((wItem) => wItem.key === item.window);
+        const winLbl = `${winMeta?.label ?? item.window} (n=${item.sample_count})`;
+        ctx.fillStyle = isSelected ? inkCol : inkMuted;
+        ctx.font = '11px "JetBrains Mono", monospace';
+        ctx.fillText(winLbl, cx - winLbl.length * 3.1, h - 10);
+      });
+    } finally {
+      ctx.restore();
+    }
   }, [data, activeWindow, stageSize.width, stageSize.height]);
 
   const canvasAria = useMemo(() => {

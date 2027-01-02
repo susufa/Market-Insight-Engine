@@ -45,11 +45,13 @@ export const NewsBriefModal: React.FC<NewsBriefModalProps> = ({
   const [brief, setBrief] = useState<NewsBriefResult | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<FriendlyError | null>(null);
+  const requestSeqRef = useRef(0);
 
   const showProgress = useDelayedLoading(loading, 250, 280);
 
   const loadBrief = useCallback(
     async (force = false) => {
+      const seq = ++requestSeqRef.current;
       setLoading(true);
       setError(null);
       try {
@@ -59,18 +61,28 @@ export const NewsBriefModal: React.FC<NewsBriefModalProps> = ({
           force,
           language: locale,
         });
+        if (seq !== requestSeqRef.current) return;
         setBrief(res);
       } catch (err) {
+        if (seq !== requestSeqRef.current) return;
         setError(parseApiError(err, locale));
       } finally {
-        setLoading(false);
+        if (seq === requestSeqRef.current) {
+          setLoading(false);
+        }
       }
     },
     [scope, watchlistSymbols, hours, locale],
   );
 
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen) {
+      requestSeqRef.current += 1;
+      setBrief(null);
+      setError(null);
+      setLoading(false);
+      return;
+    }
     if (!hasCloudLlmReady) return;
     void loadBrief(false);
   }, [isOpen, hasCloudLlmReady, loadBrief]);

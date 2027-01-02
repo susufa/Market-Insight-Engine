@@ -20,6 +20,7 @@ import {
   throwApiError,
   SSE_BACKOFF_SCHEDULE_MS,
   createSseSubscription,
+  isTerminalSseError,
   MARKET_BASE,
   ANALYSIS_BASE,
 } from './client';
@@ -413,6 +414,13 @@ export function subscribeMarketStream(
   qs.set('include_alerts', String(params.include_alerts ?? true));
   if (params.interval_ms) qs.set('interval_ms', String(params.interval_ms));
 
+  let released = false;
+  const releaseActive = () => {
+    if (released) return;
+    released = true;
+    _sharedStreamActiveCount = Math.max(0, _sharedStreamActiveCount - 1);
+  };
+
   const unsubscribe = createSseSubscription<unknown>({
     url: `${MARKET_BASE}/stream?${qs.toString()}`,
     reconnect: true,
@@ -421,6 +429,11 @@ export function subscribeMarketStream(
     onStatus: (state) => {
       handlers.onStatus?.(state);
       emitSharedMarketStatus(state);
+    },
+    onError: (err) => {
+      if (isTerminalSseError(err)) {
+        releaseActive();
+      }
     },
     onEvent: (eventName, parsed) => {
       if (eventName === 'quote_delta') {
@@ -444,7 +457,7 @@ export function subscribeMarketStream(
   });
 
   return () => {
-    _sharedStreamActiveCount = Math.max(0, _sharedStreamActiveCount - 1);
+    releaseActive();
     unsubscribe();
   };
 }

@@ -746,6 +746,7 @@ def isolated_env(
     monkeypatch.setenv("MIE_ENV", "development")
     monkeypatch.setenv("MIE_DATA_ROOT", str(data_root))
     monkeypatch.setenv("MIE_CACHE_ROOT", str(cache_root))
+    monkeypatch.setenv("MIE_STORAGE_IO_PROFILE", "ssd")
     monkeypatch.setenv("MIE_API_TOKEN", _HOTFIX_TOKEN)
     get_settings.cache_clear()
     reset_ephemeral_tokens_cache()

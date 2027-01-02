@@ -21,6 +21,7 @@ from typing import Any
 from desktop.display import (
     RESIZE_DIRECTIONS,
     WindowGeometry,
+    _configure_user32_signatures,
     _extract_hwnd,
     begin_native_window_drag,
     clamp_rect_to_monitors,
@@ -30,10 +31,12 @@ from desktop.display import (
     detect_monitor_metrics_for_hwnd,
     detect_primary_monitor_metrics,
     dispatch_window_ui_thread,
+    ensure_frameless_taskbar_style,
     enum_monitor_work_rects,
     get_cursor_pos_physical,
     get_window_rect_physical,
     is_left_mouse_button_down,
+    is_window_iconic,
     is_window_zoomed,
     resolve_root_hwnd,
     set_window_pos_physical,
@@ -195,9 +198,14 @@ class JsApi:
             if "resizable" in prefs:
                 self._persisted_state.resizable = bool(prefs["resizable"])
                 win = self._window
-                if win is not None and not self._persisted_state.resizable:
-                    with contextlib.suppress(Exception):
-                        strip_resizable_frame(win)
+                if win is not None:
+                    if not self._persisted_state.resizable:
+                        self._cancel_active_resize_locked()
+                        with contextlib.suppress(Exception):
+                            strip_resizable_frame(win)
+                    else:
+                        with contextlib.suppress(Exception):
+                            ensure_frameless_taskbar_style(win)
             self._persist_locked()
             return {
                 "ok": True,
@@ -209,6 +217,7 @@ class JsApi:
     def apply_window_preset(self, preset: str) -> dict[str, Any]:
         """Resize and center the window to a named size preset (`compact`/`standard`/`large`)."""
         with self._state_lock:
+            self._cancel_active_resize_locked()
             win = self._window
             hwnd = _extract_hwnd(win)
             metrics = (
@@ -272,6 +281,7 @@ class JsApi:
 
                 with contextlib.suppress(Exception):
                     user32 = ctypes.windll.user32
+                    _configure_user32_signatures(user32)
                     is_iconic = bool(user32.IsIconic(hwnd))
                     user32.ShowWindow(hwnd, 9 if is_iconic else 5)
                     user32.SetForegroundWindow(hwnd)
@@ -412,14 +422,15 @@ class JsApi:
             hwnd = _extract_hwnd(win)
             if hwnd <= 0:
                 return {"ok": False, "reason": "no_hwnd"}
+            if is_window_iconic(hwnd) or is_window_zoomed(hwnd):
+                return {"ok": False, "reason": "resize_disabled"}
             start_rect = get_window_rect_physical(hwnd)
             start_cursor = get_cursor_pos_physical()
             if start_rect is None or start_cursor is None:
                 return {"ok": False, "reason": "geometry_unavailable"}
             metrics = detect_monitor_metrics_for_hwnd(hwnd)
-            eff_dpi = max(0.75, float(metrics.dpi_scale))
-            min_w = max(640, int(round(MIN_WINDOW_WIDTH * eff_dpi)))
-            min_h = max(420, int(round(MIN_WINDOW_HEIGHT * eff_dpi)))
+            min_w = min(metrics.work_width, MIN_WINDOW_WIDTH)
+            min_h = min(metrics.work_height, MIN_WINDOW_HEIGHT)
             self._cancel_active_resize_locked()
             stop_ev = threading.Event()
             self._resize_stop = stop_ev
@@ -439,23 +450,32 @@ class JsApi:
                             norm_dir,
                             min_width=min_w,
                             min_height=min_h,
+                            work_top=metrics.work_y,
                         )
                         if next_rect != last_rect:
+                            if stop_ev.is_set():
+                                break
                             nx, ny, nw, nh = next_rect
-                            set_window_pos_physical(hwnd, nx, ny, nw, nh)
+                            if not set_window_pos_physical(hwnd, nx, ny, nw, nh):
+                                break
                             last_rect = next_rect
                     time.sleep(0.008)
             finally:
                 with self._state_lock:
-                    if self._resize_stop is stop_ev:
+                    is_active = self._resize_stop is stop_ev
+                    if is_active:
                         self._resize_stop = None
                     if (
-                        not self._closing
+                        is_active
+                        and not stop_ev.is_set()
+                        and not self._closing
                         and not self._is_maximized
+                        and last_rect != start_rect
                         and last_rect[0] > -16000
                         and last_rect[1] > -16000
                     ):
                         self._restore_geometry = last_rect
+                        self._persisted_state.size_preset = "custom"
                         self._persist_locked()
 
         threading.Thread(
@@ -478,7 +498,9 @@ class JsApi:
             self._cancel_active_resize_locked()
             win = self._window
             hwnd = _extract_hwnd(win)
-            if self._is_maximized:
+            if hwnd > 0 and is_window_iconic(hwnd):
+                return {"ok": False, "is_maximized": self._is_maximized}
+            if self._is_maximized or (hwnd > 0 and is_window_zoomed(hwnd)):
                 rx, ry, rw, rh = self._restore_geometry or self._fallback_restore_rect()
                 metrics = (
                     detect_monitor_metrics_for_hwnd(hwnd)
@@ -531,6 +553,8 @@ class JsApi:
         with self._state_lock:
             hwnd = _extract_hwnd(self._window)
             if hwnd > 0:
+                if is_window_iconic(hwnd):
+                    return {"ok": True, "is_maximized": self._is_maximized}
                 zoomed = is_window_zoomed(hwnd)
                 rect = get_window_rect_physical(hwnd)
                 metrics = detect_monitor_metrics_for_hwnd(hwnd)

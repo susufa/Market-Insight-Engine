@@ -329,35 +329,43 @@ class CompositeStorageEngine(CompositeMaintenanceMixin, BaseStorageEngine, Marke
         file_hash = write_res.sha256_hash
         file_path = write_res.final_path
 
-        existing_start, existing_end = await self.sqlite.get_coverage(symbol, timeframe)
         batch_start = min(b.ts for b in bars)
         batch_end = max(b.ts for b in bars)
-        merged_start = (
-            min(existing_start, batch_start) if existing_start is not None else batch_start
-        )
-        merged_end = max(existing_end, batch_end) if existing_end is not None else batch_end
-
-        if overwrite_existing:
-            total_rows = int(getattr(write_res, "total_rows", 0) or new_rows_count)
-            if total_rows <= 0:
-                prior = await self.sqlite.get_coverage_row_count(symbol, timeframe)
-                total_rows = prior if prior > 0 else new_rows_count
-        else:
-            prior = await self.sqlite.get_coverage_row_count(symbol, timeframe)
-            total_rows = prior + new_rows_count if prior > 0 else new_rows_count
-
         async with self.sqlite.batch_transaction():
             if not getattr(write_res, "no_op", False) and file_hash:
-                await self.sqlite.update_coverage(
-                    symbol=symbol,
-                    timeframe=timeframe,
-                    start_date=merged_start,
-                    end_date=merged_end,
-                    row_count=total_rows,
-                    file_path=file_path,
-                    file_hash=file_hash,
-                    quality_status="PASS",
+                from storage.parquet_manager import infer_market_from_symbol  # noqa: PLC0415
+                from storage.sqlite.connection import (  # noqa: PLC0415
+                    BAR_COVERAGE_DELTA_UPSERT_SQL,
+                    BAR_COVERAGE_UPSERT_SQL,
                 )
+
+                cov_sql = (
+                    BAR_COVERAGE_UPSERT_SQL
+                    if overwrite_existing
+                    else BAR_COVERAGE_DELTA_UPSERT_SQL
+                )
+                row_val = (
+                    max(new_rows_count, int(getattr(write_res, "total_rows", 0) or 0))
+                    if overwrite_existing
+                    else new_rows_count
+                )
+                await self.sqlite.conn.execute(
+                    cov_sql,
+                    (
+                        symbol,
+                        timeframe.value,
+                        infer_market_from_symbol(symbol).value,
+                        batch_start.isoformat(),
+                        batch_end.isoformat(),
+                        int(row_val),
+                        str(file_path),
+                        file_hash,
+                        "PASS",
+                        datetime.now(UTC).isoformat(),
+                    ),
+                )
+                self.sqlite.read_cache.invalidate_prefix(CACHE_PREFIX_OVERVIEW)
+                self.sqlite.read_cache.invalidate_prefix(CACHE_PREFIX_STORAGE)
             if write_res.revision is not None:
                 await self.sqlite.insert_data_revision_record(write_res.revision)
 

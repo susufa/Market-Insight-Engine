@@ -157,57 +157,71 @@ export async function readSseStream(
     onEvent: (eventName: string, parsed: unknown, raw: string) => boolean | void;
   },
 ): Promise<boolean> {
+  if (options.isStopped?.() || options.signal.aborted) return false;
   const reader = body.getReader();
   const decoder = new TextDecoder('utf-8');
   const crlfMode = options.crlfMode ?? 'buffered';
   let buffer = '';
   let trailingCr = false;
+  let reachedEarly = false;
 
-  while (!options.isStopped?.() && !options.signal.aborted) {
-    const { done, value } = await reader.read();
-    if (done || options.isStopped?.() || options.signal.aborted) break;
-    options.onChunk?.();
-    const decoded = decoder.decode(value, { stream: true });
-    if (crlfMode === 'buffered') {
-      const next = appendSseChunk(trailingCr, buffer, decoded);
-      buffer = next.buffer;
-      trailingCr = next.trailingCr;
-    } else if (crlfMode === 'buffer-crlf') {
-      buffer = (buffer + decoded).replace(/\r\n/g, '\n');
-    } else {
-      buffer += decoded.replace(/\r\n/g, '\n');
-    }
+  try {
+    while (!options.isStopped?.() && !options.signal.aborted) {
+      const { done, value } = await reader.read();
+      if (done || options.isStopped?.() || options.signal.aborted) break;
+      options.onChunk?.();
+      const decoded = decoder.decode(value, { stream: true });
+      if (crlfMode === 'buffered') {
+        const next = appendSseChunk(trailingCr, buffer, decoded);
+        buffer = next.buffer;
+        trailingCr = next.trailingCr;
+      } else if (crlfMode === 'buffer-crlf') {
+        buffer = (buffer + decoded).replace(/\r\n/g, '\n');
+      } else {
+        buffer += decoded.replace(/\r\n/g, '\n');
+      }
 
-    let sepIndex = buffer.indexOf('\n\n');
-    while (sepIndex !== -1) {
-      const block = buffer.slice(0, sepIndex);
-      buffer = buffer.slice(sepIndex + 2);
-      sepIndex = buffer.indexOf('\n\n');
+      let sepIndex = buffer.indexOf('\n\n');
+      while (sepIndex !== -1) {
+        const block = buffer.slice(0, sepIndex);
+        buffer = buffer.slice(sepIndex + 2);
+        sepIndex = buffer.indexOf('\n\n');
 
-      let eventName = 'message';
-      const dataLines: string[] = [];
-      for (const line of block.split('\n')) {
-        if (!line || line.startsWith(':')) continue;
-        if (line.startsWith('event:')) {
-          eventName = line.slice(6).trim();
-        } else if (line.startsWith('data:')) {
-          dataLines.push(line.slice(5).trimStart());
+        let eventName = 'message';
+        const dataLines: string[] = [];
+        for (const line of block.split('\n')) {
+          if (!line || line.startsWith(':')) continue;
+          if (line.startsWith('event:')) {
+            eventName = line.slice(6).trim();
+          } else if (line.startsWith('data:')) {
+            dataLines.push(line.slice(5).trimStart());
+          }
+        }
+        if (dataLines.length === 0) continue;
+        const raw = dataLines.join('\n');
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(raw);
+        } catch {
+          continue;
+        }
+        if (options.onEvent(eventName, parsed, raw) === true) {
+          reachedEarly = true;
+          return true;
         }
       }
-      if (dataLines.length === 0) continue;
-      const raw = dataLines.join('\n');
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(raw);
-      } catch {
-        continue;
-      }
-      if (options.onEvent(eventName, parsed, raw) === true) {
-        return true;
-      }
+    }
+    return false;
+  } finally {
+    if (reachedEarly || options.isStopped?.() || options.signal.aborted) {
+      void reader.cancel().catch(() => {});
+    }
+    try {
+      reader.releaseLock();
+    } catch {
+      // ignore already-released reader locks
     }
   }
-  return false;
 }
 
 /** Normalize CRLF across chunk boundaries without dropping a split `\r` + `\n`. */
@@ -320,11 +334,12 @@ export function createSseSubscription<T = unknown>(
       options.onOpen?.();
       options.onStatus?.('live');
       // Only reset backoff after a valid event arrives OR connection stays stable >= 3s.
-      stableTimer = window.setTimeout(() => {
-        if (!stopped && !localController.signal.aborted) {
+      const localStableTimer = window.setTimeout(() => {
+        if (!stopped && controller === localController && !localController.signal.aborted) {
           attempt = 0;
         }
       }, 3000);
+      stableTimer = localStableTimer;
 
       await readSseStream(res.body, {
         signal: localController.signal,
@@ -339,8 +354,8 @@ export function createSseSubscription<T = unknown>(
         options.onClose?.();
         if (shouldReconnect) {
           if (!receivedEvent) {
-            window.clearTimeout(stableTimer);
-            stableTimer = 0;
+            window.clearTimeout(localStableTimer);
+            if (stableTimer === localStableTimer) stableTimer = 0;
           }
           scheduleReconnect();
         }
@@ -355,8 +370,10 @@ export function createSseSubscription<T = unknown>(
       }
       scheduleReconnect();
     } finally {
-      window.clearTimeout(stableTimer);
-      stableTimer = 0;
+      if (controller === localController) {
+        window.clearTimeout(stableTimer);
+        stableTimer = 0;
+      }
     }
   };
 

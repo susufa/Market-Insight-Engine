@@ -436,7 +436,7 @@ export const BacktestLabModal: React.FC<BacktestLabModalProps> = ({
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--scrim-bg)] p-3 sm:p-5"
       role="presentation"
-      onClick={(e) => {
+      onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
@@ -826,7 +826,7 @@ export const BacktestLabModal: React.FC<BacktestLabModalProps> = ({
                     onMouseMove={(e) => {
                       if (!canvasRef.current || result.equity_curve.length < 2) return;
                       const rect = canvasRef.current.getBoundingClientRect();
-                      const plotW = Math.max(1, rect.width - 68);
+                      const plotW = Math.max(40, rect.width - 68);
                       const rel = Math.max(0, Math.min(plotW, e.clientX - rect.left - 52));
                       setHoverIdx(
                         Math.round((rel / plotW) * (result.equity_curve.length - 1)),

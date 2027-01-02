@@ -445,7 +445,7 @@ assert pathlib.Path("web/dist/theme-init.js").exists()
 
 ### `v0.13.x`、`v0.12.x` 与 `v0.11.x` 核心升级摘要
 
-* **`v0.13.9`（正式协调发布候选版，`C01`–`C15`）**：完成新闻纯函数、Hook 测试运行器（`WEBTEST -932` 行）、来源解析与覆盖/检查点 SQL 常量、行情/新闻适配器回执与采集辅助、预测输出装配与阈值策略、SSE 公共读取器（补取消后二次检查）、配置/指数/任务/提醒写操作、`BriefModalShell`（补 SSR `document` 守卫）及 `canvasUtils` 画布 HiDPI/净值回撤绘图复用（补 `setTransform` 复位），保留 `v0.13.2` 无边框桌面窗口拖动与八向缩放热修；产品源码相对 `0.12.7` 净减 `339` 物理行 / `322` 非空行 / `708` 个 `U8` 重复位置（`130,011 → 129,672`，`-0.2607%`）；SQLite Schema 维持 **`V19`** 零迁移。
+* **`v0.13.9`（正式协调发布候选版，`C01`–`C15`）**：完成新闻纯函数、Hook 测试运行器（`WEBTEST -932` 行）、来源解析与覆盖/检查点 SQL 常量、行情/新闻适配器回执与采集辅助、预测输出装配与阈值策略、SSE 公共读取器（补取消后二次检查）、配置/指数/任务/提醒写操作、`BriefModalShell`（补 SSR `document` 守卫）及 `canvasUtils` 画布 HiDPI/净值回撤绘图复用（补 `setTransform` 复位），保留 `v0.13.2` 无边框桌面窗口拖动与八向缩放热修，并完成最终源码审计加固（NumPy 2.x 类型修复、SSD 覆盖率原子写入、僵尸检查点清理、只读与诊断脱敏、嵌入包 zip-slip 与固定哈希校验、Win32 64 位签名及拖拽/DPI 守卫、SSE 流释放、简报弹窗过期响应守卫及画布非有限值保护）；产品源码相对 `0.12.7` 净减 `119` 物理行 / `104` 非空行 / `693` 个 `U8` 重复位置（`130,011 → 129,892`，`-0.0915%`）；SQLite Schema 维持 **`V19`** 零迁移。
 
 * **`v0.12.7`（正式协调发布版，`UI21`–`UI22`）**：`PortfolioPage.tsx` 风险阈值正式接入 `useFormDraft` reducer；`NewsLlmConfigForm` / `ProviderSettingsForm` 补齐晚到初值与请求序列保护；校验简/繁/英三语字典一致性（`1,865` 个键、零占位符差异）；修复 `test_alerts_and_backtest.py` 日期窗口依赖，并全仓统一升版至 **`0.12.7`**（SQLite Schema 维持 **`V19`** 零迁移）。
 * **`v0.12.1`–`v0.12.6`（正确性、异步一致性与体验打磨）**：统一组合账户范围与不可变导入快照、单映射涨跌色语义；行情/预测/事件研究/多语言全链路 `createRequestGuard` + `AbortSignal` 隔离；统一任务中心权威总数与三态关窗保护；命令面板键盘/鼠标/IME 同源；1179/1180px 滞回响应式布局与专注模式；五种引导态；双层 Canvas 图表分离绘制（静止悬停不重建底图）；采集预检修订锁；50 行语义导入表与 250 行日志窗口；组合流水下钻与可选金额遮蔽；预测来源/样本外口径与冻结回测 diff；新闻/事件研究跨页往返状态。
@@ -454,9 +454,9 @@ assert pathlib.Path("web/dist/theme-init.js").exists()
 
 ### `v0.13.9` 实测质量基线
 
-* **后端静态质检**：`ruff check config src desktop tests scripts --no-fix` 零错误通过；`mypy --strict --explicit-package-bases config src desktop` 完成 **236** 个源码文件严格类型校验零报错。
-* **离线回归测试**：`pytest tests/unit tests/security -m "not live" --no-cov -q --tb=short` → **511/511 项通过**（`439.37s`），1 处上游警告（`StarletteDeprecationWarning`）。*默认离线门禁排除 `live` 在线行情测试。*
-* **前端工程基线**：`npm run typecheck` 零报错、`vitest run` 共 **33** 个测试文件 **244** 项单测全部通过（`10.50s`）、`vite build` 与无内联脚本 CSP 巡检全部通过（`CSP_OK`，默认简中入口 7 项核心资源 gzip **`230,302` B** ≤ `235,000` B，余量 **`4,698` B**，`App.tsx` **379 行**）。
+* **后端静态质检**：`ruff check config src desktop tests scripts --no-fix` 零错误通过；`mypy --strict --explicit-package-bases config src desktop` 完成 **236** 个源码文件严格类型校验零报错（含原生 Windows 与 `--platform win32`）。
+* **离线回归测试**：`pytest tests/unit tests/security -m "not live" --no-cov -q --tb=short` → **511/511 项通过**（更新 `test_desktop_portable_and_governance.py` `_FakeUser32` 左键守卫测试替身后复验通过），1 处上游警告（`StarletteDeprecationWarning`）。*默认离线门禁排除 `live` 在线行情测试。*
+* **前端工程基线**：`npm run typecheck` 零报错、`vitest run` 共 **33** 个测试文件 **244** 项单测全部通过（`5.91s`，零未捕获错误）、`vite build` 与无内联脚本 CSP 巡检全部通过（`CSP_OK`，默认简中入口 7 项核心资源 gzip **`230,393` B** ≤ `235,000` B，余量 **`4,607` B**，`App.tsx` **379 行**）。
 * **桌面端、旧库兼容、便携包与容器配置冒烟**：`python -m desktop --self-test`（`SELF_TEST_OK`）、隔离 `0.12.7 → 0.13.9（无缓存重启）→ 0.12.7` SQLite `V19` 往返校验（`SEED_OK` / `NEW_CYCLE_OK` / `ROLLBACK_OK`）、`scripts/build_portable_release.py --dry-run`（`DRY_RUN_OK version=0.13.9`，零文件写入）与 `docker compose config --quiet`（`COMPOSE_CONFIG_OK`）全部通过。*实机 GUI/WebView2、系统 DPI 缩放、读屏听测、便携包全量 ZIP 实打、Docker 容器启停与 `live` 在线测试未执行。*
 
 ---

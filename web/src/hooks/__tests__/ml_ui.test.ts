@@ -79,6 +79,8 @@ describe('v0.9.4 Model Plane SSE, Prune & UI Polish', () => {
       'data: {"task_id":"trn_1","task_type":"training","symbol":"600519.SH","horizons":[5],"model_family":"ridge","status":"completed","stage":"persist_and_register","progress_pct":100,"stage_timings":{},"set_as_default":true,"created_at":"2026-12-16T00:00:00Z","updated_at":"2026-12-16T00:00:01Z"}\n\n',
     );
     let readCount = 0;
+    const cancelMock = vi.fn().mockResolvedValue(undefined);
+    const releaseLockMock = vi.fn();
     const fetchMock = vi
       .fn()
       .mockResolvedValueOnce({
@@ -101,6 +103,8 @@ describe('v0.9.4 Model Plane SSE, Prune & UI Polish', () => {
               if (readCount === 1) return { done: false, value: sseChunk };
               return { done: true, value: undefined };
             },
+            cancel: cancelMock,
+            releaseLock: releaseLockMock,
           }),
         },
       });
@@ -119,6 +123,8 @@ describe('v0.9.4 Model Plane SSE, Prune & UI Polish', () => {
     });
     expect(updates).toEqual([{ status: 'completed', progress_pct: 100 }]);
     expect(String(fetchMock.mock.calls[1][0])).toBe('/api/v1/ml/tasks/trn_1/events');
+    expect(cancelMock).toHaveBeenCalledTimes(1);
+    expect(releaseLockMock).toHaveBeenCalledTimes(1);
   });
 
   it('renders B8 donut sublabel, B4 empty Arena guide, and removes max-h void cap', () => {

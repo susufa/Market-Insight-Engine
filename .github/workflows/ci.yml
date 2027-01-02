@@ -30,12 +30,17 @@ jobs:
       - name: Install package and dev dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[dev]"
+          pip install -e ".[dev]" pillow
 
       - name: Ruff lint check
         run: ruff check config src desktop tests scripts
 
-      - name: Mypy strict type check
+      - name: Mypy strict type check (Linux with Win32 platform)
+        if: matrix.os == 'ubuntu-latest'
+        run: mypy --platform win32 config src desktop
+
+      - name: Mypy strict type check (Windows)
+        if: matrix.os == 'windows-latest'
         run: mypy config src desktop
 
       - name: Run offline test suite

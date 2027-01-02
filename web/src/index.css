@@ -3009,7 +3009,7 @@
 
   .window-resize-handle {
     position: fixed;
-    z-index: 9999;
+    z-index: 90;
     user-select: none;
     touch-action: none;
   }
@@ -3026,7 +3026,10 @@
     cursor: grabbing;
   }
 
-  .moss-topbar[data-desktop="true"] [data-no-drag="true"],
+  .moss-topbar[data-desktop="true"] [data-no-drag="true"] {
+    cursor: default;
+  }
+
   .moss-topbar[data-desktop="true"] button,
   .moss-topbar[data-desktop="true"] a {
     cursor: pointer;

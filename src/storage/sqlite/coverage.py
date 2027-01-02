@@ -343,10 +343,12 @@ class SQLiteCoverageMixin(SQLiteMixinBase):
                 if not s_conn.in_transaction:
                     s_conn.execute("BEGIN IMMEDIATE;")
                 try:
-                    if cov_rows:
-                        s_conn.executemany(BAR_COVERAGE_UPSERT_SQL, cov_rows)
+                    # Apply delta writes (overwrite=False) before full-snapshot writes
+                    # (overwrite=True) to match SequentialWriteQueue._flush_batch disk order.
                     if cov_delta_rows:
                         s_conn.executemany(cov_sql_delta, cov_delta_rows)
+                    if cov_rows:
+                        s_conn.executemany(BAR_COVERAGE_UPSERT_SQL, cov_rows)
                     if sec_rows:
                         s_conn.executemany(sec_sql, sec_rows)
                     if rev_rows:

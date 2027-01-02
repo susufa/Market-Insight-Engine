@@ -261,7 +261,10 @@ export function subscribeAcquisitionTaskEvents(
         },
       });
 
-      if (!reachedTerminal && !stopped && !controller.signal.aborted) {
+      if (reachedTerminal) {
+        stopped = true;
+        controller.abort();
+      } else if (!stopped && !controller.signal.aborted) {
         scheduleFallbackPoll();
       }
     } catch (err) {

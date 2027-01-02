@@ -171,9 +171,7 @@ class NaiveBaselinePredictor(BasePredictor):
         n = (
             features.height
             if isinstance(features, pl.DataFrame)
-            else int(np.asarray(features).reshape(-1, 1).shape[0]
-                     if np.asarray(features).ndim == 1
-                     else np.asarray(features).shape[0])
+            else int(np.atleast_2d(np.asarray(features, dtype=float)).shape[0])
         )
         pt = round(self._drift, 5)
         lo80 = round(self._drift - Z80 * self._std, 5)

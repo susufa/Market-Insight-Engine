@@ -264,8 +264,6 @@ async def diagnostics_quick_check() -> QuickCheckResponse:
                 with contextlib.suppress(Exception):
                     await writer.wait_closed()
                 proxy_info["status"] = "reachable"
-                proxy_info["host"] = host
-                proxy_info["port"] = port
             else:
                 proxy_info["status"] = "invalid_url"
         except Exception as exc:
@@ -600,7 +598,8 @@ async def _collect_live_metrics_payload() -> dict[str, Any]:
         "sse": {
             "market_active": mkt_sse,
             "ml_active": ml_sse,
-            "total_active": mkt_sse + ml_sse,
+            "logs_active": _LOGS_SSE_COUNTER.active,
+            "total_active": mkt_sse + ml_sse + _LOGS_SSE_COUNTER.active,
         },
         "providers_summary": providers_summary,
     }

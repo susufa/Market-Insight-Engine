@@ -101,98 +101,116 @@ export const EventStudyDrilldownDrawer: React.FC<EventStudyDrilldownDrawerProps>
     const { ctx, w, h, colors } = ready;
     const { surfaceBg, lineCol, inkCol, inkMuted, accent, accentText, upCol, downCol } = colors;
 
-    ctx.fillStyle = surfaceBg;
-    ctx.fillRect(0, 0, w, h);
+    try {
+      ctx.fillStyle = surfaceBg;
+      ctx.fillRect(0, 0, w, h);
 
-    if (bars.length === 0) {
-      ctx.restore();
-      return;
-    }
-
-    const padL = 52;
-    const padR = 16;
-    const padT = 36;
-    const padB = 26;
-    const plotW = Math.max(40, w - padL - padR);
-    const plotH = Math.max(40, h - padT - padB);
-
-    let minP = Math.min(...bars.map((b) => b.low));
-    let maxP = Math.max(...bars.map((b) => b.high));
-    if (Math.abs(maxP - minP) < 1e-6) {
-      minP *= 0.98;
-      maxP *= 1.02;
-    } else {
-      const span = maxP - minP;
-      minP -= span * 0.1;
-      maxP += span * 0.12;
-    }
-
-    const yOf = (price: number) => padT + plotH - ((price - minP) / (maxP - minP)) * plotH;
-    const step = plotW / Math.max(1, bars.length);
-    const candleW = Math.max(6, Math.min(20, step * 0.56));
-
-    // Horizontal gridlines + price axis labels
-    ctx.strokeStyle = lineCol;
-    ctx.lineWidth = 1;
-    ctx.font = '11px "JetBrains Mono", monospace';
-    ctx.fillStyle = inkMuted;
-    for (let i = 0; i <= 2; i++) {
-      const frac = i / 2;
-      const y = padT + frac * plotH;
-      const price = maxP - frac * (maxP - minP);
-      ctx.beginPath();
-      ctx.moveTo(padL, y);
-      ctx.lineTo(w - padR, y);
-      ctx.stroke();
-      ctx.fillText(price.toFixed(2), 4, y + 4);
-    }
-
-    // Draw each candle + highlighted T0 marker line
-    bars.forEach((bar, i) => {
-      const cx = padL + step * (i + 0.5);
-      const isUp = bar.close >= bar.open;
-      const col = isUp ? upCol : downCol;
-
-      if (bar.is_t0) {
-        ctx.save();
-        ctx.strokeStyle = accent;
-        ctx.lineWidth = 1.25;
-        ctx.setLineDash([4, 3]);
-        ctx.beginPath();
-        ctx.moveTo(cx, padT - 10);
-        ctx.lineTo(cx, padT + plotH + 2);
-        ctx.stroke();
-        ctx.restore();
-
-        ctx.fillStyle = accentText;
-        ctx.font = 'bold 11px "JetBrains Mono", monospace';
-        const lbl = `${t('eventStudy.t0MarkerLabel')} ${bar.trade_date.slice(5)}`;
-        ctx.fillText(lbl, Math.min(w - padR - 58, Math.max(padL, cx - 22)), 18);
+      if (bars.length === 0) {
+        return;
       }
 
-      // Wick
-      ctx.strokeStyle = col;
-      ctx.lineWidth = 1.5;
-      ctx.beginPath();
-      ctx.moveTo(cx, yOf(bar.high));
-      ctx.lineTo(cx, yOf(bar.low));
-      ctx.stroke();
+      const padL = 52;
+      const padR = 16;
+      const padT = 36;
+      const padB = 26;
+      const plotW = Math.max(40, w - padL - padR);
+      const plotH = Math.max(40, h - padT - padB);
 
-      // Body
-      const topY = yOf(Math.max(bar.open, bar.close));
-      const botY = yOf(Math.min(bar.open, bar.close));
-      const bodyH = Math.max(2, botY - topY);
-      ctx.fillStyle = col;
-      ctx.fillRect(cx - candleW / 2, topY, candleW, bodyH);
+      const lows = bars.map((b) => b.low).filter((v) => Number.isFinite(v));
+      const highs = bars.map((b) => b.high).filter((v) => Number.isFinite(v));
+      if (lows.length === 0 || highs.length === 0) {
+        return;
+      }
+      let minP = Math.min(...lows);
+      let maxP = Math.max(...highs);
+      if (Math.abs(maxP - minP) < 1e-6) {
+        if (Math.abs(minP) < 1e-6) {
+          minP = -1;
+          maxP = 1;
+        } else {
+          minP *= 0.98;
+          maxP *= 1.02;
+        }
+      } else {
+        const span = maxP - minP;
+        minP -= span * 0.1;
+        maxP += span * 0.12;
+      }
 
-      // X-axis relative day label
-      ctx.fillStyle = bar.is_t0 ? inkCol : inkMuted;
+      const yOf = (price: number) => padT + plotH - ((price - minP) / (maxP - minP)) * plotH;
+      const step = plotW / Math.max(1, bars.length);
+      const candleW = Math.max(6, Math.min(20, step * 0.56));
+
+      // Horizontal gridlines + price axis labels
+      ctx.strokeStyle = lineCol;
+      ctx.lineWidth = 1;
       ctx.font = '11px "JetBrains Mono", monospace';
-      const relLabel = bar.rel_day === 0 ? 'T0' : bar.rel_day > 0 ? `+${bar.rel_day}` : `${bar.rel_day}`;
-      ctx.fillText(relLabel, cx - (relLabel.length * 3.3), h - 7);
-    });
+      ctx.fillStyle = inkMuted;
+      for (let i = 0; i <= 2; i++) {
+        const frac = i / 2;
+        const y = padT + frac * plotH;
+        const price = maxP - frac * (maxP - minP);
+        ctx.beginPath();
+        ctx.moveTo(padL, y);
+        ctx.lineTo(w - padR, y);
+        ctx.stroke();
+        ctx.fillText(price.toFixed(2), 4, y + 4);
+      }
 
-    ctx.restore();
+      // Draw each candle + highlighted T0 marker line
+      bars.forEach((bar, i) => {
+        const cx = padL + step * (i + 0.5);
+        const isUp = bar.close >= bar.open;
+        const col = isUp ? upCol : downCol;
+
+        if (bar.is_t0) {
+          ctx.save();
+          ctx.strokeStyle = accent;
+          ctx.lineWidth = 1.25;
+          ctx.setLineDash([4, 3]);
+          ctx.beginPath();
+          ctx.moveTo(cx, padT - 10);
+          ctx.lineTo(cx, padT + plotH + 2);
+          ctx.stroke();
+          ctx.restore();
+
+          ctx.fillStyle = accentText;
+          ctx.font = 'bold 11px "JetBrains Mono", monospace';
+          const lbl = `${t('eventStudy.t0MarkerLabel')} ${bar.trade_date.slice(5)}`;
+          ctx.fillText(lbl, Math.min(w - padR - 58, Math.max(padL, cx - 22)), 18);
+        }
+
+        if (
+          Number.isFinite(bar.open) &&
+          Number.isFinite(bar.high) &&
+          Number.isFinite(bar.low) &&
+          Number.isFinite(bar.close)
+        ) {
+          // Wick
+          ctx.strokeStyle = col;
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          ctx.moveTo(cx, yOf(bar.high));
+          ctx.lineTo(cx, yOf(bar.low));
+          ctx.stroke();
+
+          // Body
+          const topY = yOf(Math.max(bar.open, bar.close));
+          const botY = yOf(Math.min(bar.open, bar.close));
+          const bodyH = Math.max(2, botY - topY);
+          ctx.fillStyle = col;
+          ctx.fillRect(cx - candleW / 2, topY, candleW, bodyH);
+        }
+
+        // X-axis relative day label
+        ctx.fillStyle = bar.is_t0 ? inkCol : inkMuted;
+        ctx.font = '11px "JetBrains Mono", monospace';
+        const relLabel = bar.rel_day === 0 ? 'T0' : bar.rel_day > 0 ? `+${bar.rel_day}` : `${bar.rel_day}`;
+        ctx.fillText(relLabel, cx - (relLabel.length * 3.3), h - 7);
+      });
+    } finally {
+      ctx.restore();
+    }
   }, [isOpen, selectedSample, klineSize.width, klineSize.height, t]);
 
   if (!isOpen) return null;

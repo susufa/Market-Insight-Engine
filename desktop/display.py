@@ -147,10 +147,29 @@ def _default_fallback_metrics() -> MonitorMetrics:
     )
 
 
+def _configure_fn(lib: Any, name: str, argtypes: list[Any], restype: Any) -> None:
+    fn = getattr(lib, name, None)
+    if fn is not None and hasattr(fn, "argtypes"):
+        with contextlib.suppress(Exception):
+            fn.argtypes = argtypes
+            fn.restype = restype
+
+
 def _query_dpi_scale_for_monitor(user32: Any, hmon: Any, hwnd: int = 0) -> float:
     dpi_scale = 1.0
     with contextlib.suppress(Exception):
         shcore = ctypes.windll.shcore
+        _configure_fn(
+            shcore,
+            "GetDpiForMonitor",
+            [
+                wintypes.HMONITOR,
+                ctypes.c_int,
+                ctypes.POINTER(ctypes.c_uint),
+                ctypes.POINTER(ctypes.c_uint),
+            ],
+            ctypes.c_long,
+        )
         dpi_x = ctypes.c_uint(96)
         dpi_y = ctypes.c_uint(96)
         rc = int(
@@ -208,6 +227,7 @@ def detect_primary_monitor_metrics() -> MonitorMetrics:
         return _default_fallback_metrics()
 
     user32 = ctypes.windll.user32
+    _configure_user32_signatures(user32)
     hmon = user32.MonitorFromPoint(_POINT(0, 0), _MONITOR_DEFAULTTOPRIMARY)
     resolved = _metrics_from_hmonitor(user32, hmon, hwnd=0)
     if resolved is not None:
@@ -232,6 +252,7 @@ def detect_monitor_metrics_for_hwnd(hwnd: int) -> MonitorMetrics:
         return detect_primary_monitor_metrics()
 
     user32 = ctypes.windll.user32
+    _configure_user32_signatures(user32)
     with contextlib.suppress(Exception):
         hmon = user32.MonitorFromWindow(hwnd, _MONITOR_DEFAULTTONEAREST)
         resolved = _metrics_from_hmonitor(user32, hmon, hwnd=hwnd)
@@ -246,6 +267,7 @@ def detect_monitor_metrics_for_point(x: int, y: int) -> MonitorMetrics:
         return detect_primary_monitor_metrics()
 
     user32 = ctypes.windll.user32
+    _configure_user32_signatures(user32)
     with contextlib.suppress(Exception):
         pt = _POINT(int(x), int(y))
         hmon = user32.MonitorFromPoint(pt, _MONITOR_DEFAULTTONEAREST)
@@ -263,6 +285,7 @@ def enum_monitor_work_rects() -> list[tuple[int, int, int, int]]:
 
     rects: list[tuple[int, int, int, int]] = []
     user32 = ctypes.windll.user32
+    _configure_user32_signatures(user32)
     with contextlib.suppress(Exception):
         enum_proc_t = ctypes.WINFUNCTYPE(
             wintypes.BOOL,
@@ -372,6 +395,17 @@ def _configure_user32_signatures(user32: Any) -> None:
         ),
         ("GetCursorPos", [ctypes.POINTER(_POINT)], wintypes.BOOL),
         ("IsZoomed", [wintypes.HWND], wintypes.BOOL),
+        ("IsIconic", [wintypes.HWND], wintypes.BOOL),
+        ("ShowWindow", [wintypes.HWND, ctypes.c_int], wintypes.BOOL),
+        ("SetForegroundWindow", [wintypes.HWND], wintypes.BOOL),
+        ("GetForegroundWindow", [], wintypes.HWND),
+        (
+            "GetWindowThreadProcessId",
+            [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)],
+            wintypes.DWORD,
+        ),
+        ("AttachThreadInput", [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL], wintypes.BOOL),
+        ("ReleaseCapture", [], wintypes.BOOL),
         ("GetAncestor", [wintypes.HWND, wintypes.UINT], wintypes.HWND),
         ("GetWindowLongW", [wintypes.HWND, ctypes.c_int], ctypes.c_long),
         ("SetWindowLongW", [wintypes.HWND, ctypes.c_int, ctypes.c_long], ctypes.c_long),
@@ -381,13 +415,14 @@ def _configure_user32_signatures(user32: Any) -> None:
             wintypes.BOOL,
         ),
         ("GetAsyncKeyState", [ctypes.c_int], ctypes.c_short),
+        ("MonitorFromPoint", [_POINT, wintypes.DWORD], wintypes.HMONITOR),
+        ("MonitorFromWindow", [wintypes.HWND, wintypes.DWORD], wintypes.HMONITOR),
+        ("GetMonitorInfoW", [wintypes.HMONITOR, ctypes.POINTER(_MONITORINFO)], wintypes.BOOL),
+        ("GetDpiForWindow", [wintypes.HWND], wintypes.UINT),
+        ("GetSystemMetrics", [ctypes.c_int], ctypes.c_int),
     )
     for name, argtypes, restype in specs:
-        fn = getattr(user32, name, None)
-        if fn is not None and hasattr(fn, "argtypes"):
-            with contextlib.suppress(Exception):
-                fn.argtypes = argtypes
-                fn.restype = restype
+        _configure_fn(user32, name, argtypes, restype)
 
 
 def compute_resized_rect(
@@ -398,6 +433,7 @@ def compute_resized_rect(
     *,
     min_width: int = 1024,
     min_height: int = 640,
+    work_top: int | None = None,
 ) -> tuple[int, int, int, int]:
     """Compute physical `(x, y, w, h)` while dragging an edge or corner resize handle."""
     sx, sy, sw, sh = start_rect
@@ -415,6 +451,8 @@ def compute_resized_rect(
         bottom = max(top + eff_min_h, bottom + dy)
     if "n" in direction:
         top = min(bottom - eff_min_h, top + dy)
+        if work_top is not None:
+            top = max(int(work_top), min(bottom - eff_min_h, top))
     return (left, top, right - left, bottom - top)
 
 
@@ -485,8 +523,22 @@ def is_window_zoomed(hwnd: int) -> bool:
     if sys.platform != "win32" or hwnd <= 0:
         return False
     user32 = ctypes.windll.user32
+    _configure_user32_signatures(user32)
     with contextlib.suppress(Exception):
         fn = getattr(user32, "IsZoomed", None)
+        if callable(fn):
+            return bool(fn(hwnd))
+    return False
+
+
+def is_window_iconic(hwnd: int) -> bool:
+    """Return True if Win32 `IsIconic(hwnd)` reports minimized state."""
+    if sys.platform != "win32" or hwnd <= 0:
+        return False
+    user32 = ctypes.windll.user32
+    _configure_user32_signatures(user32)
+    with contextlib.suppress(Exception):
+        fn = getattr(user32, "IsIconic", None)
         if callable(fn):
             return bool(fn(hwnd))
     return False
@@ -497,6 +549,7 @@ def resolve_root_hwnd(hwnd: int) -> int:
     if sys.platform != "win32" or hwnd <= 0:
         return hwnd
     user32 = ctypes.windll.user32
+    _configure_user32_signatures(user32)
     with contextlib.suppress(Exception):
         get_anc = getattr(user32, "GetAncestor", None)
         if callable(get_anc):
@@ -513,7 +566,8 @@ def dispatch_window_ui_thread(window: Any, callback: Callable[[], bool]) -> bool
     """
     if window is None:
         return callback()
-    with contextlib.suppress(Exception):
+    invoke_req = False
+    try:
         native = getattr(window, "native", None)
         invoke_req = bool(getattr(native, "InvokeRequired", False)) if native is not None else False
         begin_inv = getattr(native, "BeginInvoke", None) if native is not None else None
@@ -522,6 +576,9 @@ def dispatch_window_ui_thread(window: Any, callback: Callable[[], bool]) -> bool
 
             begin_inv(Action(lambda: callback()))
             return True
+    except Exception:
+        if invoke_req:
+            return False
     return callback()
 
 
@@ -531,6 +588,8 @@ def _release_active_thread_capture(user32: Any) -> None:
     cur_tid = 0
     with contextlib.suppress(Exception):
         kernel32 = getattr(ctypes.windll, "kernel32", None)
+        if kernel32 is not None:
+            _configure_fn(kernel32, "GetCurrentThreadId", [], wintypes.DWORD)
         get_tid = getattr(kernel32, "GetCurrentThreadId", None)
         get_fg = getattr(user32, "GetForegroundWindow", None)
         get_wtpid = getattr(user32, "GetWindowThreadProcessId", None)
@@ -565,6 +624,8 @@ def begin_native_window_drag(hwnd: int) -> bool:
     user32 = ctypes.windll.user32
     _configure_user32_signatures(user32)
     with contextlib.suppress(Exception):
+        if not is_left_mouse_button_down():
+            return False
         target_hwnd = resolve_root_hwnd(hwnd)
         lparam = 0
         get_cursor = getattr(user32, "GetCursorPos", None)

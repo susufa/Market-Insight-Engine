@@ -263,9 +263,13 @@ def create_app() -> FastAPI:
         "/api/v1/system/provider-config",
         "/api/v1/system/audit-logs",
         "/api/v1/system/diagnostics/export",
+        "/api/v1/system/diagnostics/quick-check",
+        "/api/v1/system/info",
         "/api/v1/system/metrics",
         "/api/v1/system/security/status",
         "/api/v1/system/logs",
+        "/api/v1/news/providers",
+        "/api/v1/alerts/webhook",
         "/api/v1/portfolio",
         "/api/v1/llm/config",
         "/api/v1/news/config",
@@ -592,7 +596,7 @@ def create_app() -> FastAPI:
             status_code=507,
             content={
                 "code": "INSUFFICIENT_STORAGE",
-                "detail": str(exc),
+                "detail": sanitize_public_error(str(exc)),
                 "meta": {
                     "used_pct": exc.used_pct,
                     "hard_pct": exc.hard_pct,

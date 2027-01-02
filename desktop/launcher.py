@@ -639,6 +639,7 @@ def main(argv: list[str] | None = None) -> int:
                         return
                     _on_stage("ready")
                     if win is not None and not stop_requested.is_set():
+                        setattr(win, "_mie_splash_active", False)  # noqa: B010
                         win.load_url(server.ui_desktop_url)
                 except PreflightCheckError as exc:
                     err_text = str(exc)
@@ -723,7 +724,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         if window is None:
             raise RuntimeError("pywebview.create_window returned None")
-        setattr(window, "_mie_splash_active", False)  # noqa: B010
+        setattr(window, "_mie_splash_active", True)  # noqa: B010
         window_box[0] = window
         js_api.attach_window(window)
 

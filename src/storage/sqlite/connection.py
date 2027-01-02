@@ -81,6 +81,15 @@ BAR_COVERAGE_UPSERT_SQL = """
         last_updated_at = excluded.last_updated_at;
 """
 
+# Shared SQL for bar_coverage delta UPSERT (adds row_count instead of taking MAX).
+BAR_COVERAGE_DELTA_UPSERT_SQL = BAR_COVERAGE_UPSERT_SQL.replace(
+    """        row_count = CASE
+            WHEN excluded.row_count > bar_coverage.row_count THEN excluded.row_count
+            ELSE bar_coverage.row_count
+        END,""",
+    "        row_count = bar_coverage.row_count + excluded.row_count,",
+)
+
 SECURITY_PLACEHOLDER_INSERT_SQL = """
     INSERT OR IGNORE INTO securities (
         symbol, name, en_name, pinyin_initials, industry,

@@ -190,6 +190,8 @@ class AuthoritativeFeedProvider(BaseNewsProvider):
             and (allowed_cats is None or f.category in allowed_cats or f.category == "finance")
         ]
         if not active_feeds:
+            if subfeed_set is not None:
+                return []
             active_feeds = list(self._feeds)
 
         results = await asyncio.gather(

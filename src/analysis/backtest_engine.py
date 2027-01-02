@@ -209,7 +209,7 @@ def _execute_vectorized_backtest_sync(
                     continue
                 target_val = pre_equity * target_alloc_matrix[s_idx, t]
                 cur_val = holdings[s_idx] * px
-                delta_qty = (target_val - cur_val) / px
+                delta_qty: float = float((target_val - cur_val) / px)
                 lot = _lot_size(sym) if request.enforce_lot_size else 1
                 if lot > 1:
                     delta_qty = float(
@@ -218,7 +218,7 @@ def _execute_vectorized_backtest_sync(
                         else -int(abs(delta_qty) // lot) * lot
                     )
                 if delta_qty < -1e-6 and holdings[s_idx] > 0.0:
-                    sell_qty = min(holdings[s_idx], abs(delta_qty))
+                    sell_qty = float(min(holdings[s_idx], abs(delta_qty)))
                     sells_plan.append((s_idx, sell_qty))
                 elif delta_qty > 1e-6:
                     buys_plan.append((s_idx, delta_qty))
@@ -357,9 +357,9 @@ def _execute_vectorized_backtest_sync(
                 lot = _lot_size(sym) if request.enforce_lot_size else 1
                 max_affordable = cash / (fill_px * (1.0 + comm_rate)) if fill_px > 0 else 0.0
                 if lot > 1:
-                    eff_qty = min(buy_qty, float(int(max_affordable // lot) * lot))
+                    eff_qty = float(min(buy_qty, float(int(max_affordable // lot) * lot)))
                 else:
-                    eff_qty = min(buy_qty, max_affordable)
+                    eff_qty = float(min(buy_qty, max_affordable))
                 if eff_qty <= 1e-6:
                     continue
 

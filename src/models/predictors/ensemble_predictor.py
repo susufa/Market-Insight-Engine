@@ -321,7 +321,9 @@ class EnsembleQuantPredictor(QuantPredictorAdapter):
         vol_vec = extract_vol_vector(row_last, self.feature_names)
         vol_latest = float(vol_vec[0]) if vol_vec is not None else None
 
-        active_policy = resolve_active_threshold_policy(self.threshold_policy, horizon=eff_h)
+        active_policy = resolve_active_threshold_policy(
+            self.threshold_policy, horizon=eff_h, mode=self.threshold_policy.mode
+        )
 
         member_pts: list[tuple[float, float]] = []
         member_r80: list[tuple[float, float]] = []

@@ -119,7 +119,7 @@ describe('v0.13.8 C12: Brief modal outer shell & single focus registration', () 
       ),
     );
     expect(newsOpen).toContain('role="presentation"');
-    expect(newsOpen).toContain('z-index:1200');
+    expect(newsOpen).toContain('z-index:1250');
     expect(newsOpen).toContain('role="dialog"');
     expect(newsOpen).toContain('aria-modal="true"');
     expect(newsOpen).toContain('class="dialog selectable"');

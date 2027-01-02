@@ -614,31 +614,29 @@ class SQLiteTasksMixin(SQLiteMixinBase):
         threshold_dt = now - timedelta(seconds=timeout_seconds)
         threshold_iso = threshold_dt.isoformat()
 
-        # Find running tasks with stale heartbeat
+        # Find and transition stale RUNNING tasks atomically inside _write_section()
         sql_find = """
         SELECT task_id FROM acquisition_tasks
         WHERE status = 'RUNNING' AND last_heartbeat_at < ?;
         """
-        zombies: list[str] = []
-        async with self.conn.execute(sql_find, (threshold_iso,)) as cur:
-            rows = await cur.fetchall()
-            zombies = [r[0] for r in rows]
-
-        if not zombies:
-            return 0
-
         now_str = now.isoformat()
         err = (
             f"Marked as INTERRUPTED: Heartbeat stale for > {timeout_seconds}s "
             "(process failure or zombie)"
         )
+        zombies: list[str] = []
         async with self._write_section():
+            async with self.conn.execute(sql_find, (threshold_iso,)) as cur:
+                rows = await cur.fetchall()
+                zombies = [r[0] for r in rows]
+            if not zombies:
+                return 0
             for tid in zombies:
                 await self.conn.execute(
                     """
                     UPDATE acquisition_tasks
                     SET status = 'INTERRUPTED', error_message = ?, finished_at = ?
-                    WHERE task_id = ?;
+                    WHERE task_id = ? AND status = 'RUNNING';
                     """,
                     (err, now_str, tid),
                 )
@@ -650,8 +648,15 @@ class SQLiteTasksMixin(SQLiteMixinBase):
                     """,
                     (err, tid),
                 )
-        if zombies:
-            self.read_cache.invalidate_prefix(CACHE_PREFIX_TASKS)
+                await self.conn.execute(
+                    """
+                    UPDATE acquisition_checkpoints
+                    SET status = 'failed', last_error = ?, updated_at = ?
+                    WHERE task_id = ? AND status = 'running';
+                    """,
+                    (err, now_str, tid),
+                )
+        self.read_cache.invalidate_prefix(CACHE_PREFIX_TASKS)
         return len(zombies)
 
     async def mark_interrupted_tasks(self) -> dict[str, int]:

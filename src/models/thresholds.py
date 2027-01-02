@@ -164,16 +164,21 @@ def build_normal_forecast_output(
     as_of: datetime,
 ) -> dict[str, Any]:
     """Assemble normal-interval forecast output and horizon-aligned state probabilities."""
+    pt = float(point_estimate)
+    if not math.isfinite(pt):
+        pt = 0.0
+    std = float(residual_std)
+    std = 0.02 if not math.isfinite(std) else max(1e-4, std)
     active_policy = resolve_active_threshold_policy(
         threshold_policy, horizon=horizon, mode=threshold_mode
     )
-    probs = compute_state_probabilities(point_estimate, residual_std, active_policy)
+    probs = compute_state_probabilities(pt, std, active_policy)
     return {
-        "point_estimate": round(point_estimate, 5),
-        "lower_bound": round(point_estimate - Z80 * residual_std, 5),
-        "upper_bound": round(point_estimate + Z80 * residual_std, 5),
-        "lower_bound_95": round(point_estimate - Z95 * residual_std, 5),
-        "upper_bound_95": round(point_estimate + Z95 * residual_std, 5),
+        "point_estimate": round(pt, 5),
+        "lower_bound": round(pt - Z80 * std, 5),
+        "upper_bound": round(pt + Z80 * std, 5),
+        "lower_bound_95": round(pt - Z95 * std, 5),
+        "upper_bound_95": round(pt + Z95 * std, 5),
         "confidence": 0.80,
         "probabilities": probs,
         "threshold_policy": active_policy.model_dump(mode="json"),
@@ -190,12 +195,15 @@ def build_normal_batch_bounds(
     residual_std: float,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Compute rounded point and normal 80%/95% prediction interval arrays."""
+    std = float(residual_std)
+    std = 0.02 if not math.isfinite(std) else max(1e-4, std)
+    arr = np.where(np.isfinite(y_raw), y_raw, 0.0)
     return (
-        np.round(y_raw, 5),
-        np.round(y_raw - Z80 * residual_std, 5),
-        np.round(y_raw + Z80 * residual_std, 5),
-        np.round(y_raw - Z95 * residual_std, 5),
-        np.round(y_raw + Z95 * residual_std, 5),
+        np.round(arr, 5),
+        np.round(arr - Z80 * std, 5),
+        np.round(arr + Z80 * std, 5),
+        np.round(arr - Z95 * std, 5),
+        np.round(arr + Z95 * std, 5),
     )
 
 

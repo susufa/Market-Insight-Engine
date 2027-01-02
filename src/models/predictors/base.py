@@ -283,7 +283,9 @@ class QuantPredictorAdapter(ABC):
         up95 = float(max(up80, up95_arr[0]))
 
         eff_std = max(1e-4, float((up80 - lo80) / (2.0 * Z80)))
-        active_policy = resolve_active_threshold_policy(self.threshold_policy, horizon=eff_h)
+        active_policy = resolve_active_threshold_policy(
+            self.threshold_policy, horizon=eff_h, mode=self.threshold_policy.mode
+        )
         probs = compute_state_probabilities(pt, eff_std, active_policy)
         return self._build_forecast_output(
             pt, lo80, up80, lo95, up95,

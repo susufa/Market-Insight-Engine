@@ -416,7 +416,11 @@ class _NewsArticleCollector:
         linker: SymbolMentionLinker | None,
     ) -> None:
         self._provider = provider
-        self._since = since
+        self._since = (
+            since.replace(tzinfo=UTC)
+            if since is not None and since.tzinfo is None
+            else (since.astimezone(UTC) if since is not None else None)
+        )
         self._allowed_cats = set(categories) if categories else None
         self._limit = limit
         self._linker = linker
@@ -437,6 +441,8 @@ class _NewsArticleCollector:
         existing_symbols: Iterable[str] = (),
     ) -> bool:
         """Normalize and append one raw item; return True once `limit` is reached."""
+        if self._limit <= 0:
+            return True
         if not isinstance(item, dict):
             return False
         pub_dt = parse_utc_datetime(item.get(time_key))
@@ -449,7 +455,7 @@ class _NewsArticleCollector:
         raw_summary: Any = ""
         for key in summary_keys:
             val = item.get(key)
-            if val:
+            if val is not None and str(val).strip():
                 raw_summary = val
                 break
         article = self._provider._finalize_article(

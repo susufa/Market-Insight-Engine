@@ -29,7 +29,7 @@ export function prepareHiDpiCanvas(
 ): HiDpiCanvasContext | null {
   const w = Math.floor(width);
   const h = Math.floor(height);
-  if (w <= 0 || h <= 0) return null;
+  if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) return null;
 
   const dpr = Math.min(maxDpr, (typeof window !== 'undefined' ? window.devicePixelRatio : 1) || 1);
   const targetW = Math.floor(w * dpr);
@@ -123,13 +123,13 @@ export function drawEquityDrawdownChart<T extends EquityDrawdownPoint>({
     const navH = Math.max(navMinH, h - padT - padB - ddH - 12);
     const plotW = Math.max(40, w - padL - padR);
 
-    const navVals = points.map(getNav);
+    const navVals = points.map(getNav).filter((v) => Number.isFinite(v));
     const benchVals = points
       .map((p) => p.benchmark_nav)
       .filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
     const allNav = navVals.concat(benchVals);
-    let minNav = Math.min(...allNav, 1.0);
-    let maxNav = Math.max(...allNav, 1.0);
+    let minNav = allNav.length > 0 ? Math.min(...allNav, 1.0) : 0.97;
+    let maxNav = allNav.length > 0 ? Math.max(...allNav, 1.0) : 1.03;
     if (flatPad !== undefined) {
       if (Math.abs(maxNav - minNav) < 0.01) {
         minNav -= flatPad;
@@ -186,7 +186,10 @@ export function drawEquityDrawdownChart<T extends EquityDrawdownPoint>({
       ctx.beginPath();
       let started = false;
       points.forEach((pt, i) => {
-        if (pt.benchmark_nav == null) return;
+        if (pt.benchmark_nav == null || !Number.isFinite(pt.benchmark_nav)) {
+          started = false;
+          return;
+        }
         const x = xOf(i);
         const y = yNav(pt.benchmark_nav);
         if (!started) {
@@ -203,16 +206,27 @@ export function drawEquityDrawdownChart<T extends EquityDrawdownPoint>({
     ctx.strokeStyle = accent;
     ctx.lineWidth = 2.2;
     ctx.beginPath();
+    let navStarted = false;
     points.forEach((pt, i) => {
+      const val = getNav(pt);
+      if (!Number.isFinite(val)) {
+        navStarted = false;
+        return;
+      }
       const x = xOf(i);
-      const y = yNav(getNav(pt));
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
+      const y = yNav(val);
+      if (!navStarted) {
+        ctx.moveTo(x, y);
+        navStarted = true;
+      } else {
+        ctx.lineTo(x, y);
+      }
     });
     ctx.stroke();
 
     const ddTop = padT + navH + 12;
-    const minDd = Math.min(-1.0, ...points.map((p) => p.drawdown_pct));
+    const ddVals = points.map((p) => p.drawdown_pct).filter((v) => Number.isFinite(v));
+    const minDd = Math.min(-1.0, ...ddVals);
     ctx.strokeStyle = lineCol;
     ctx.beginPath();
     ctx.moveTo(padL, ddTop);

@@ -120,7 +120,7 @@ export const PortfolioNavCard: React.FC<PortfolioNavCardProps> = ({
     const rect = canvasRef.current.getBoundingClientRect();
     const padL = 54;
     const padR = 16;
-    const plotW = Math.max(1, rect.width - padL - padR);
+    const plotW = Math.max(40, rect.width - padL - padR);
     const relX = Math.max(0, Math.min(plotW, e.clientX - rect.left - padL));
     const idx = Math.round((relX / plotW) * Math.max(0, series.length - 1));
     setHoverIdx(idx);
