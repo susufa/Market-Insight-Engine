@@ -10,7 +10,8 @@ import {
   ApiClientError,
   apiFetch,
   throwApiError,
-  getRuntimeApiToken,
+  isTerminalSseError,
+  readSseStream,
   ACQUISITION_BASE,
   SYSTEM_BASE,
 } from './client';
@@ -186,10 +187,7 @@ export function subscribeAcquisitionTaskEvents(
         pollTimer = window.setTimeout(poll, 2200);
       } catch (pollErr) {
         if (stopped || controller.signal.aborted) return;
-        if (
-          pollErr instanceof ApiClientError &&
-          (pollErr.status === 401 || pollErr.status === 403 || pollErr.status === 404)
-        ) {
+        if (isTerminalSseError(pollErr)) {
           stopped = true;
           onError?.(pollErr);
           return;
@@ -217,18 +215,14 @@ export function subscribeAcquisitionTaskEvents(
 
   void (async () => {
     try {
-      const headers = new Headers({ Accept: 'text/event-stream' });
-      if (getRuntimeApiToken()) {
-        headers.set('Authorization', `Bearer ${getRuntimeApiToken()}`);
-      }
-      const res = await fetch(
+      const res = await apiFetch(
         `${ACQUISITION_BASE}/tasks/${encodeURIComponent(taskId)}/events`,
         {
           method: 'GET',
-          headers,
-          credentials: 'same-origin',
+          headers: { Accept: 'text/event-stream' },
           signal: controller.signal,
         },
+        { suppressAuthEvent: true },
       );
       if (!res.ok) {
         await throwApiError(res);
@@ -238,66 +232,41 @@ export function subscribeAcquisitionTaskEvents(
         return;
       }
 
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder('utf-8');
-      let buffer = '';
-      let reachedTerminal = false;
-
-      while (!stopped && !controller.signal.aborted) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        buffer = buffer.replace(/\r\n/g, '\n');
-
-        let sepIndex = buffer.indexOf('\n\n');
-        while (sepIndex !== -1) {
-          const block = buffer.slice(0, sepIndex);
-          buffer = buffer.slice(sepIndex + 2);
-          sepIndex = buffer.indexOf('\n\n');
-
-          const dataLines = block
-            .split('\n')
-            .filter((line) => line.startsWith('data:'))
-            .map((line) => line.slice(5).trimStart());
-
-          if (dataLines.length === 0) continue;
-          const rawJson = dataLines.join('\n');
-          try {
-            const parsed = JSON.parse(rawJson) as Partial<AcquisitionTaskEventSnapshot> & {
-              error?: string;
-            };
-            if (parsed.error === 'NOT_FOUND') {
-              onError?.(
-                new ApiClientError({
-                  status: 404,
-                  code: 'NOT_FOUND',
-                  detail: `Task ${taskId} not found`,
-                }),
-              );
-              reachedTerminal = true;
-              break;
-            }
-            if (parsed.task_id && parsed.status) {
-              const snap = parsed as AcquisitionTaskEventSnapshot;
-              onUpdate(snap);
-              if (SSE_TERMINAL_STATES.has(snap.status)) {
-                reachedTerminal = true;
-                break;
-              }
-            }
-          } catch {
-            /* ignore malformed SSE frame */
+      const reachedTerminal = await readSseStream(res.body, {
+        signal: controller.signal,
+        isStopped: () => stopped,
+        crlfMode: 'buffer-crlf',
+        onEvent: (_eventName, rawParsed) => {
+          const parsed = rawParsed as Partial<AcquisitionTaskEventSnapshot> & {
+            error?: string;
+          };
+          if (parsed.error === 'NOT_FOUND') {
+            onError?.(
+              new ApiClientError({
+                status: 404,
+                code: 'NOT_FOUND',
+                detail: `Task ${taskId} not found`,
+              }),
+            );
+            return true;
           }
-        }
-        if (reachedTerminal) break;
-      }
+          if (parsed.task_id && parsed.status) {
+            const snap = parsed as AcquisitionTaskEventSnapshot;
+            onUpdate(snap);
+            if (SSE_TERMINAL_STATES.has(snap.status)) {
+              return true;
+            }
+          }
+          return false;
+        },
+      });
 
       if (!reachedTerminal && !stopped && !controller.signal.aborted) {
         scheduleFallbackPoll();
       }
     } catch (err) {
       if (stopped || controller.signal.aborted) return;
-      if (err instanceof ApiClientError && (err.status === 401 || err.status === 403 || err.status === 404)) {
+      if (isTerminalSseError(err)) {
         stopped = true;
         onError?.(err);
         return;

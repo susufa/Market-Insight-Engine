@@ -18,7 +18,8 @@ import {
   ApiClientError,
   apiFetch,
   throwApiError,
-  getRuntimeApiToken,
+  isTerminalSseError,
+  readSseStream,
   ANALYSIS_BASE,
   PREDICTION_BASE,
   ML_BASE,
@@ -440,16 +441,15 @@ export function subscribeMlTaskEvents(
   const connectStream = async (): Promise<void> => {
     if (stopped || controller.signal.aborted) return;
     try {
-      const headers = new Headers({ Accept: 'text/event-stream' });
-      if (getRuntimeApiToken()) {
-        headers.set('Authorization', `Bearer ${getRuntimeApiToken()}`);
-      }
-      const res = await fetch(`${ML_BASE}/tasks/${encodeURIComponent(taskId)}/events`, {
-        method: 'GET',
-        headers,
-        credentials: 'same-origin',
-        signal: controller.signal,
-      });
+      const res = await apiFetch(
+        `${ML_BASE}/tasks/${encodeURIComponent(taskId)}/events`,
+        {
+          method: 'GET',
+          headers: { Accept: 'text/event-stream' },
+          signal: controller.signal,
+        },
+        { suppressAuthEvent: true },
+      );
       if (!res.ok) {
         await throwApiError(res);
       }
@@ -467,58 +467,37 @@ export function subscribeMlTaskEvents(
         return;
       }
 
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder('utf-8');
-      let buffer = '';
-      let reachedTerminal = false;
-
-      while (!stopped && !controller.signal.aborted) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        retryAttempt = 0;
-        buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
-
-        let sepIndex = buffer.indexOf('\n\n');
-        while (sepIndex !== -1) {
-          const block = buffer.slice(0, sepIndex);
-          buffer = buffer.slice(sepIndex + 2);
-          sepIndex = buffer.indexOf('\n\n');
-
-          const dataLines = block
-            .split('\n')
-            .filter((line) => line.startsWith('data:'))
-            .map((line) => line.slice(5).trimStart());
-          if (dataLines.length === 0) continue;
-
-          try {
-            const parsed = JSON.parse(dataLines.join('\n')) as Partial<MlTrainingTaskRecord> & {
-              error?: string;
-            };
-            if (parsed.error === 'NOT_FOUND') {
-              onError?.(
-                new ApiClientError({
-                  status: 404,
-                  code: 'NOT_FOUND',
-                  detail: `Training task ${taskId} not found`,
-                }),
-              );
-              reachedTerminal = true;
-              break;
-            }
-            if (parsed.task_id && parsed.status) {
-              const snap = parsed as MlTrainingTaskRecord;
-              onUpdate(snap);
-              if (ML_TERMINAL_STATES.has(snap.status)) {
-                reachedTerminal = true;
-                break;
-              }
-            }
-          } catch {
-            /* ignore malformed SSE frame */
+      const reachedTerminal = await readSseStream(res.body, {
+        signal: controller.signal,
+        isStopped: () => stopped,
+        crlfMode: 'chunk-crlf',
+        onChunk: () => {
+          retryAttempt = 0;
+        },
+        onEvent: (_eventName, rawParsed) => {
+          const parsed = rawParsed as Partial<MlTrainingTaskRecord> & {
+            error?: string;
+          };
+          if (parsed.error === 'NOT_FOUND') {
+            onError?.(
+              new ApiClientError({
+                status: 404,
+                code: 'NOT_FOUND',
+                detail: `Training task ${taskId} not found`,
+              }),
+            );
+            return true;
           }
-        }
-        if (reachedTerminal) break;
-      }
+          if (parsed.task_id && parsed.status) {
+            const snap = parsed as MlTrainingTaskRecord;
+            onUpdate(snap);
+            if (ML_TERMINAL_STATES.has(snap.status)) {
+              return true;
+            }
+          }
+          return false;
+        },
+      });
 
       if (reachedTerminal) {
         stopped = true;
@@ -528,10 +507,7 @@ export function subscribeMlTaskEvents(
       }
     } catch (err) {
       if (stopped || controller.signal.aborted) return;
-      if (
-        err instanceof ApiClientError &&
-        (err.status === 401 || err.status === 403 || err.status === 404)
-      ) {
+      if (isTerminalSseError(err)) {
         stopped = true;
         controller.abort();
         onError?.(err);

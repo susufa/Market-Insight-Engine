@@ -16,10 +16,10 @@ import {
   RegionCatalogSyncResponse,
 } from '../types';
 import {
-  ApiClientError,
   apiFetch,
   throwApiError,
-  getRuntimeApiToken,
+  SSE_BACKOFF_SCHEDULE_MS,
+  createSseSubscription,
   MARKET_BASE,
   ANALYSIS_BASE,
 } from './client';
@@ -348,7 +348,7 @@ export async function fetchFxRates(refresh = false): Promise<FxRatesResponse | n
   }
 }
 
-export const MARKET_SSE_BACKOFF_SCHEDULE_MS = [1000, 2000, 4000, 8000, 30000] as const;
+export const MARKET_SSE_BACKOFF_SCHEDULE_MS = SSE_BACKOFF_SCHEDULE_MS;
 
 type MarketSseStatus = 'connecting' | 'live' | 'paused' | 'reconnecting' | 'error';
 type AlertListener = (payload: import('../types').MarketStreamAlertPayload) => void;
@@ -404,181 +404,48 @@ export function subscribeMarketStream(
     onStatus?: (state: 'connecting' | 'live' | 'paused' | 'reconnecting' | 'error') => void;
   },
 ): () => void {
-  let controller: AbortController | null = null;
-  let stopped = false;
-  let retryTimer = 0;
-  let stableTimer = 0;
-  let attempt = 0;
   _sharedStreamActiveCount += 1;
-
-  const isHidden = () =>
-    typeof document !== 'undefined' && document.visibilityState === 'hidden';
-
-  const reportStatus = (state: MarketSseStatus) => {
-    handlers.onStatus?.(state);
-    emitSharedMarketStatus(state);
-  };
-
-  const cleanupConnection = () => {
-    window.clearTimeout(retryTimer);
-    window.clearTimeout(stableTimer);
-    retryTimer = 0;
-    stableTimer = 0;
-    if (controller) {
-      controller.abort();
-      controller = null;
-    }
-  };
-
-  const connect = async () => {
-    if (stopped || isHidden()) {
-      if (!stopped && isHidden()) reportStatus('paused');
-      return;
-    }
-    cleanupConnection();
-    const localController = new AbortController();
-    controller = localController;
-    reportStatus(attempt === 0 ? 'connecting' : 'reconnecting');
-
-    const qs = new URLSearchParams();
-    if (params.symbols && params.symbols.length > 0) {
-      qs.set('symbols', params.symbols.join(','));
-    }
-    qs.set('include_indices', String(params.include_indices ?? true));
-    qs.set('include_alerts', String(params.include_alerts ?? true));
-    if (params.interval_ms) qs.set('interval_ms', String(params.interval_ms));
-
-    try {
-      const headers = new Headers({ Accept: 'text/event-stream' });
-      if (getRuntimeApiToken()) {
-        headers.set('Authorization', `Bearer ${getRuntimeApiToken()}`);
-      }
-      const res = await fetch(`${MARKET_BASE}/stream?${qs.toString()}`, {
-        method: 'GET',
-        headers,
-        credentials: 'same-origin',
-        signal: localController.signal,
-      });
-      if (!res.ok || !res.body) {
-        if (res.status === 401 && typeof window !== 'undefined') {
-          window.dispatchEvent(new CustomEvent('mie:auth-required'));
-        }
-        await throwApiError(res);
-      }
-      reportStatus('live');
-      // Only reset backoff after a valid event arrives OR connection stays healthy >= 3s.
-      stableTimer = window.setTimeout(() => {
-        if (!stopped && !localController.signal.aborted) {
-          attempt = 0;
-        }
-      }, 3000);
-
-      const reader = res.body!.getReader();
-      const decoder = new TextDecoder('utf-8');
-      let buffer = '';
-      let trailingCr = false;
-
-      while (!stopped && !localController.signal.aborted) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        const rawChunk = decoder.decode(value, { stream: true });
-        const combined: string = trailingCr ? `\r${rawChunk}` : rawChunk;
-        trailingCr = combined.endsWith('\r');
-        const slice: string = trailingCr ? combined.slice(0, -1) : combined;
-        buffer += slice.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-
-        let sepIndex = buffer.indexOf('\n\n');
-        while (sepIndex !== -1) {
-          const block = buffer.slice(0, sepIndex);
-          buffer = buffer.slice(sepIndex + 2);
-          sepIndex = buffer.indexOf('\n\n');
-
-          let eventName = 'message';
-          const dataLines: string[] = [];
-          for (const line of block.split('\n')) {
-            if (!line || line.startsWith(':')) continue;
-            if (line.startsWith('event:')) {
-              eventName = line.slice(6).trim();
-            } else if (line.startsWith('data:')) {
-              dataLines.push(line.slice(5).trimStart());
-            }
-          }
-          if (dataLines.length === 0) continue;
-          try {
-            const parsed = JSON.parse(dataLines.join('\n')) as unknown;
-            attempt = 0;
-            if (eventName === 'quote_delta') {
-              handlers.onQuoteDelta?.(
-                parsed as import('../types').MarketStreamQuoteDeltaPayload,
-              );
-            } else if (eventName === 'indices_delta') {
-              handlers.onIndicesDelta?.(
-                parsed as import('../types').GlobalIndicesSummaryResponse,
-              );
-            } else if (eventName === 'alert_triggered') {
-              const alertPayload = parsed as import('../types').MarketStreamAlertPayload;
-              handlers.onAlertTriggered?.(alertPayload);
-              emitSharedMarketAlert(alertPayload);
-            } else if (eventName === 'system_status') {
-              handlers.onSystemStatus?.(
-                parsed as { status: string; version: string; error_count: number; ts: string },
-              );
-            }
-          } catch {
-            /* ignore malformed SSE frame */
-          }
-        }
-      }
-    } catch (err) {
-      if (stopped || localController.signal.aborted) return;
-      reportStatus('error');
-      if (
-        err instanceof ApiClientError &&
-        (err.status === 401 || err.status === 403 || err.status === 404)
-      ) {
-        stopped = true;
-        return;
-      }
-    } finally {
-      window.clearTimeout(stableTimer);
-      stableTimer = 0;
-    }
-
-    if (!stopped && !localController.signal.aborted && !isHidden()) {
-      const idx = Math.min(attempt, MARKET_SSE_BACKOFF_SCHEDULE_MS.length - 1);
-      const base = MARKET_SSE_BACKOFF_SCHEDULE_MS[idx];
-      const jitter = 0.8 + Math.random() * 0.4;
-      const delayMs = Math.max(250, Math.round(base * jitter));
-      attempt += 1;
-      retryTimer = window.setTimeout(() => {
-        void connect();
-      }, delayMs);
-    }
-  };
-
-  const handleVisibility = () => {
-    if (stopped) return;
-    if (isHidden()) {
-      cleanupConnection();
-      reportStatus('paused');
-    } else {
-      attempt = 0;
-      void connect();
-    }
-  };
-
-  if (typeof document !== 'undefined') {
-    document.addEventListener('visibilitychange', handleVisibility);
+  const qs = new URLSearchParams();
+  if (params.symbols && params.symbols.length > 0) {
+    qs.set('symbols', params.symbols.join(','));
   }
-  void connect();
+  qs.set('include_indices', String(params.include_indices ?? true));
+  qs.set('include_alerts', String(params.include_alerts ?? true));
+  if (params.interval_ms) qs.set('interval_ms', String(params.interval_ms));
+
+  const unsubscribe = createSseSubscription<unknown>({
+    url: `${MARKET_BASE}/stream?${qs.toString()}`,
+    reconnect: true,
+    pauseWhenHidden: true,
+    emitReconnectOnSchedule: false,
+    onStatus: (state) => {
+      handlers.onStatus?.(state);
+      emitSharedMarketStatus(state);
+    },
+    onEvent: (eventName, parsed) => {
+      if (eventName === 'quote_delta') {
+        handlers.onQuoteDelta?.(
+          parsed as import('../types').MarketStreamQuoteDeltaPayload,
+        );
+      } else if (eventName === 'indices_delta') {
+        handlers.onIndicesDelta?.(
+          parsed as import('../types').GlobalIndicesSummaryResponse,
+        );
+      } else if (eventName === 'alert_triggered') {
+        const alertPayload = parsed as import('../types').MarketStreamAlertPayload;
+        handlers.onAlertTriggered?.(alertPayload);
+        emitSharedMarketAlert(alertPayload);
+      } else if (eventName === 'system_status') {
+        handlers.onSystemStatus?.(
+          parsed as { status: string; version: string; error_count: number; ts: string },
+        );
+      }
+    },
+  });
 
   return () => {
-    stopped = true;
     _sharedStreamActiveCount = Math.max(0, _sharedStreamActiveCount - 1);
-    if (typeof document !== 'undefined') {
-      document.removeEventListener('visibilitychange', handleVisibility);
-    }
-    cleanupConnection();
+    unsubscribe();
   };
 }
 

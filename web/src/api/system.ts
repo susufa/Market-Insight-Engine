@@ -15,6 +15,8 @@ import {
   apiFetch,
   throwApiError,
   getRuntimeApiToken,
+  isTerminalSseError,
+  readSseStream,
   MARKET_BASE,
   ACQUISITION_BASE,
   ALERTS_BASE,
@@ -285,16 +287,15 @@ export function subscribeSystemLogs(
     qs.set('tail', String(params.tail ?? 120));
 
     try {
-      const headers = new Headers({ Accept: 'text/event-stream' });
-      if (getRuntimeApiToken()) {
-        headers.set('Authorization', `Bearer ${getRuntimeApiToken()}`);
-      }
-      const res = await fetch(`${SYSTEM_BASE}/logs/stream?${qs.toString()}`, {
-        method: 'GET',
-        headers,
-        credentials: 'same-origin',
-        signal: controller.signal,
-      });
+      const res = await apiFetch(
+        `${SYSTEM_BASE}/logs/stream?${qs.toString()}`,
+        {
+          method: 'GET',
+          headers: { Accept: 'text/event-stream' },
+          signal: controller.signal,
+        },
+        { suppressAuthEvent: true },
+      );
 
       if (!res.ok || !res.body) {
         await throwApiError(res);
@@ -302,44 +303,21 @@ export function subscribeSystemLogs(
 
       attempt = 0;
       onStatus?.('live');
-      const reader = res.body!.getReader();
-      const decoder = new TextDecoder('utf-8');
-      let buffer = '';
-
-      while (!stopped && !controller.signal.aborted) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        buffer = buffer.replace(/\r\n/g, '\n');
-
-        let sepIndex = buffer.indexOf('\n\n');
-        while (sepIndex !== -1) {
-          const block = buffer.slice(0, sepIndex);
-          buffer = buffer.slice(sepIndex + 2);
-          sepIndex = buffer.indexOf('\n\n');
-
-          const dataLines = block
-            .split('\n')
-            .filter((line) => line.startsWith('data:'))
-            .map((line) => line.slice(5).trimStart());
-          if (dataLines.length === 0) continue;
-          try {
-            const parsed = JSON.parse(dataLines.join('\n')) as SystemLogEntry;
-            if (typeof parsed.id === 'number' && parsed.message !== undefined) {
-              onEntry(parsed);
-            }
-          } catch {
-            /* ignore malformed SSE event */
+      await readSseStream(res.body!, {
+        signal: controller.signal,
+        isStopped: () => stopped,
+        crlfMode: 'buffer-crlf',
+        onEvent: (_eventName, rawParsed) => {
+          const parsed = rawParsed as SystemLogEntry;
+          if (typeof parsed.id === 'number' && parsed.message !== undefined) {
+            onEntry(parsed);
           }
-        }
-      }
+        },
+      });
     } catch (err) {
       if (stopped || controller.signal.aborted) return;
       onStatus?.('error', err);
-      if (
-        err instanceof ApiClientError &&
-        (err.status === 401 || err.status === 403 || err.status === 404)
-      ) {
+      if (isTerminalSseError(err)) {
         stopped = true;
         return;
       }

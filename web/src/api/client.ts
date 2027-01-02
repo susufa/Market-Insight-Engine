@@ -125,11 +125,89 @@ export interface SseSubscriptionOptions<T = unknown> {
   suppressAuthEvent?: boolean;
   reconnect?: boolean;
   pauseWhenHidden?: boolean;
+  emitReconnectOnSchedule?: boolean;
   onEvent: (eventName: string, data: T, raw: string) => void;
   onOpen?: () => void;
   onError?: (err: unknown) => void;
   onClose?: () => void;
   onStatus?: (state: 'connecting' | 'live' | 'paused' | 'reconnecting' | 'error') => void;
+}
+
+export function isTerminalSseError(err: unknown): boolean {
+  return (
+    err instanceof ApiClientError &&
+    (err.status === 401 || err.status === 403 || err.status === 404)
+  );
+}
+
+/**
+ * Shared fetch()-body SSE frame reader.
+ * `crlfMode` preserves endpoint-specific CRLF quirks until any protocol fix is approved:
+ * - `'buffered'` (default): buffers trailing CR across chunks and normalizes bare CR.
+ * - `'buffer-crlf'`: joins chunk before replacing `\r\n` (handles split CRLF, keeps bare CR).
+ * - `'chunk-crlf'`: replaces `\r\n` per chunk before appending (legacy `prediction.ts` quirk).
+ */
+export async function readSseStream(
+  body: ReadableStream<Uint8Array>,
+  options: {
+    signal: AbortSignal;
+    isStopped?: () => boolean;
+    onChunk?: () => void;
+    crlfMode?: 'buffered' | 'buffer-crlf' | 'chunk-crlf';
+    onEvent: (eventName: string, parsed: unknown, raw: string) => boolean | void;
+  },
+): Promise<boolean> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder('utf-8');
+  const crlfMode = options.crlfMode ?? 'buffered';
+  let buffer = '';
+  let trailingCr = false;
+
+  while (!options.isStopped?.() && !options.signal.aborted) {
+    const { done, value } = await reader.read();
+    if (done || options.isStopped?.() || options.signal.aborted) break;
+    options.onChunk?.();
+    const decoded = decoder.decode(value, { stream: true });
+    if (crlfMode === 'buffered') {
+      const next = appendSseChunk(trailingCr, buffer, decoded);
+      buffer = next.buffer;
+      trailingCr = next.trailingCr;
+    } else if (crlfMode === 'buffer-crlf') {
+      buffer = (buffer + decoded).replace(/\r\n/g, '\n');
+    } else {
+      buffer += decoded.replace(/\r\n/g, '\n');
+    }
+
+    let sepIndex = buffer.indexOf('\n\n');
+    while (sepIndex !== -1) {
+      const block = buffer.slice(0, sepIndex);
+      buffer = buffer.slice(sepIndex + 2);
+      sepIndex = buffer.indexOf('\n\n');
+
+      let eventName = 'message';
+      const dataLines: string[] = [];
+      for (const line of block.split('\n')) {
+        if (!line || line.startsWith(':')) continue;
+        if (line.startsWith('event:')) {
+          eventName = line.slice(6).trim();
+        } else if (line.startsWith('data:')) {
+          dataLines.push(line.slice(5).trimStart());
+        }
+      }
+      if (dataLines.length === 0) continue;
+      const raw = dataLines.join('\n');
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(raw);
+      } catch {
+        continue;
+      }
+      if (options.onEvent(eventName, parsed, raw) === true) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 /** Normalize CRLF across chunk boundaries without dropping a split `\r` + `\n`. */
@@ -205,7 +283,9 @@ export function createSseSubscription<T = unknown>(
     if (stopped || !shouldReconnect || isHidden()) return;
     const delayMs = computeSseBackoffMs(attempt);
     attempt += 1;
-    options.onStatus?.('reconnecting');
+    if (options.emitReconnectOnSchedule !== false) {
+      options.onStatus?.('reconnecting');
+    }
     retryTimer = window.setTimeout(() => {
       void connect();
     }, delayMs);
@@ -246,48 +326,15 @@ export function createSseSubscription<T = unknown>(
         }
       }, 3000);
 
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder('utf-8');
-      let buffer = '';
-      let trailingCr = false;
-
-      while (!stopped && !localController.signal.aborted) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        const decoded = decoder.decode(value, { stream: true });
-        const next = appendSseChunk(trailingCr, buffer, decoded);
-        buffer = next.buffer;
-        trailingCr = next.trailingCr;
-
-        let sepIndex = buffer.indexOf('\n\n');
-        while (sepIndex !== -1) {
-          const block = buffer.slice(0, sepIndex);
-          buffer = buffer.slice(sepIndex + 2);
-          sepIndex = buffer.indexOf('\n\n');
-
-          let eventName = 'message';
-          const dataLines: string[] = [];
-          for (const line of block.split('\n')) {
-            if (!line || line.startsWith(':')) continue;
-            if (line.startsWith('event:')) {
-              eventName = line.slice(6).trim();
-            } else if (line.startsWith('data:')) {
-              dataLines.push(line.slice(5).trimStart());
-            }
-          }
-          if (dataLines.length === 0) continue;
-          const raw = dataLines.join('\n');
-          let parsed: unknown;
-          try {
-            parsed = JSON.parse(raw);
-          } catch {
-            continue;
-          }
+      await readSseStream(res.body, {
+        signal: localController.signal,
+        isStopped: () => stopped,
+        onEvent: (eventName, parsed, raw) => {
           receivedEvent = true;
           attempt = 0;
           options.onEvent(eventName, parsed as T, raw);
-        }
-      }
+        },
+      });
       if (!stopped && !localController.signal.aborted) {
         options.onClose?.();
         if (shouldReconnect) {
@@ -302,10 +349,7 @@ export function createSseSubscription<T = unknown>(
       if (stopped || localController.signal.aborted) return;
       options.onStatus?.('error');
       options.onError?.(err);
-      if (
-        err instanceof ApiClientError &&
-        (err.status === 401 || err.status === 403 || err.status === 404)
-      ) {
+      if (isTerminalSseError(err)) {
         stopped = true;
         return;
       }
