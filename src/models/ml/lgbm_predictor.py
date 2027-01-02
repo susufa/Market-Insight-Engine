@@ -34,12 +34,22 @@ from models.artifact_security import (
 from models.thresholds import (
     ThresholdMode,
     ThresholdPolicy,
+    build_normal_batch_bounds,
+    build_normal_forecast_output,
     build_threshold_policy,
-    compute_state_probabilities,
 )
 from models.validation.oof import compute_purged_oof_scale
 
 logger = logging.getLogger(__name__)
+
+
+def _as_2d_features(features: pl.DataFrame | np.ndarray) -> np.ndarray:
+    arr = (
+        features.to_numpy()
+        if isinstance(features, pl.DataFrame)
+        else np.asarray(features, dtype=float)
+    )
+    return arr.reshape(1, -1) if arr.ndim == 1 else arr
 
 
 class LightGBMPredictor(BasePredictor):
@@ -208,42 +218,13 @@ class LightGBMPredictor(BasePredictor):
         if not self._fitted:
             raise RuntimeError("Model has not been fitted yet.")
 
-        X = (
-            features.to_numpy()
-            if isinstance(features, pl.DataFrame)
-            else np.asarray(features, dtype=float)
-        )
-
-        if X.ndim == 1:
-            X = X.reshape(1, -1)
-
+        X = _as_2d_features(features)
         y_preds = (
             self._booster.predict(X)
             if self._booster is not None
             else self._model.predict(X)
         )
         y_pred = float(y_preds[-1])
-
-        # 80% confidence interval: z = 1.2816; 95% confidence interval: z = 1.960
-        z80 = 1.2816
-        z95 = 1.960
-        lower = y_pred - z80 * self._residual_std
-        upper = y_pred + z80 * self._residual_std
-        lower_95 = y_pred - z95 * self._residual_std
-        upper_95 = y_pred + z95 * self._residual_std
-
-        active_policy = (
-            self._threshold_policy
-            if self._threshold_policy.horizon == horizon
-            else build_threshold_policy(
-                None,
-                horizon=horizon,
-                mode=self._threshold_mode,
-                base_pct=self._threshold_policy.base_pct,
-                base_horizon=self._threshold_policy.base_horizon,
-            )
-        )
-        probs = compute_state_probabilities(y_pred, self._residual_std, active_policy)
 
         # Normalized feature importance from active booster (works cleanly after artifact load)
         importances = self._feature_importances_array()
@@ -254,21 +235,17 @@ class LightGBMPredictor(BasePredictor):
 
         sorted_imp = dict(sorted(feat_imp.items(), key=lambda kv: kv[1], reverse=True)[:5])
 
-        return {
-            "point_estimate": round(y_pred, 5),
-            "lower_bound": round(lower, 5),
-            "upper_bound": round(upper, 5),
-            "lower_bound_95": round(lower_95, 5),
-            "upper_bound_95": round(upper_95, 5),
-            "confidence": 0.80,
-            "probabilities": probs,
-            "threshold_policy": active_policy.model_dump(mode="json"),
-            "uncertainty_source": self._uncertainty_source,
-            "feature_importance": sorted_imp,
-            "model_name": self.model_name,
-            "model_version": self.model_version,
-            "as_of": as_of,
-        }
+        return build_normal_forecast_output(
+            y_pred, self._residual_std,
+            threshold_policy=self._threshold_policy,
+            threshold_mode=self._threshold_mode,
+            horizon=horizon,
+            uncertainty_source=self._uncertainty_source,
+            feature_importance=sorted_imp,
+            model_name=self.model_name,
+            model_version=self.model_version,
+            as_of=as_of,
+        )
 
     def predict_batch(
         self,
@@ -280,27 +257,14 @@ class LightGBMPredictor(BasePredictor):
         _ = horizon
         if not self._fitted:
             raise RuntimeError("Model has not been fitted yet.")
-        X = (
-            features.to_numpy()
-            if isinstance(features, pl.DataFrame)
-            else np.asarray(features, dtype=float)
-        )
-        if X.ndim == 1:
-            X = X.reshape(1, -1)
+        X = _as_2d_features(features)
         raw = (
             self._booster.predict(X)
             if self._booster is not None
             else self._model.predict(X)
         )
         y_raw = np.asarray(raw, dtype=float)
-        z80 = 1.2816
-        z95 = 1.960
-        lo80 = np.round(y_raw - z80 * self._residual_std, 5)
-        hi80 = np.round(y_raw + z80 * self._residual_std, 5)
-        lo95 = np.round(y_raw - z95 * self._residual_std, 5)
-        hi95 = np.round(y_raw + z95 * self._residual_std, 5)
-        y_preds = np.round(y_raw, 5)
-        return y_preds, lo80, hi80, lo95, hi95
+        return build_normal_batch_bounds(y_raw, self._residual_std)
 
     def evaluate(
         self,

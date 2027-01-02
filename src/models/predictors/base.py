@@ -21,10 +21,12 @@ from core.version import APP_VERSION
 from models.artifact_security import atomic_write_text, compute_config_fingerprint, safe_read_bytes
 from models.calibration.conformal import ConformalIntervalCalibrator
 from models.thresholds import (
+    Z80,
     ThresholdMode,
     ThresholdPolicy,
     build_threshold_policy,
     compute_state_probabilities,
+    resolve_active_threshold_policy,
 )
 
 
@@ -190,6 +192,69 @@ class QuantPredictorAdapter(ABC):
         self.train_end = train_end
         self.fitted = True
 
+    def _build_forecast_output(
+        self,
+        point_estimate: float,
+        lo80: float,
+        up80: float,
+        lo95: float,
+        up95: float,
+        *,
+        horizon: int,
+        probs: dict[str, float],
+        active_policy: ThresholdPolicy,
+        as_of: datetime,
+        fallback_used: bool | None = None,
+        fallback_reason: str | None = None,
+        extra: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Assemble multi-step forecast curves, top-5 feature importances, and metadata."""
+        curves = build_horizon_band_curves(
+            point_estimate=point_estimate,
+            lo80=lo80,
+            up80=up80,
+            lo95=lo95,
+            up95=up95,
+            horizon=horizon,
+        )
+        imp_arr = np.abs(np.asarray(self.raw_feature_importances(), dtype=float))
+        total_imp = float(np.sum(imp_arr)) + 1e-9
+        feat_imp = {
+            name: round(float(val / total_imp), 4)
+            for name, val in zip(self.feature_names, imp_arr, strict=False)
+        }
+        top5 = dict(sorted(feat_imp.items(), key=lambda kv: kv[1], reverse=True)[:5])
+        payload: dict[str, Any] = {
+            "point_estimate": round(point_estimate, 5),
+            "lower_bound": round(lo80, 5),
+            "upper_bound": round(up80, 5),
+            "lower_bound_95": round(lo95, 5),
+            "upper_bound_95": round(up95, 5),
+            "confidence": 0.80,
+            "probabilities": probs,
+            "threshold_policy": active_policy.model_dump(mode="json"),
+            "uncertainty_source": self.uncertainty_source,
+            "conformal_calibration": self.conformal.to_dict(),
+            "band_80_lower": curves["band_80_lower"],
+            "band_80_upper": curves["band_80_upper"],
+            "band_95_lower": curves["band_95_lower"],
+            "band_95_upper": curves["band_95_upper"],
+            "point_curve": curves["point_curve"],
+            "feature_importance": top5,
+            "model_name": self.model_name,
+            "model_version": self.model_version,
+            "model_family": self.model_family,
+            "effective_family": self.effective_family,
+            "fallback_used": self.fallback_used if fallback_used is None else fallback_used,
+            "fallback_reason": (
+                self.fallback_reason if fallback_used is None else fallback_reason
+            ),
+        }
+        if extra:
+            payload.update(extra)
+        payload["as_of"] = as_of
+        return payload
+
     def predict_latest(
         self,
         X_last: np.ndarray,
@@ -217,61 +282,13 @@ class QuantPredictorAdapter(ABC):
         lo95 = float(min(lo80, lo95_arr[0]))
         up95 = float(max(up80, up95_arr[0]))
 
-        eff_std = max(1e-4, float((up80 - lo80) / (2.0 * 1.2816)))
-        active_policy = (
-            self.threshold_policy
-            if self.threshold_policy.horizon == eff_h
-            else build_threshold_policy(
-                None,
-                horizon=eff_h,
-                mode=ThresholdMode.HORIZON_SCALED,
-                base_pct=self.threshold_policy.base_pct,
-                base_horizon=self.threshold_policy.base_horizon,
-            )
-        )
+        eff_std = max(1e-4, float((up80 - lo80) / (2.0 * Z80)))
+        active_policy = resolve_active_threshold_policy(self.threshold_policy, horizon=eff_h)
         probs = compute_state_probabilities(pt, eff_std, active_policy)
-        curves = build_horizon_band_curves(
-            point_estimate=pt,
-            lo80=lo80,
-            up80=up80,
-            lo95=lo95,
-            up95=up95,
-            horizon=eff_h,
+        return self._build_forecast_output(
+            pt, lo80, up80, lo95, up95,
+            horizon=eff_h, probs=probs, active_policy=active_policy, as_of=as_of,
         )
-
-        imp_arr = np.abs(np.asarray(self.raw_feature_importances(), dtype=float))
-        total_imp = float(np.sum(imp_arr)) + 1e-9
-        feat_imp = {
-            name: round(float(val / total_imp), 4)
-            for name, val in zip(self.feature_names, imp_arr, strict=False)
-        }
-        top5 = dict(sorted(feat_imp.items(), key=lambda kv: kv[1], reverse=True)[:5])
-
-        return {
-            "point_estimate": round(pt, 5),
-            "lower_bound": round(lo80, 5),
-            "upper_bound": round(up80, 5),
-            "lower_bound_95": round(lo95, 5),
-            "upper_bound_95": round(up95, 5),
-            "confidence": 0.80,
-            "probabilities": probs,
-            "threshold_policy": active_policy.model_dump(mode="json"),
-            "uncertainty_source": self.uncertainty_source,
-            "conformal_calibration": self.conformal.to_dict(),
-            "band_80_lower": curves["band_80_lower"],
-            "band_80_upper": curves["band_80_upper"],
-            "band_95_lower": curves["band_95_lower"],
-            "band_95_upper": curves["band_95_upper"],
-            "point_curve": curves["point_curve"],
-            "feature_importance": top5,
-            "model_name": self.model_name,
-            "model_version": self.model_version,
-            "model_family": self.model_family,
-            "effective_family": self.effective_family,
-            "fallback_used": self.fallback_used,
-            "fallback_reason": self.fallback_reason,
-            "as_of": as_of,
-        }
 
     def save_safe(self, directory: Path) -> Path:
         """Atomically persist native weights and `adapter_meta.json` cleanly."""

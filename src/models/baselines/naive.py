@@ -20,10 +20,12 @@ from core.interfaces.predictor import BasePredictor
 from core.security import resolve_safe_path
 from models.artifact_security import atomic_write_text, compute_config_fingerprint, safe_read_bytes
 from models.thresholds import (
+    Z80,
+    Z95,
     ThresholdMode,
     ThresholdPolicy,
+    build_normal_forecast_output,
     build_threshold_policy,
-    compute_state_probabilities,
 )
 from models.validation.oof import compute_purged_oof_scale
 
@@ -146,42 +148,17 @@ class NaiveBaselinePredictor(BasePredictor):
         """
         Predict future return and uncertainty bounds.
         """
-        # 80% confidence interval: z = 1.2816; 95% confidence interval: z = 1.960
-        z80 = 1.2816
-        z95 = 1.960
-        lower = self._drift - z80 * self._std
-        upper = self._drift + z80 * self._std
-        lower_95 = self._drift - z95 * self._std
-        upper_95 = self._drift + z95 * self._std
-
-        active_policy = (
-            self._threshold_policy
-            if self._threshold_policy.horizon == horizon
-            else build_threshold_policy(
-                None,
-                horizon=horizon,
-                mode=self._threshold_mode,
-                base_pct=self._threshold_policy.base_pct,
-                base_horizon=self._threshold_policy.base_horizon,
-            )
+        return build_normal_forecast_output(
+            self._drift, self._std,
+            threshold_policy=self._threshold_policy,
+            threshold_mode=self._threshold_mode,
+            horizon=horizon,
+            uncertainty_source=self._uncertainty_source,
+            feature_importance={"drift_historical": 1.0},
+            model_name=self.model_name,
+            model_version=self.model_version,
+            as_of=as_of,
         )
-        probs = compute_state_probabilities(self._drift, self._std, active_policy)
-
-        return {
-            "point_estimate": round(self._drift, 5),
-            "lower_bound": round(lower, 5),
-            "upper_bound": round(upper, 5),
-            "lower_bound_95": round(lower_95, 5),
-            "upper_bound_95": round(upper_95, 5),
-            "confidence": 0.80,
-            "probabilities": probs,
-            "threshold_policy": active_policy.model_dump(mode="json"),
-            "uncertainty_source": self._uncertainty_source,
-            "feature_importance": {"drift_historical": 1.0},
-            "model_name": self.model_name,
-            "model_version": self.model_version,
-            "as_of": as_of,
-        }
 
     def predict_batch(
         self,
@@ -198,13 +175,11 @@ class NaiveBaselinePredictor(BasePredictor):
                      if np.asarray(features).ndim == 1
                      else np.asarray(features).shape[0])
         )
-        z80 = 1.2816
-        z95 = 1.960
         pt = round(self._drift, 5)
-        lo80 = round(self._drift - z80 * self._std, 5)
-        hi80 = round(self._drift + z80 * self._std, 5)
-        lo95 = round(self._drift - z95 * self._std, 5)
-        hi95 = round(self._drift + z95 * self._std, 5)
+        lo80 = round(self._drift - Z80 * self._std, 5)
+        hi80 = round(self._drift + Z80 * self._std, 5)
+        lo95 = round(self._drift - Z95 * self._std, 5)
+        hi95 = round(self._drift + Z95 * self._std, 5)
         return (
             np.full(n, pt, dtype=float),
             np.full(n, lo80, dtype=float),

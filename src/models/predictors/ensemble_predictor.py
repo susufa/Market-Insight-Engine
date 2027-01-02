@@ -32,11 +32,7 @@ from models.artifact_security import (
     save_json_payload,
 )
 from models.calibration.conformal import ConformalIntervalCalibrator
-from models.predictors.base import (
-    QuantPredictorAdapter,
-    build_horizon_band_curves,
-    extract_vol_vector,
-)
+from models.predictors.base import QuantPredictorAdapter, extract_vol_vector
 from models.predictors.ensemble_weights import (
     CORE_ENSEMBLE_BASE_FAMILIES,
     _blend_member_probabilities,
@@ -44,9 +40,12 @@ from models.predictors.ensemble_weights import (
     compute_weights_from_oos,
 )
 from models.thresholds import (
+    Z80,
+    Z95,
     ThresholdMode,
     build_threshold_policy,
     compute_state_probabilities,
+    resolve_active_threshold_policy,
 )
 
 
@@ -322,17 +321,7 @@ class EnsembleQuantPredictor(QuantPredictorAdapter):
         vol_vec = extract_vol_vector(row_last, self.feature_names)
         vol_latest = float(vol_vec[0]) if vol_vec is not None else None
 
-        active_policy = (
-            self.threshold_policy
-            if self.threshold_policy.horizon == eff_h
-            else build_threshold_policy(
-                None,
-                horizon=eff_h,
-                mode=ThresholdMode.HORIZON_SCALED,
-                base_pct=self.threshold_policy.base_pct,
-                base_horizon=self.threshold_policy.base_horizon,
-            )
-        )
+        active_policy = resolve_active_threshold_policy(self.threshold_policy, horizon=eff_h)
 
         member_pts: list[tuple[float, float]] = []
         member_r80: list[tuple[float, float]] = []
@@ -353,7 +342,7 @@ class EnsembleQuantPredictor(QuantPredictorAdapter):
             )
             r80_i = max(1e-4, float((mup80[0] - mlo80[0]) * 0.5))
             r95_i = max(r80_i, float((mup95[0] - mlo95[0]) * 0.5))
-            std_i = max(1e-4, r80_i / 1.2816)
+            std_i = max(1e-4, r80_i / Z80)
             probs_i = compute_state_probabilities(pt_i, std_i, active_policy)
             member_pts.append((w, pt_i))
             member_r80.append((w, r80_i))
@@ -380,8 +369,8 @@ class EnsembleQuantPredictor(QuantPredictorAdapter):
         cal_r80 = max(1e-4, float((ens_up80[0] - ens_lo80[0]) * 0.5))
         cal_r95 = max(cal_r80, float((ens_up95[0] - ens_lo95[0]) * 0.5))
 
-        member_blend_r80 = math.hypot(avg_r80, 1.2816 * disp_std)
-        member_blend_r95 = math.hypot(avg_r95, 1.9600 * disp_std)
+        member_blend_r80 = math.hypot(avg_r80, Z80 * disp_std)
+        member_blend_r95 = math.hypot(avg_r95, Z95 * disp_std)
 
         final_r80 = 0.65 * cal_r80 + 0.35 * member_blend_r80
         final_r95 = max(final_r80, 0.65 * cal_r95 + 0.35 * member_blend_r95)
@@ -392,57 +381,26 @@ class EnsembleQuantPredictor(QuantPredictorAdapter):
         up95 = max(up80, pt + final_r95)
 
         probs = _blend_member_probabilities(member_probs)
-        curves = build_horizon_band_curves(
-            point_estimate=pt,
-            lo80=lo80,
-            up80=up80,
-            lo95=lo95,
-            up95=up95,
+        return self._build_forecast_output(
+            pt, lo80, up80, lo95, up95,
             horizon=eff_h,
-        )
-
-        imp_arr = np.abs(np.asarray(self.raw_feature_importances(), dtype=float))
-        total_imp = float(np.sum(imp_arr)) + 1e-9
-        feat_imp = {
-            name: round(float(val / total_imp), 4)
-            for name, val in zip(self.feature_names, imp_arr, strict=False)
-        }
-        top5 = dict(sorted(feat_imp.items(), key=lambda kv: kv[1], reverse=True)[:5])
-
-        return {
-            "point_estimate": round(pt, 5),
-            "lower_bound": round(lo80, 5),
-            "upper_bound": round(up80, 5),
-            "lower_bound_95": round(lo95, 5),
-            "upper_bound_95": round(up95, 5),
-            "confidence": 0.80,
-            "probabilities": probs,
-            "threshold_policy": active_policy.model_dump(mode="json"),
-            "uncertainty_source": self.uncertainty_source,
-            "conformal_calibration": self.conformal.to_dict(),
-            "band_80_lower": curves["band_80_lower"],
-            "band_80_upper": curves["band_80_upper"],
-            "band_95_lower": curves["band_95_lower"],
-            "band_95_upper": curves["band_95_upper"],
-            "point_curve": curves["point_curve"],
-            "feature_importance": top5,
-            "model_name": self.model_name,
-            "model_version": self.model_version,
-            "model_family": self.model_family,
-            "effective_family": self.effective_family,
-            "fallback_used": self.naive_fallback,
-            "fallback_reason": "naive_fallback" if self.naive_fallback else None,
-            "ensemble_weights": list(self.member_weights),
-            "ensemble_meta": {
-                "naive_fallback": self.naive_fallback,
-                "naive_mae": self.naive_mae,
-                "excluded_models": list(self.excluded_models),
-                "member_count": len(self.member_weights),
-                "dispersion_std": round(disp_std, 6),
-                "vol_reduction_pct": self.vol_reduction_pct,
+            probs=probs,
+            active_policy=active_policy,
+            as_of=as_of,
+            fallback_used=self.naive_fallback,
+            fallback_reason="naive_fallback" if self.naive_fallback else None,
+            extra={
+                "ensemble_weights": list(self.member_weights),
+                "ensemble_meta": {
+                    "naive_fallback": self.naive_fallback,
+                    "naive_mae": self.naive_mae,
+                    "excluded_models": list(self.excluded_models),
+                    "member_count": len(self.member_weights),
+                    "dispersion_std": round(disp_std, 6),
+                    "vol_reduction_pct": self.vol_reduction_pct,
+                },
             },
-            "as_of": as_of,
-        }
+        )
 
     def _save_model_payload(self, directory: Path) -> str:
         """

@@ -27,10 +27,20 @@ from models.artifact_security import atomic_write_text, compute_config_fingerpri
 from models.thresholds import (
     ThresholdMode,
     ThresholdPolicy,
+    build_normal_batch_bounds,
+    build_normal_forecast_output,
     build_threshold_policy,
-    compute_state_probabilities,
 )
 from models.validation.oof import compute_purged_oof_scale
+
+
+def _as_2d_features(features: pl.DataFrame | np.ndarray) -> np.ndarray:
+    arr = (
+        features.to_numpy()
+        if isinstance(features, pl.DataFrame)
+        else np.asarray(features, dtype=float)
+    )
+    return arr.reshape(1, -1) if arr.ndim == 1 else arr
 
 
 def _fit_standard_params(X: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -196,37 +206,8 @@ class MovingAverageLinearPredictor(BasePredictor):
         if not self._fitted:
             raise RuntimeError("Model has not been fitted yet.")
 
-        X = (
-            features.to_numpy()
-            if isinstance(features, pl.DataFrame)
-            else np.asarray(features, dtype=float)
-        )
-
-        if X.ndim == 1:
-            X = X.reshape(1, -1)
-
-        X_scaled = self._transform_X(X)
+        X_scaled = self._transform_X(_as_2d_features(features))
         y_pred = float(self._model.predict(X_scaled)[-1])
-
-        z80 = 1.2816  # 80% confidence
-        z95 = 1.960   # 95% confidence
-        lower = y_pred - z80 * self._residual_std
-        upper = y_pred + z80 * self._residual_std
-        lower_95 = y_pred - z95 * self._residual_std
-        upper_95 = y_pred + z95 * self._residual_std
-
-        active_policy = (
-            self._threshold_policy
-            if self._threshold_policy.horizon == horizon
-            else build_threshold_policy(
-                None,
-                horizon=horizon,
-                mode=self._threshold_mode,
-                base_pct=self._threshold_policy.base_pct,
-                base_horizon=self._threshold_policy.base_horizon,
-            )
-        )
-        probs = compute_state_probabilities(y_pred, self._residual_std, active_policy)
 
         # Normalized feature weights
         coefs = self._model.coef_
@@ -235,21 +216,17 @@ class MovingAverageLinearPredictor(BasePredictor):
         for name, c in zip(self._feature_names, coefs, strict=False):
             feat_imp[name] = round(float(np.abs(c) / total_weight), 4)
 
-        return {
-            "point_estimate": round(y_pred, 5),
-            "lower_bound": round(lower, 5),
-            "upper_bound": round(upper, 5),
-            "lower_bound_95": round(lower_95, 5),
-            "upper_bound_95": round(upper_95, 5),
-            "confidence": 0.80,
-            "probabilities": probs,
-            "threshold_policy": active_policy.model_dump(mode="json"),
-            "uncertainty_source": self._uncertainty_source,
-            "feature_importance": feat_imp,
-            "model_name": self.model_name,
-            "model_version": self.model_version,
-            "as_of": as_of,
-        }
+        return build_normal_forecast_output(
+            y_pred, self._residual_std,
+            threshold_policy=self._threshold_policy,
+            threshold_mode=self._threshold_mode,
+            horizon=horizon,
+            uncertainty_source=self._uncertainty_source,
+            feature_importance=feat_imp,
+            model_name=self.model_name,
+            model_version=self.model_version,
+            as_of=as_of,
+        )
 
     def predict_batch(
         self,
@@ -261,23 +238,9 @@ class MovingAverageLinearPredictor(BasePredictor):
         _ = horizon
         if not self._fitted:
             raise RuntimeError("Model has not been fitted yet.")
-        X = (
-            features.to_numpy()
-            if isinstance(features, pl.DataFrame)
-            else np.asarray(features, dtype=float)
-        )
-        if X.ndim == 1:
-            X = X.reshape(1, -1)
-        X_scaled = self._transform_X(X)
+        X_scaled = self._transform_X(_as_2d_features(features))
         y_raw = np.asarray(self._model.predict(X_scaled), dtype=float)
-        z80 = 1.2816
-        z95 = 1.960
-        lo80 = np.round(y_raw - z80 * self._residual_std, 5)
-        hi80 = np.round(y_raw + z80 * self._residual_std, 5)
-        lo95 = np.round(y_raw - z95 * self._residual_std, 5)
-        hi95 = np.round(y_raw + z95 * self._residual_std, 5)
-        y_preds = np.round(y_raw, 5)
-        return y_preds, lo80, hi80, lo95, hi95
+        return build_normal_batch_bounds(y_raw, self._residual_std)
 
     def evaluate(
         self,

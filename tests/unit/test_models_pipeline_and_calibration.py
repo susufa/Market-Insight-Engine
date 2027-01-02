@@ -35,6 +35,8 @@ from config import get_settings
 from core.entities import AssetType, DataOrigin, Market, MarketBar, Security, Timeframe
 from core.exceptions import DataLeakageDetectedError, ModelIntegrityError
 from models.arena import run_walk_forward_arena_sync
+from models.baselines.linear import MovingAverageLinearPredictor
+from models.baselines.naive import NaiveBaselinePredictor
 from models.calibration.conformal import ConformalIntervalCalibrator, compute_winkler_interval_score
 from models.feature_pipeline import (
     FEATURE_CATEGORIES,
@@ -43,8 +45,9 @@ from models.feature_pipeline import (
     CausalScalerState,
     QuantFeaturePipeline,
 )
+from models.ml.lgbm_predictor import LightGBMPredictor
 from models.plugin_sdk import scan_custom_plugins
-from models.predictors.base import build_horizon_band_curves
+from models.predictors.base import QuantPredictorAdapter, build_horizon_band_curves
 from models.predictors.ensemble_predictor import (
     EnsembleQuantPredictor,
     compute_dynamic_ensemble_weights,
@@ -56,6 +59,15 @@ from models.predictors.factory import (
     list_builtin_model_specs,
 )
 from models.predictors.onnx_predictor import ONNXSequencePredictor, validate_onnx_package
+from models.thresholds import (
+    Z80,
+    Z95,
+    ThresholdMode,
+    build_normal_batch_bounds,
+    build_normal_forecast_output,
+    build_threshold_policy,
+    resolve_active_threshold_policy,
+)
 from models.training_manager import (
     TrainingTaskManager,
     predict_with_registered_model,
@@ -1154,3 +1166,146 @@ def test_walk_forward_arena_six_families_export_and_forecast_switch(arena_env: P
             assert fc_stat_json["band_80_lower"][i] <= fc_stat_json["point_curve"][i]
             assert fc_stat_json["point_curve"][i] <= fc_stat_json["band_80_upper"][i]
             assert fc_stat_json["band_80_upper"][i] <= fc_stat_json["band_95_upper"][i]
+
+
+def test_c08_shared_forecast_assembly_and_preserved_model_divergences(tmp_path: Path) -> None:
+    """Guard C08 shared helpers, exact key order, and preserved baseline/ensemble divergences."""
+    base_policy = build_threshold_policy(None, horizon=5, mode=ThresholdMode.HORIZON_SCALED)
+    assert resolve_active_threshold_policy(base_policy, horizon=5) is base_policy
+    rescaled = resolve_active_threshold_policy(
+        base_policy, horizon=10, mode=ThresholdMode.FIXED_PCT
+    )
+    assert rescaled.horizon == 10
+    assert rescaled.mode == ThresholdMode.FIXED_PCT
+    assert rescaled.base_pct == base_policy.base_pct
+    assert rescaled.base_horizon == base_policy.base_horizon
+
+    # Guard adapter output key order, NaN fallback, and single importance read
+    class _CountingDummy(QuantPredictorAdapter):
+        model_family = "dummy_c08"
+        model_name = "dummy_c08_model"
+
+        def __init__(self, pred_val: float) -> None:
+            super().__init__(horizon=5)
+            self._pred_val = pred_val
+            self.imp_calls = 0
+
+        def get_params(self) -> dict[str, Any]:
+            return {"pred_val": self._pred_val}
+
+        def fit_fold(self, X: np.ndarray, y: np.ndarray, *, feature_names: list[str]) -> None:
+            _ = (X, y, feature_names)
+
+        def predict_raw(self, X: np.ndarray) -> np.ndarray:
+            return np.full(X.shape[0], self._pred_val, dtype=float)
+
+        def raw_feature_importances(self) -> np.ndarray:
+            self.imp_calls += 1
+            return np.arange(1, len(self.feature_names) + 1, dtype=float)
+
+        def _save_model_payload(self, directory: Path) -> str:
+            payload = json.dumps({"v": self._pred_val})
+            (directory / "dummy.json").write_text(payload, encoding="utf-8")
+            return "dummy.json"
+
+        def _load_model_payload(self, directory: Path, primary_filename: str) -> None:
+            raw = (directory / primary_filename).read_text("utf-8")
+            self._pred_val = float(json.loads(raw)["v"])
+
+    as_of = datetime(2024, 6, 20, 15, 0, tzinfo=UTC)
+    X_d = np.linspace(-0.5, 0.5, 40 * 7).reshape(40, 7)
+    y_d = np.sin(np.linspace(0, 3, 40)) * 0.03
+    dummy = _CountingDummy(float("nan"))
+    dummy.fit_and_calibrate(
+        X=X_d, y=y_d, feature_names=[f"f{i}" for i in range(7)], train_end=as_of
+    )
+    dummy.fallback_used = True
+    dummy.fallback_reason = "unit_degraded"
+    out = dummy.predict_latest(X_d[-1:], as_of=as_of, horizon=10)
+    assert dummy.imp_calls == 1
+    assert out["point_estimate"] == 0.0
+    assert out["fallback_used"] is True
+    assert out["fallback_reason"] == "unit_degraded"
+    assert len(out["feature_importance"]) == 5
+    assert list(out.keys())[-1] == "as_of"
+    assert list(out.keys()) == [
+        "point_estimate", "lower_bound", "upper_bound", "lower_bound_95", "upper_bound_95",
+        "confidence", "probabilities", "threshold_policy", "uncertainty_source",
+        "conformal_calibration", "band_80_lower", "band_80_upper", "band_95_lower",
+        "band_95_upper", "point_curve", "feature_importance", "model_name", "model_version",
+        "model_family", "effective_family", "fallback_used", "fallback_reason", "as_of",
+    ]
+
+    # Guard EnsembleQuantPredictor preserves ensemble_weights/ensemble_meta key order & fallback
+    bars = _make_bars("600519.SH", count=165, seed=11)
+    pipe = QuantFeaturePipeline(horizon=5, standardize=False)
+    X, y, dates, feat_names = pipe.extract_training_dataset(bars)
+    X_last, snap_as_of, _ = pipe.extract_inference_snapshot(bars)
+    ens = EnsembleQuantPredictor(horizon=5, candidate_families=("ridge", "elasticnet_vol"))
+    ens.fit_and_calibrate(X=X, y=y, feature_names=feat_names, train_end=dates[-1])
+    ens.naive_fallback = True
+    ens.excluded_models = [{"model_family": "bad_x", "reason": "worse_than_naive"}]
+    ens_out = ens.predict_latest(X_last, as_of=snap_as_of, horizon=10)
+    assert list(ens_out.keys())[-3:] == ["ensemble_weights", "ensemble_meta", "as_of"]
+    assert ens_out["fallback_used"] is True
+    assert ens_out["fallback_reason"] == "naive_fallback"
+    assert ens_out["ensemble_meta"]["excluded_models"] == ens.excluded_models
+
+    # Guard normal forecast/batch helpers match exact key order and rounding
+    norm_out = build_normal_forecast_output(
+        0.0123456, 0.02,
+        threshold_policy=base_policy, threshold_mode=ThresholdMode.HORIZON_SCALED,
+        horizon=5, uncertainty_source="unit", feature_importance={"a": 1.0},
+        model_name="m", model_version="1.0.0", as_of=as_of,
+    )
+    assert list(norm_out.keys()) == [
+        "point_estimate", "lower_bound", "upper_bound", "lower_bound_95", "upper_bound_95",
+        "confidence", "probabilities", "threshold_policy", "uncertainty_source",
+        "feature_importance", "model_name", "model_version", "as_of",
+    ]
+    assert norm_out["lower_bound"] == round(0.0123456 - Z80 * 0.02, 5)
+    assert norm_out["upper_bound_95"] == round(0.0123456 + Z95 * 0.02, 5)
+    bp, bl80, bh80, bl95, bh95 = build_normal_batch_bounds(np.array([0.01, -0.02]), 0.03)
+    assert np.allclose(bl80, np.round(np.array([0.01, -0.02]) - Z80 * 0.03, 5))
+    assert np.allclose(bh95, np.round(np.array([0.01, -0.02]) + Z95 * 0.03, 5))
+    assert bp.shape == bh80.shape == bl95.shape == (2,)
+
+    # Guard legacy baselines/LGBM OOF floors, evaluate fields, and save/load parity
+    split = int(len(y) * 0.7)
+    df_all = pl.DataFrame({n: X[:, i] for i, n in enumerate(feat_names)})
+    tiny_oof = np.array([1e-4, -1e-4] * 5 + [float("nan"), float("inf")])
+    expected_keys = list(norm_out.keys())
+    for label, model in (
+        ("linear", MovingAverageLinearPredictor(horizon=5)),
+        ("naive", NaiveBaselinePredictor(horizon=5)),
+        ("lgbm", LightGBMPredictor(horizon=5, n_estimators=20)),
+    ):
+        model.fit(df_all[:split], y[:split], train_end=dates[split - 1])
+        pred_1d = model.predict(X[-1], as_of=as_of, horizon=10, timeframe=Timeframe.D1)
+        assert list(pred_1d.keys()) == expected_keys
+        ev = model.evaluate(df_all[split:], y[split:], horizon=5)
+        if label == "lgbm":
+            assert "max_drawdown" in ev
+        else:
+            assert "max_drawdown" not in ev
+        prev_src = model._uncertainty_source
+        model.set_oof_calibration(np.array([0.01, 0.02]), source="ignored_short")
+        assert model._uncertainty_source == prev_src
+        model.set_oof_calibration(tiny_oof, source="floor_check")
+        assert model._uncertainty_source == "floor_check"
+        if label == "naive":
+            assert model._std == 0.005
+        else:
+            exp_std = float(np.std(tiny_oof[:10], ddof=1))
+            assert model._residual_std == pytest.approx(exp_std, abs=1e-9)
+        m_dir = tmp_path / label
+        model.save(m_dir)
+        reloaded = (
+            type(model)(horizon=5, n_estimators=20)
+            if label == "lgbm"
+            else type(model)(horizon=5)
+        )
+        reloaded.load(m_dir)
+        assert reloaded.predict(df_all.tail(2), as_of=as_of, horizon=5, timeframe=Timeframe.D1) == (
+            model.predict(df_all.tail(2), as_of=as_of, horizon=5, timeframe=Timeframe.D1)
+        )

@@ -13,11 +13,16 @@ Design invariants:
 from __future__ import annotations
 
 import math
+from datetime import datetime
 from enum import StrEnum
+from typing import Any
 
 import numpy as np
 from pydantic import BaseModel, Field
 from scipy import stats
+
+Z80 = 1.2816
+Z95 = 1.960
 
 
 class ThresholdMode(StrEnum):
@@ -124,6 +129,73 @@ def build_threshold_policy(
         down_threshold=round(-scaled_th, 6),
         calibrated=has_train,
         calibration_source=source,
+    )
+
+
+def resolve_active_threshold_policy(
+    policy: ThresholdPolicy,
+    *,
+    horizon: int,
+    mode: ThresholdMode = ThresholdMode.HORIZON_SCALED,
+) -> ThresholdPolicy:
+    """Return `policy` when `horizon` matches, else re-scale from its base config."""
+    if policy.horizon == horizon:
+        return policy
+    return build_threshold_policy(
+        None,
+        horizon=horizon,
+        mode=mode,
+        base_pct=policy.base_pct,
+        base_horizon=policy.base_horizon,
+    )
+
+
+def build_normal_forecast_output(
+    point_estimate: float,
+    residual_std: float,
+    *,
+    threshold_policy: ThresholdPolicy,
+    threshold_mode: ThresholdMode,
+    horizon: int,
+    uncertainty_source: str,
+    feature_importance: dict[str, float],
+    model_name: str,
+    model_version: str,
+    as_of: datetime,
+) -> dict[str, Any]:
+    """Assemble normal-interval forecast output and horizon-aligned state probabilities."""
+    active_policy = resolve_active_threshold_policy(
+        threshold_policy, horizon=horizon, mode=threshold_mode
+    )
+    probs = compute_state_probabilities(point_estimate, residual_std, active_policy)
+    return {
+        "point_estimate": round(point_estimate, 5),
+        "lower_bound": round(point_estimate - Z80 * residual_std, 5),
+        "upper_bound": round(point_estimate + Z80 * residual_std, 5),
+        "lower_bound_95": round(point_estimate - Z95 * residual_std, 5),
+        "upper_bound_95": round(point_estimate + Z95 * residual_std, 5),
+        "confidence": 0.80,
+        "probabilities": probs,
+        "threshold_policy": active_policy.model_dump(mode="json"),
+        "uncertainty_source": uncertainty_source,
+        "feature_importance": feature_importance,
+        "model_name": model_name,
+        "model_version": model_version,
+        "as_of": as_of,
+    }
+
+
+def build_normal_batch_bounds(
+    y_raw: np.ndarray,
+    residual_std: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Compute rounded point and normal 80%/95% prediction interval arrays."""
+    return (
+        np.round(y_raw, 5),
+        np.round(y_raw - Z80 * residual_std, 5),
+        np.round(y_raw + Z80 * residual_std, 5),
+        np.round(y_raw - Z95 * residual_std, 5),
+        np.round(y_raw + Z95 * residual_std, 5),
     )
 
 
