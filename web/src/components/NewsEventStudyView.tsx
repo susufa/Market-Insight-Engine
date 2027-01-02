@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { BarChart3, RefreshCw } from 'lucide-react';
 import { fetchNewsEventStudy, fetchNewsEventStudySamples } from '../api';
 import { useI18n } from '../i18n/I18nContext';
+import { prepareHiDpiCanvas } from '../lib/canvasUtils';
 import { parseApiError } from '../lib/errorMessages';
 import {
   formatEventSigLabel,
@@ -353,27 +354,10 @@ export const NewsEventStudyView: React.FC<NewsEventStudyViewProps> = ({
     if (!canvas || !data || stageSize.width <= 40 || stageSize.height <= 40) return;
 
     const windows = data.overview_windows;
-    const dpr = Math.min(2, window.devicePixelRatio || 1);
-    const w = Math.floor(stageSize.width);
-    const h = Math.floor(stageSize.height);
-    if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
-      canvas.width = Math.floor(w * dpr);
-      canvas.height = Math.floor(h * dpr);
-    }
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
-    ctx.save();
-    ctx.scale(dpr, dpr);
-
-    const css = getComputedStyle(document.documentElement);
-    const surfaceBg = css.getPropertyValue('--surface-sunk').trim() || '#0A0A0A';
-    const lineCol = css.getPropertyValue('--line').trim() || '#242424';
-    const inkCol = css.getPropertyValue('--ink').trim() || '#FFFFFF';
-    const inkMuted = css.getPropertyValue('--ink-muted').trim() || '#A3A3A3';
-    const accent = css.getPropertyValue('--accent').trim() || '#C8F135';
-    const upCol = css.getPropertyValue('--up').trim() || '#FF5252';
-    const downCol = css.getPropertyValue('--down').trim() || '#2EE59D';
+    const ready = prepareHiDpiCanvas(canvas, stageSize.width, stageSize.height);
+    if (!ready) return;
+    const { ctx, w, h, colors } = ready;
+    const { surfaceBg, lineCol, inkCol, inkMuted, accent, upCol, downCol } = colors;
 
     ctx.fillStyle = surfaceBg;
     ctx.fillRect(0, 0, w, h);

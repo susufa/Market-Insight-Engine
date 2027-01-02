@@ -1,5 +1,4 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
 import {
   Activity,
   Cpu,
@@ -9,7 +8,6 @@ import {
   ShieldCheck,
   Sparkles,
   TriangleAlert,
-  X,
 } from 'lucide-react';
 import { generatePortfolioHealthBrief } from '../api';
 import { useModalBehavior } from '../hooks/useDisplay';
@@ -22,7 +20,7 @@ import type {
   PortfolioCurrencyCode,
   PortfolioHealthBriefResponse,
 } from '../types';
-import { SmartProgressBar } from './SmartProgressBar';
+import { BriefModalShell } from './BriefModalShell';
 
 interface PortfolioHealthBriefModalProps {
   isOpen: boolean;
@@ -120,64 +118,24 @@ export const PortfolioHealthBriefModal: React.FC<PortfolioHealthBriefModalProps>
     return t('portfolio.briefForecastNone');
   };
 
-  const modalNode = (
-    <div
-      role="presentation"
-      data-testid="portfolio-brief-backdrop"
-      style={{
-        position: 'fixed',
-        inset: 0,
-        zIndex: 1200,
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'center',
-        padding: '1rem',
-        background: 'rgba(0, 0, 0, 0.76)',
-        backdropFilter: 'none',
-        WebkitBackdropFilter: 'none',
-      }}
-      onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-    >
-      <div
-        ref={modalRef}
-        className="dialog selectable"
-        role="dialog"
-        aria-modal="true"
-        aria-label={t('portfolio.briefTitle')}
-        data-testid="portfolio-brief-modal"
-        style={{
-          width: 'min(780px, 92vw)',
-          maxHeight: 'min(86vh, 760px)',
-          display: 'flex',
-          flexDirection: 'column',
-          overflow: 'hidden',
-          margin: 0,
-          backdropFilter: 'none',
-          WebkitBackdropFilter: 'none',
-        }}
-      >
-        <div className="dialog__head">
-          <div className="flex items-center gap-2">
-            <Activity size={15} style={{ color: 'var(--accent)' }} />
-            <div>
-              <h2 className="dialog__title">{t('portfolio.briefTitle')}</h2>
-              <p className="text-[length:var(--text-xs)] text-[var(--ink-soft)]">{t('portfolio.briefSubtitle')}</p>
-            </div>
-          </div>
-          <button
-            type="button"
-            className="icon-btn"
-            onClick={onClose}
-            aria-label={t('logs.closeNotice')}
-            data-testid="portfolio-brief-close-btn"
-          >
-            <X size={14} />
-          </button>
-        </div>
-
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line)] bg-[var(--surface-sunk)] px-4 py-2">
+  return (
+    <BriefModalShell
+      modalRef={modalRef}
+      onClose={onClose}
+      backdropTestId="portfolio-brief-backdrop"
+      dialogTestId="portfolio-brief-modal"
+      closeTestId="portfolio-brief-close-btn"
+      closeAriaLabel={t('logs.closeNotice')}
+      ariaLabel={t('portfolio.briefTitle')}
+      width="min(780px, 92vw)"
+      maxHeight="min(86vh, 760px)"
+      icon={<Activity size={15} style={{ color: 'var(--accent)' }} />}
+      title={t('portfolio.briefTitle')}
+      subtitle={t('portfolio.briefSubtitle')}
+      showProgress={showProgress}
+      progressLabel={t('portfolio.briefGeneratingBtn')}
+      toolbar={
+        <>
           <div className="flex flex-wrap items-center gap-2 text-[length:var(--text-xs)]">
             <span className="chip chip--quiet font-mono">
               {accountId ? `${baseCurrency}` : `${t('portfolio.scopeAll')} · ${baseCurrency}`}
@@ -213,13 +171,9 @@ export const PortfolioHealthBriefModal: React.FC<PortfolioHealthBriefModalProps>
               {loading ? t('portfolio.briefGeneratingBtn') : t('portfolio.briefRegenerateBtn')}
             </span>
           </button>
-        </div>
-
-        {showProgress && (
-          <SmartProgressBar active variant="inline" label={t('portfolio.briefGeneratingBtn')} />
-        )}
-
-        <div className="dialog__body flex min-h-0 flex-1 flex-col gap-3.5 overflow-y-auto p-4">
+        </>
+      }
+    >
           {!hasCloudLlmReady ? (
             <div
               className="flex flex-col items-start gap-2.5 rounded-lg border border-[var(--err-ink)] bg-[var(--surface-sunk)] p-4"
@@ -410,10 +364,6 @@ export const PortfolioHealthBriefModal: React.FC<PortfolioHealthBriefModalProps>
               <div className="skel h-24 rounded-lg" />
             </div>
           )}
-        </div>
-      </div>
-    </div>
+    </BriefModalShell>
   );
-
-  return createPortal(modalNode, document.body);
 };

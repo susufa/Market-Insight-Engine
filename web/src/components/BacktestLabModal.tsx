@@ -26,6 +26,7 @@ import {
   summarizeBacktestBlotter,
   type BacktestFormStateSnapshot,
 } from '../lib/backtestDiff';
+import { drawEquityDrawdownChart } from '../lib/canvasUtils';
 import { parseApiError } from '../lib/errorMessages';
 import { formatSignedPct, resolvePortfolioPnlClass } from '../lib/portfolioUtils';
 import type {
@@ -203,147 +204,19 @@ export const BacktestLabModal: React.FC<BacktestLabModalProps> = ({
     const h = Math.floor(boxSize.height || fallbackRect?.height || 0);
     if (!canvas || w <= 40 || h <= 40) return;
 
-    const dpr = Math.min(2, window.devicePixelRatio || 1);
-    if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
-      canvas.width = Math.floor(w * dpr);
-      canvas.height = Math.floor(h * dpr);
-    }
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
-    ctx.save();
-    ctx.scale(dpr, dpr);
-    const css = getComputedStyle(document.documentElement);
-    const bg = css.getPropertyValue('--surface-sunk').trim() || '#0A0A0A';
-    const lineCol = css.getPropertyValue('--line').trim() || '#242424';
-    const inkMuted = css.getPropertyValue('--ink-muted').trim() || '#A3A3A3';
-    const accent = css.getPropertyValue('--accent').trim() || '#C8F135';
-    const accentText = css.getPropertyValue('--accent-text').trim() || accent;
-    const downCol = css.getPropertyValue('--down').trim() || '#2EE59D';
-    const ddColor = downCol;
-
-    ctx.fillStyle = bg;
-    ctx.fillRect(0, 0, w, h);
-
-    if (curve.length < 2) {
-      ctx.restore();
-      return;
-    }
-
-    const padL = 52;
-    const padR = 16;
-    const padT = 36;
-    const padB = 22;
-    const ddH = Math.max(36, Math.floor((h - padT - padB) * 0.25));
-    const navH = Math.max(64, h - padT - padB - ddH - 12);
-    const plotW = Math.max(40, w - padL - padR);
-
-    const navVals = curve.map((p) => p.portfolio_nav);
-    const benchVals = curve
-      .map((p) => p.benchmark_nav)
-      .filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
-    const allVals = navVals.concat(benchVals);
-    let minNav = Math.min(...allVals, 1.0);
-    let maxNav = Math.max(...allVals, 1.0);
-    const span = Math.max(0.02, maxNav - minNav);
-    minNav -= span * 0.08;
-    maxNav += span * 0.08;
-
-    const xOf = (idx: number) => padL + (idx / Math.max(1, curve.length - 1)) * plotW;
-    const yNav = (v: number) => padT + navH - ((v - minNav) / (maxNav - minNav)) * navH;
-
-    ctx.strokeStyle = lineCol;
-    ctx.lineWidth = 1;
-    ctx.font = '11px "JetBrains Mono", monospace';
-    ctx.fillStyle = inkMuted;
-    for (let i = 0; i <= 3; i++) {
-      const f = i / 3;
-      const y = padT + f * navH;
-      const v = maxNav - f * (maxNav - minNav);
-      ctx.beginPath();
-      ctx.moveTo(padL, y);
-      ctx.lineTo(w - padR, y);
-      ctx.stroke();
-      ctx.fillText(v.toFixed(2), 6, y + 4);
-    }
-
-    if (curve.some((p) => p.benchmark_nav != null)) {
-      ctx.save();
-      ctx.strokeStyle = inkMuted;
-      ctx.lineWidth = 1.5;
-      ctx.setLineDash([5, 4]);
-      ctx.beginPath();
-      let started = false;
-      curve.forEach((p, idx) => {
-        if (p.benchmark_nav == null) return;
-        const x = xOf(idx);
-        const y = yNav(p.benchmark_nav);
-        if (!started) {
-          ctx.moveTo(x, y);
-          started = true;
-        } else {
-          ctx.lineTo(x, y);
-        }
-      });
-      ctx.stroke();
-      ctx.restore();
-    }
-
-    ctx.strokeStyle = accent;
-    ctx.lineWidth = 2.2;
-    ctx.beginPath();
-    curve.forEach((p, idx) => {
-      const x = xOf(idx);
-      const y = yNav(p.portfolio_nav);
-      if (idx === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
+    drawEquityDrawdownChart({
+      canvas,
+      width: w,
+      height: h,
+      points: curve,
+      getNav: (p) => p.portfolio_nav,
+      hoverIdx,
+      minPoints: 2,
+      padL: 52,
+      ddRatio: 0.25,
+      ddMinH: 36,
+      navMinH: 64,
     });
-    ctx.stroke();
-
-    const ddTop = padT + navH + 12;
-    const minDd = Math.min(-1.0, ...curve.map((p) => p.drawdown_pct));
-    ctx.strokeStyle = lineCol;
-    ctx.beginPath();
-    ctx.moveTo(padL, ddTop);
-    ctx.lineTo(w - padR, ddTop);
-    ctx.stroke();
-    ctx.fillStyle = inkMuted;
-    ctx.fillText(`${minDd.toFixed(1)}%`, 6, ddTop + ddH - 2);
-
-    ctx.fillStyle = ddColor;
-    ctx.globalAlpha = 0.28;
-    ctx.beginPath();
-    ctx.moveTo(xOf(0), ddTop);
-    curve.forEach((p, idx) => {
-      const ratio = Math.min(1, Math.max(0, Math.abs(p.drawdown_pct) / Math.abs(minDd)));
-      ctx.lineTo(xOf(idx), ddTop + ratio * ddH);
-    });
-    ctx.lineTo(xOf(curve.length - 1), ddTop);
-    ctx.closePath();
-    ctx.fill();
-    ctx.globalAlpha = 1;
-
-    ctx.fillStyle = inkMuted;
-    ctx.fillText(curve[0].trade_date, padL, h - 5);
-    const endDate = curve[curve.length - 1].trade_date;
-    ctx.fillText(endDate, Math.max(padL + 60, w - padR - endDate.length * 6.8), h - 5);
-
-    if (hoverIdx !== null && curve[hoverIdx]) {
-      const hx = xOf(hoverIdx);
-      const hy = yNav(curve[hoverIdx].portfolio_nav);
-      ctx.strokeStyle = accentText;
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.moveTo(hx, padT);
-      ctx.lineTo(hx, ddTop + ddH);
-      ctx.stroke();
-      ctx.fillStyle = accent;
-      ctx.beginPath();
-      ctx.arc(hx, hy, 3.6, 0, Math.PI * 2);
-      ctx.fill();
-    }
-
-    ctx.restore();
   }, [result, boxSize.width, boxSize.height, hoverIdx, colorScheme]);
 
   const currentFormSnapshot: BacktestFormStateSnapshot = useMemo(

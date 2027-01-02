@@ -1,5 +1,4 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
 import {
   Cpu,
   FileText,
@@ -8,7 +7,6 @@ import {
   ShieldAlert,
   Sparkles,
   TriangleAlert,
-  X,
 } from 'lucide-react';
 import { generateNewsBrief } from '../api';
 import { useModalBehavior } from '../hooks/useDisplay';
@@ -17,7 +15,7 @@ import { useI18n } from '../i18n/I18nContext';
 import { parseApiError, type FriendlyError } from '../lib/errorMessages';
 import { resolveNewsSentimentDeltaClass } from '../lib/newsUtils';
 import type { NewsBriefResult } from '../types';
-import { SmartProgressBar } from './SmartProgressBar';
+import { BriefModalShell } from './BriefModalShell';
 
 interface NewsBriefModalProps {
   isOpen: boolean;
@@ -86,63 +84,23 @@ export const NewsBriefModal: React.FC<NewsBriefModalProps> = ({
         ? t('news.sentBearish')
         : t('news.sentNeutral');
 
-  const briefModal = (
-    <div
-      role="presentation"
-      style={{
-        position: 'fixed',
-        inset: 0,
-        zIndex: 1200,
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'center',
-        padding: '1rem',
-        background: 'rgba(0, 0, 0, 0.76)',
-        backdropFilter: 'none',
-        WebkitBackdropFilter: 'none',
-      }}
-      onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-    >
-      <div
-        ref={modalRef}
-        className="dialog selectable"
-        role="dialog"
-        aria-modal="true"
-        aria-label={t('news.briefTitle')}
-        data-testid="news-brief-modal"
-        style={{
-          width: 'min(740px, 92vw)',
-          maxHeight: 'min(86vh, 740px)',
-          display: 'flex',
-          flexDirection: 'column',
-          overflow: 'hidden',
-          margin: 0,
-          backdropFilter: 'none',
-          WebkitBackdropFilter: 'none',
-        }}
-      >
-        <div className="dialog__head">
-          <div className="flex items-center gap-2">
-            <FileText size={15} style={{ color: 'var(--accent)' }} />
-            <div>
-              <h2 className="dialog__title">{t('news.briefTitle')}</h2>
-              <p className="text-[length:var(--text-xs)] text-[var(--ink-soft)]">{t('news.briefSubtitle')}</p>
-            </div>
-          </div>
-          <button
-            type="button"
-            className="icon-btn"
-            onClick={onClose}
-            aria-label={t('logs.closeNotice')}
-            data-testid="news-brief-close-btn"
-          >
-            <X size={14} />
-          </button>
-        </div>
-
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line)] bg-[var(--surface-sunk)] px-4 py-2">
+  return (
+    <BriefModalShell
+      modalRef={modalRef}
+      onClose={onClose}
+      dialogTestId="news-brief-modal"
+      closeTestId="news-brief-close-btn"
+      closeAriaLabel={t('logs.closeNotice')}
+      ariaLabel={t('news.briefTitle')}
+      width="min(740px, 92vw)"
+      maxHeight="min(86vh, 740px)"
+      icon={<FileText size={15} style={{ color: 'var(--accent)' }} />}
+      title={t('news.briefTitle')}
+      subtitle={t('news.briefSubtitle')}
+      showProgress={showProgress}
+      progressLabel={t('news.briefGeneratingBtn')}
+      toolbar={
+        <>
           <div className="flex flex-wrap items-center gap-2">
             <div className="seg seg--compact">
               <button
@@ -216,13 +174,9 @@ export const NewsBriefModal: React.FC<NewsBriefModalProps> = ({
               <span>{loading ? t('news.briefGeneratingBtn') : t('news.briefRefreshBtn')}</span>
             </button>
           </div>
-        </div>
-
-        {showProgress && (
-          <SmartProgressBar active variant="inline" label={t('news.briefGeneratingBtn')} />
-        )}
-
-        <div className="dialog__body flex min-h-0 flex-1 flex-col gap-3.5 overflow-y-auto p-4">
+        </>
+      }
+    >
           {!hasCloudLlmReady ? (
             <div
               className="flex flex-col items-start gap-2 rounded-lg border border-[var(--line)] bg-[var(--surface-sunk)] p-4"
@@ -380,10 +334,6 @@ export const NewsBriefModal: React.FC<NewsBriefModalProps> = ({
               )}
             </>
           ) : null}
-        </div>
-      </div>
-    </div>
+    </BriefModalShell>
   );
-
-  return typeof document !== 'undefined' ? createPortal(briefModal, document.body) : briefModal;
 };
