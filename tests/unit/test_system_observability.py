@@ -1210,7 +1210,7 @@ def test_single_instance_focus_does_not_restore_non_iconic() -> None:
     guard = si.SingleInstanceGuard()
     with (
         patch.object(si.sys, "platform", "win32"),
-        patch.object(si.ctypes, "windll", _FakeWindll()),
+        patch.object(si.ctypes, "windll", _FakeWindll(), create=True),
     ):
         assert guard.focus_existing_window("MIE") is True
     assert calls == [(12345, si._SW_SHOW)]

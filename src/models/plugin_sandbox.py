@@ -81,11 +81,10 @@ def _apply_posix_limits(mem_mb, cpu_sec):
                 resource.setrlimit(resource.RLIMIT_CPU, (lim, lim))
             except (ValueError, OSError):
                 pass
-        if hasattr(resource, "RLIMIT_NPROC"):
-            try:
-                resource.setrlimit(resource.RLIMIT_NPROC, (0, 0))
-            except (ValueError, OSError):
-                pass
+        # Note: RLIMIT_NPROC is intentionally omitted on POSIX because Linux counts
+        # per-UID threads (LWPs) across all user processes, which blocks Polars'
+        # internal `polars-ooc cleaner` thread (EAGAIN / WouldBlock). Process-tree
+        # termination is enforced via os.killpg(SIGKILL) and threads are capped via env.
     except (ImportError, OSError, ValueError) as exc:
         sys.stderr.write(f"sandbox rlimit setup skipped: {type(exc).__name__}\n")
 
@@ -263,6 +262,7 @@ def _minimal_env() -> dict[str, str]:
     env["OMP_NUM_THREADS"] = "1"
     env["MKL_NUM_THREADS"] = "1"
     env["POLARS_MAX_THREADS"] = "1"
+    env["RAYON_NUM_THREADS"] = "1"
     return env
 
 
