@@ -33,13 +33,33 @@ function MlStatusChip({ status }: { status: string }) {
   return <span className="chip"><Clock size={10} /> {t('jobs.status.pending')}</span>;
 }
 
+function useJobCancel(onRefresh: () => void) {
+  const { locale, t } = useI18n();
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  const runCancel = async (id: string, request: () => Promise<unknown>) => {
+    setBusyId(id);
+    setNotice(null);
+    try {
+      await request();
+      setNotice(t('jobs.cancelRequestedNotice'));
+      onRefresh();
+    } catch (err) {
+      setNotice(t('jobs.cancelFailNotice', { message: parseApiError(err, locale).message }));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  return { busyId, notice, runCancel, t };
+}
+
 export const TrainingJobsTab: React.FC<{
   tasks: MlTrainingTaskRecord[];
   onRefresh: () => void;
 }> = ({ tasks, onRefresh }) => {
-  const { locale, t } = useI18n();
-  const [busyId, setBusyId] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  const { busyId, notice, runCancel, t } = useJobCancel(onRefresh);
 
   if (tasks.length === 0) {
     return (
@@ -80,19 +100,7 @@ export const TrainingJobsTab: React.FC<{
                       type="button"
                       className="btn btn--ghost"
                       disabled={busyId !== null}
-                      onClick={async () => {
-                        setBusyId(tk.batch_id!);
-                        setNotice(null);
-                        try {
-                          await cancelMlBatch(tk.batch_id!);
-                          setNotice(t('jobs.cancelRequestedNotice'));
-                          onRefresh();
-                        } catch (err) {
-                          setNotice(t('jobs.cancelFailNotice', { message: parseApiError(err, locale).message }));
-                        } finally {
-                          setBusyId(null);
-                        }
-                      }}
+                      onClick={() => void runCancel(tk.batch_id!, () => cancelMlBatch(tk.batch_id!))}
                     >
                       {t('jobs.cancelBatch')}
                     </button>
@@ -101,19 +109,7 @@ export const TrainingJobsTab: React.FC<{
                     type="button"
                     className="btn btn--ghost"
                     disabled={busyId !== null}
-                    onClick={async () => {
-                      setBusyId(tk.task_id);
-                      setNotice(null);
-                      try {
-                        await cancelMlTask(tk.task_id);
-                        setNotice(t('jobs.cancelRequestedNotice'));
-                        onRefresh();
-                      } catch (err) {
-                        setNotice(t('jobs.cancelFailNotice', { message: parseApiError(err, locale).message }));
-                      } finally {
-                        setBusyId(null);
-                      }
-                    }}
+                    onClick={() => void runCancel(tk.task_id, () => cancelMlTask(tk.task_id))}
                   >
                     <Square size={9} /> {t('task.cancelBtn')}
                   </button>
@@ -138,9 +134,7 @@ export const PredictionJobsTab: React.FC<{
   tasks: PredictionTaskInfo[];
   onRefresh: () => void;
 }> = ({ tasks, onRefresh }) => {
-  const { locale, t } = useI18n();
-  const [busyId, setBusyId] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  const { busyId, notice, runCancel, t } = useJobCancel(onRefresh);
 
   if (tasks.length === 0) {
     return (
@@ -177,19 +171,7 @@ export const PredictionJobsTab: React.FC<{
                   type="button"
                   className="btn btn--ghost"
                   disabled={busyId !== null}
-                  onClick={async () => {
-                    setBusyId(tk.task_id);
-                    setNotice(null);
-                    try {
-                      await cancelPredictionTask(tk.task_id);
-                      setNotice(t('jobs.cancelRequestedNotice'));
-                      onRefresh();
-                    } catch (err) {
-                      setNotice(t('jobs.cancelFailNotice', { message: parseApiError(err, locale).message }));
-                    } finally {
-                      setBusyId(null);
-                    }
-                  }}
+                  onClick={() => void runCancel(tk.task_id, () => cancelPredictionTask(tk.task_id))}
                 >
                   <Square size={9} /> {t('task.cancelBtn')}
                 </button>

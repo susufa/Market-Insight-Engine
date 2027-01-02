@@ -409,7 +409,10 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
     setSlInput(pos.stop_loss_price ?? '');
   };
 
-  const handleSavePriceAlert = async (pos: PortfolioPosition) => {
+  const runPriceAlertMutation = async (
+    pos: PortfolioPosition,
+    mutate: (accId: string) => Promise<unknown>,
+  ) => {
     const accId = resolveAccountForPosition(pos);
     if (!accId || alertBusy) return;
     const targetAcc = accounts.find((a) => a.account_id === accId);
@@ -418,11 +421,7 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
     setAlertBusy(true);
     setPageError(null);
     try {
-      await upsertPortfolioPriceAlert(pos.symbol, {
-        account_id: accId,
-        take_profit_price: tpInput.trim() ? tpInput.trim() : null,
-        stop_loss_price: slInput.trim() ? slInput.trim() : null,
-      });
+      await mutate(accId);
       if (currentScopeKeyRef.current === initiatedKey) {
         setEditingAlertKey(null);
         await loadPortfolioState(selectedAccountId, baseCurrency);
@@ -442,34 +441,17 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
     }
   };
 
-  const handleClearPriceAlert = async (pos: PortfolioPosition) => {
-    const accId = resolveAccountForPosition(pos);
-    if (!accId || alertBusy) return;
-    const targetAcc = accounts.find((a) => a.account_id === accId);
-    const targetLabel = targetAcc ? resolveAccountDisplayLabel(targetAcc) : accId;
-    const initiatedKey = currentScopeKeyRef.current;
-    setAlertBusy(true);
-    setPageError(null);
-    try {
-      await deletePortfolioPriceAlert(pos.symbol, accId);
-      if (currentScopeKeyRef.current === initiatedKey) {
-        setEditingAlertKey(null);
-        await loadPortfolioState(selectedAccountId, baseCurrency);
-      }
-      emitToast({
-        message: t('portfolio.alertSavedAccountToast', { account: targetLabel }),
-        variant: 'success',
-      });
-    } catch (err) {
-      if (currentScopeKeyRef.current === initiatedKey) {
-        setPageError(parseApiError(err, locale));
-      } else {
-        emitToast({ message: `${targetLabel}: ${parseApiError(err, locale).message}`, variant: 'error' });
-      }
-    } finally {
-      setAlertBusy(false);
-    }
-  };
+  const handleSavePriceAlert = (pos: PortfolioPosition) =>
+    runPriceAlertMutation(pos, (accId) =>
+      upsertPortfolioPriceAlert(pos.symbol, {
+        account_id: accId,
+        take_profit_price: tpInput.trim() ? tpInput.trim() : null,
+        stop_loss_price: slInput.trim() ? slInput.trim() : null,
+      }),
+    );
+
+  const handleClearPriceAlert = (pos: PortfolioPosition) =>
+    runPriceAlertMutation(pos, (accId) => deletePortfolioPriceAlert(pos.symbol, accId));
 
   const handleDeleteTrade = async (tradeId: string) => {
     const initiatedKey = currentScopeKeyRef.current;

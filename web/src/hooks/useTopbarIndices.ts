@@ -161,24 +161,18 @@ export function useTopbarIndices({
     void loadIndices();
   }, [loadIndices]);
 
-  const addIndex = useCallback(
-    async (symbol: string) => {
-      const clean = symbol.trim().toUpperCase();
-      if (!clean) return;
+  const runIndicesMutation = useCallback(
+    async (
+      optimistic: TopbarIndexItem[],
+      request: () => Promise<{ symbols: string[]; candidates?: TopbarIndexCandidate[] }>,
+    ) => {
       const snapshot = indicesRef.current;
-      if (snapshot.some((item) => item.symbol === clean) || snapshot.length >= MAX_TOPBAR_INDICES) {
-        return;
-      }
-
-      const optimistic = [...snapshot, { symbol: clean, price: null, pct: null }];
       applyIndices(optimistic);
       setIsMutatingIndices(true);
       onError?.(null);
 
       try {
-        const updated = await updateTopbarIndicesConfig({
-          symbols: optimistic.map((item) => item.symbol),
-        });
+        const updated = await request();
         if (!mountedRef.current) return;
         if (updated.candidates?.length) {
           setCandidates(updated.candidates);
@@ -198,69 +192,41 @@ export function useTopbarIndices({
     [applyIndices, loadIndices, locale, onError],
   );
 
+  const addIndex = useCallback(
+    async (symbol: string) => {
+      const clean = symbol.trim().toUpperCase();
+      if (!clean) return;
+      const snapshot = indicesRef.current;
+      if (snapshot.some((item) => item.symbol === clean) || snapshot.length >= MAX_TOPBAR_INDICES) {
+        return;
+      }
+      const optimistic = [...snapshot, { symbol: clean, price: null, pct: null }];
+      await runIndicesMutation(optimistic, () =>
+        updateTopbarIndicesConfig({ symbols: optimistic.map((item) => item.symbol) }),
+      );
+    },
+    [runIndicesMutation],
+  );
+
   const removeIndex = useCallback(
     async (symbol: string) => {
       const clean = symbol.trim().toUpperCase();
       if (!clean) return;
       const snapshot = indicesRef.current;
       if (!snapshot.some((item) => item.symbol === clean)) return;
-
       const optimistic = snapshot.filter((item) => item.symbol !== clean);
-      applyIndices(optimistic);
-      setIsMutatingIndices(true);
-      onError?.(null);
-
-      try {
-        const updated = await updateTopbarIndicesConfig({
-          symbols: optimistic.map((item) => item.symbol),
-        });
-        if (!mountedRef.current) return;
-        if (updated.candidates?.length) {
-          setCandidates(updated.candidates);
-        }
-        if (updated.symbols.length === 0) {
-          applyIndices([]);
-        } else {
-          await loadIndices(updated.symbols);
-        }
-      } catch (err) {
-        applyIndices(snapshot);
-        if (mountedRef.current) {
-          onError?.(parseApiError(err, locale));
-        }
-      } finally {
-        if (mountedRef.current) {
-          setIsMutatingIndices(false);
-        }
-      }
+      await runIndicesMutation(optimistic, () =>
+        updateTopbarIndicesConfig({ symbols: optimistic.map((item) => item.symbol) }),
+      );
     },
-    [applyIndices, loadIndices, locale, onError],
+    [runIndicesMutation],
   );
 
   const resetDefaultIndices = useCallback(async () => {
-    const snapshot = indicesRef.current;
-    applyIndices(buildSkeletonIndices(DEFAULT_INDEX_SYMBOLS));
-    setIsMutatingIndices(true);
-    onError?.(null);
-
-    try {
-      const updated = await updateTopbarIndicesConfig({ reset_default: true });
-      if (!mountedRef.current) return;
-      if (updated.candidates?.length) {
-        setCandidates(updated.candidates);
-      }
-      await loadIndices(updated.symbols);
-    } catch (err) {
-      applyIndices(snapshot);
-      if (mountedRef.current) {
-        onError?.(parseApiError(err, locale));
-      }
-    } finally {
-      if (mountedRef.current) {
-        setIsMutatingIndices(false);
-      }
-    }
-  }, [applyIndices, loadIndices, locale, onError]);
+    await runIndicesMutation(buildSkeletonIndices(DEFAULT_INDEX_SYMBOLS), () =>
+      updateTopbarIndicesConfig({ reset_default: true }),
+    );
+  }, [runIndicesMutation]);
 
   const localizedIndices: IndexQuote[] = useMemo(() => {
     return indices.map((q) => {

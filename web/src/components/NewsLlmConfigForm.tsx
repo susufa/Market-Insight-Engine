@@ -223,31 +223,20 @@ export const NewsLlmConfigForm: React.FC<NewsLlmConfigFormProps> = ({
     }
   }, [newsConfig, llmConfig, hydrateFromServer]);
 
+  const llmSnapFields = [
+    llmPreset,
+    llmBaseUrl,
+    llmModelName,
+    llmEnabled,
+    fallbackEnabled,
+    fallbackPreset,
+    fallbackBaseUrl,
+    fallbackModelName,
+    failoverTimeoutSec,
+  ];
   const newsSnap = JSON.stringify([providerEnabled, retentionDays]);
-  const llmSnap = JSON.stringify([
-    llmPreset,
-    llmBaseUrl,
-    llmModelName,
-    llmEnabled,
-    fallbackEnabled,
-    fallbackPreset,
-    fallbackBaseUrl,
-    fallbackModelName,
-    failoverTimeoutSec,
-  ]);
-  const currentSnap = JSON.stringify([
-    providerEnabled,
-    retentionDays,
-    llmPreset,
-    llmBaseUrl,
-    llmModelName,
-    llmEnabled,
-    fallbackEnabled,
-    fallbackPreset,
-    fallbackBaseUrl,
-    fallbackModelName,
-    failoverTimeoutSec,
-  ]);
+  const llmSnap = JSON.stringify(llmSnapFields);
+  const currentSnap = JSON.stringify([providerEnabled, retentionDays, ...llmSnapFields]);
   const hasNewsSecretEdits =
     Object.values(providerKeyInputs).some((v) => v.trim() !== '') ||
     Object.values(providerClearKeys).some(Boolean);
@@ -372,11 +361,69 @@ export const NewsLlmConfigForm: React.FC<NewsLlmConfigFormProps> = ({
     }
   };
 
-  const handleClearLlmSlot = async (slot: 'all' | 'fallback') => {
+  const runPersist = async (task: () => Promise<void>) => {
     setSaving(true);
     setSaveNotice(null);
     setError(null);
     try {
+      await task();
+    } catch (err) {
+      setError(parseApiError(err, locale));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const buildNewsPayload = (forceEnableAllKeyless = false) => ({
+    providers: providers.map((p) => {
+      const draftKey = (providerKeyInputs[p.provider_id] ?? '').trim();
+      const shouldClear = Boolean(providerClearKeys[p.provider_id]);
+      const nextEn =
+        forceEnableAllKeyless && !p.requires_api_key
+          ? true
+          : draftKey && !shouldClear
+            ? true
+            : (providerEnabled[p.provider_id] ?? p.enabled);
+      return {
+        provider_id: p.provider_id,
+        enabled: nextEn,
+        ...(draftKey && !shouldClear ? { api_key: draftKey } : {}),
+        ...(shouldClear ? { clear_api_key: true } : {}),
+      };
+    }),
+    retention_days: Math.max(1, Math.min(3650, Math.round(retentionDays || 90))),
+  });
+
+  const buildLlmPayload = () => {
+    const draftLlmKey = llmKeyInput.trim();
+    const draftFbKey = fallbackKeyInput.trim();
+    return {
+      provider_type: 'cloud' as const,
+      provider_preset: llmPreset,
+      base_url: llmBaseUrl.trim(),
+      model_name: llmModelName.trim(),
+      enabled: clearLlmKey ? false : draftLlmKey ? true : llmEnabled,
+      ...(draftLlmKey && !clearLlmKey ? { api_key: draftLlmKey } : {}),
+      ...(clearLlmKey ? { clear_api_key: true } : {}),
+      fallback_enabled: clearFallbackKey ? false : draftFbKey ? true : fallbackEnabled,
+      fallback_provider_preset: fallbackPreset,
+      fallback_base_url: fallbackBaseUrl.trim(),
+      fallback_model_name: fallbackModelName.trim(),
+      primary_failover_timeout_seconds: Math.max(1, Math.min(120, Number(failoverTimeoutSec || 15))),
+      ...(draftFbKey && !clearFallbackKey ? { fallback_api_key: draftFbKey } : {}),
+      ...(clearFallbackKey ? { clear_fallback_api_key: true } : {}),
+    };
+  };
+
+  const finishPersist = (syncedNews: NewsConfigResponse, savedLlm: LLMGatewayConfigSummary) => {
+    hydrateFromServer(syncedNews, savedLlm);
+    onConfigUpdated(syncedNews, savedLlm);
+    setSaveNotice(t('news.cfgSavedOk'));
+    emitToast({ message: t('news.cfgSavedOk'), variant: 'success' });
+  };
+
+  const handleClearLlmSlot = (slot: 'all' | 'fallback') =>
+    runPersist(async () => {
       const clearedLlm = await clearLlmConfig(slot);
       const nextNews: NewsConfigResponse = newsConfig
         ? {
@@ -399,148 +446,42 @@ export const NewsLlmConfigForm: React.FC<NewsLlmConfigFormProps> = ({
       hydrateFromServer(nextNews, clearedLlm);
       if (slot === 'all') {
         setLlmTestResult(null);
-        setFallbackTestResult(null);
-      } else {
-        setFallbackTestResult(null);
       }
+      setFallbackTestResult(null);
       onConfigUpdated(nextNews, clearedLlm);
       setSaveNotice(t('news.cfgLlmClearedOk'));
-    } catch (err) {
-      setError(parseApiError(err, locale));
-    } finally {
-      setSaving(false);
-    }
-  };
+    });
 
-  const persistAll = async (triggerComplete: boolean, forceEnableAllKeyless = false) => {
-    setSaving(true);
-    setSaveNotice(null);
-    setError(null);
-    try {
-      const newsUpdates = providers.map((p) => {
-        const draftKey = (providerKeyInputs[p.provider_id] ?? '').trim();
-        const shouldClear = Boolean(providerClearKeys[p.provider_id]);
-        const nextEn =
-          forceEnableAllKeyless && !p.requires_api_key
-            ? true
-            : draftKey && !shouldClear
-              ? true
-              : (providerEnabled[p.provider_id] ?? p.enabled);
-        return {
-          provider_id: p.provider_id,
-          enabled: nextEn,
-          ...(draftKey && !shouldClear ? { api_key: draftKey } : {}),
-          ...(shouldClear ? { clear_api_key: true } : {}),
-        };
-      });
-
-      const savedNews = await updateNewsConfig({
-        providers: newsUpdates,
-        retention_days: Math.max(1, Math.min(3650, Math.round(retentionDays || 90))),
-      });
-
-      const draftLlmKey = llmKeyInput.trim();
-      const draftFbKey = fallbackKeyInput.trim();
-      const clampedTimeout = Math.max(1, Math.min(120, Number(failoverTimeoutSec || 15)));
-
-      const savedLlm = await updateLlmConfig({
-        provider_type: 'cloud',
-        provider_preset: llmPreset,
-        base_url: llmBaseUrl.trim(),
-        model_name: llmModelName.trim(),
-        enabled: clearLlmKey ? false : draftLlmKey ? true : llmEnabled,
-        ...(draftLlmKey && !clearLlmKey ? { api_key: draftLlmKey } : {}),
-        ...(clearLlmKey ? { clear_api_key: true } : {}),
-        fallback_enabled: clearFallbackKey ? false : draftFbKey ? true : fallbackEnabled,
-        fallback_provider_preset: fallbackPreset,
-        fallback_base_url: fallbackBaseUrl.trim(),
-        fallback_model_name: fallbackModelName.trim(),
-        primary_failover_timeout_seconds: clampedTimeout,
-        ...(draftFbKey && !clearFallbackKey ? { fallback_api_key: draftFbKey } : {}),
-        ...(clearFallbackKey ? { clear_fallback_api_key: true } : {}),
-      });
-
+  const persistAll = (triggerComplete: boolean, forceEnableAllKeyless = false) =>
+    runPersist(async () => {
+      const savedNews = await updateNewsConfig(buildNewsPayload(forceEnableAllKeyless));
+      const savedLlm = await updateLlmConfig(buildLlmPayload());
       const syncedNews: NewsConfigResponse = {
         ...savedNews,
         llm_gateway: savedLlm,
         has_cloud_llm_ready: hasConfiguredCloudLlm(savedLlm),
       };
-      hydrateFromServer(syncedNews, savedLlm);
-      onConfigUpdated(syncedNews, savedLlm);
-      setSaveNotice(t('news.cfgSavedOk'));
-      emitToast({ message: t('news.cfgSavedOk'), variant: 'success' });
+      finishPersist(syncedNews, savedLlm);
       if (triggerComplete && onSaveAndSyncComplete) {
         onSaveAndSyncComplete(syncedNews, savedLlm);
       }
-    } catch (err) {
-      setError(parseApiError(err, locale));
-    } finally {
-      setSaving(false);
-    }
-  };
+    });
 
-  const persistNewsOnly = async () => {
-    setSaving(true);
-    setSaveNotice(null);
-    setError(null);
-    try {
-      const newsUpdates = providers.map((p) => {
-        const draftKey = (providerKeyInputs[p.provider_id] ?? '').trim();
-        const shouldClear = Boolean(providerClearKeys[p.provider_id]);
-        const nextEn =
-          draftKey && !shouldClear ? true : (providerEnabled[p.provider_id] ?? p.enabled);
-        return {
-          provider_id: p.provider_id,
-          enabled: nextEn,
-          ...(draftKey && !shouldClear ? { api_key: draftKey } : {}),
-          ...(shouldClear ? { clear_api_key: true } : {}),
-        };
-      });
-      const savedNews = await updateNewsConfig({
-        providers: newsUpdates,
-        retention_days: Math.max(1, Math.min(3650, Math.round(retentionDays || 90))),
-      });
+  const persistNewsOnly = () =>
+    runPersist(async () => {
+      const savedNews = await updateNewsConfig(buildNewsPayload());
       const mergedLlm = llmConfig ?? savedNews.llm_gateway;
       const syncedNews: NewsConfigResponse = {
         ...savedNews,
         llm_gateway: mergedLlm,
         has_cloud_llm_ready: hasConfiguredCloudLlm(mergedLlm),
       };
-      hydrateFromServer(syncedNews, mergedLlm);
-      onConfigUpdated(syncedNews, mergedLlm);
-      setSaveNotice(t('news.cfgSavedOk'));
-      emitToast({ message: t('news.cfgSavedOk'), variant: 'success' });
-    } catch (err) {
-      setError(parseApiError(err, locale));
-    } finally {
-      setSaving(false);
-    }
-  };
+      finishPersist(syncedNews, mergedLlm);
+    });
 
-  const persistLlmOnly = async () => {
-    setSaving(true);
-    setSaveNotice(null);
-    setError(null);
-    try {
-      const draftLlmKey = llmKeyInput.trim();
-      const draftFbKey = fallbackKeyInput.trim();
-      const clampedTimeout = Math.max(1, Math.min(120, Number(failoverTimeoutSec || 15)));
-      const savedLlm = await updateLlmConfig({
-        provider_type: 'cloud',
-        provider_preset: llmPreset,
-        base_url: llmBaseUrl.trim(),
-        model_name: llmModelName.trim(),
-        enabled: clearLlmKey ? false : draftLlmKey ? true : llmEnabled,
-        ...(draftLlmKey && !clearLlmKey ? { api_key: draftLlmKey } : {}),
-        ...(clearLlmKey ? { clear_api_key: true } : {}),
-        fallback_enabled: clearFallbackKey ? false : draftFbKey ? true : fallbackEnabled,
-        fallback_provider_preset: fallbackPreset,
-        fallback_base_url: fallbackBaseUrl.trim(),
-        fallback_model_name: fallbackModelName.trim(),
-        primary_failover_timeout_seconds: clampedTimeout,
-        ...(draftFbKey && !clearFallbackKey ? { fallback_api_key: draftFbKey } : {}),
-        ...(clearFallbackKey ? { clear_fallback_api_key: true } : {}),
-      });
+  const persistLlmOnly = () =>
+    runPersist(async () => {
+      const savedLlm = await updateLlmConfig(buildLlmPayload());
       const syncedNews: NewsConfigResponse = {
         providers: newsConfig?.providers ?? providers,
         retention_days: newsConfig?.retention_days ?? retentionDays,
@@ -550,16 +491,8 @@ export const NewsLlmConfigForm: React.FC<NewsLlmConfigFormProps> = ({
         llm_gateway: savedLlm,
         has_cloud_llm_ready: hasConfiguredCloudLlm(savedLlm),
       };
-      hydrateFromServer(syncedNews, savedLlm);
-      onConfigUpdated(syncedNews, savedLlm);
-      setSaveNotice(t('news.cfgSavedOk'));
-      emitToast({ message: t('news.cfgSavedOk'), variant: 'success' });
-    } catch (err) {
-      setError(parseApiError(err, locale));
-    } finally {
-      setSaving(false);
-    }
-  };
+      finishPersist(syncedNews, savedLlm);
+    });
 
   const showNewsSection = mode === 'onboarding' || mode === 'page' || activeTab === 'news';
   const showLlmSection = mode === 'onboarding' || mode === 'page' || activeTab === 'llm';
@@ -1068,6 +1001,28 @@ export const NewsLlmConfigForm: React.FC<NewsLlmConfigFormProps> = ({
     );
   };
 
+  const renderStatusBanners = (errorExtraClass = '') => (
+    <>
+      {error && (
+        <div
+          className={`note note--danger ${errorExtraClass}flex items-center gap-2 text-[length:var(--text-xs)]`}
+        >
+          <TriangleAlert size={13} className="shrink-0" />
+          <span>
+            {error.title}: {error.message}
+          </span>
+        </div>
+      )}
+
+      {saveNotice && (
+        <div className="note flex items-center gap-2 text-[length:var(--text-xs)] text-[var(--info-ink)]">
+          <CheckCircle2 size={13} className="shrink-0" />
+          <span>{saveNotice}</span>
+        </div>
+      )}
+    </>
+  );
+
   if (mode === 'modal') {
     return (
       <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
@@ -1075,21 +1030,7 @@ export const NewsLlmConfigForm: React.FC<NewsLlmConfigFormProps> = ({
           className="flex flex-1 min-h-0 flex-col gap-3 overflow-y-auto px-4 py-3"
           data-testid="news-cfg-scroll-body"
         >
-          {error && (
-            <div className="note note--danger flex items-center gap-2 text-[length:var(--text-xs)]">
-              <TriangleAlert size={13} className="shrink-0" />
-              <span>
-                {error.title}: {error.message}
-              </span>
-            </div>
-          )}
-
-          {saveNotice && (
-            <div className="note flex items-center gap-2 text-[length:var(--text-xs)] text-[var(--info-ink)]">
-              <CheckCircle2 size={13} className="shrink-0" />
-              <span>{saveNotice}</span>
-            </div>
-          )}
+          {renderStatusBanners()}
 
           {showNewsSection && renderNewsBlock()}
           {showLlmSection && renderLlmBlock()}
@@ -1117,21 +1058,7 @@ export const NewsLlmConfigForm: React.FC<NewsLlmConfigFormProps> = ({
   if (mode === 'page') {
     return (
       <div className="flex flex-col gap-3" data-testid="news-llm-settings-page-form">
-        {error && (
-          <div className="note note--danger flex items-center gap-2 text-[length:var(--text-xs)]">
-            <TriangleAlert size={13} className="shrink-0" />
-            <span>
-              {error.title}: {error.message}
-            </span>
-          </div>
-        )}
-
-        {saveNotice && (
-          <div className="note flex items-center gap-2 text-[length:var(--text-xs)] text-[var(--info-ink)]">
-            <CheckCircle2 size={13} className="shrink-0" />
-            <span>{saveNotice}</span>
-          </div>
-        )}
+        {renderStatusBanners()}
 
         <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
           <div className="moss-card p-4 gap-3">
@@ -1227,21 +1154,7 @@ export const NewsLlmConfigForm: React.FC<NewsLlmConfigFormProps> = ({
 
   return (
     <div className="flex flex-col gap-3">
-      {error && (
-        <div className="note note--danger selectable flex items-center gap-2 text-[length:var(--text-xs)]">
-          <TriangleAlert size={13} className="shrink-0" />
-          <span>
-            {error.title}: {error.message}
-          </span>
-        </div>
-      )}
-
-      {saveNotice && (
-        <div className="note flex items-center gap-2 text-[length:var(--text-xs)] text-[var(--info-ink)]">
-          <CheckCircle2 size={13} className="shrink-0" />
-          <span>{saveNotice}</span>
-        </div>
-      )}
+      {renderStatusBanners('selectable ')}
 
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[var(--accent)] bg-[var(--surface-sunk)] px-4 py-3.5">
         <div className="flex flex-col gap-1">
